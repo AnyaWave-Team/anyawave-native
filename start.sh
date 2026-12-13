@@ -73,6 +73,10 @@ if [ -f "$CONFIG" ]; then
       sources.apple_key_id)          set_default AW_APPLE_KEY_ID "$val" ;;
       sources.apple_private_key_file) set_default AW_APPLE_PRIVATE_KEY_FILE "$val" ;;
       sources.apple_max_tracks)      set_default AW_APPLE_MAX_TRACKS "$val" ;;
+      audio.frame_ms)           set_default AW_FRAME_MS "$val" ;;
+      audio.ten_ms_boost)       set_default AW_10MS_BOOST "$val" ;;
+      audio.ten_ms_passthrough) set_default AW_10MS_PASSTHROUGH "$val" ;;
+      audio.ten_ms_lowdelay)    set_default AW_10MS_LOWDELAY "$val" ;;
       env.*)                  set_default "${key#env.}" "$val" ;;
     esac
   done < <(awk "$AWK_PROG" "$CONFIG")

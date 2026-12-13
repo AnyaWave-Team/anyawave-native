@@ -40,6 +40,17 @@ anyawave:
   # Apple Music storefront (us, th, jp, gb ...)
   apple_country: us            # -> AW_APPLE_COUNTRY
 
+# Voice frame mode: how long every Opus packet is that AnyaWave sends to Discord.
+#   frame_ms: 20  BASIC (default). One 20 ms packet every 20 ms. The format Discord documents.
+#   frame_ms: 10  LOW-LATENCY. One 10 ms packet every 10 ms, same audio, twice the packets per second.
+#                 Experimental: test it on your own bot before you rely on it. Switch back to 20 if anything sounds wrong.
+# The three ten_ms_* settings only matter when frame_ms is 10.
+audio:
+  frame_ms: ''                 # -> AW_FRAME_MS               (20 or 10; '' = 20)
+  ten_ms_boost: ''             # -> AW_10MS_BOOST             (percent more bitrate to pay for short frames, 0-100; '' = 15)
+  ten_ms_passthrough: ''       # -> AW_10MS_PASSTHROUGH       (1 = untouched source Opus stays 20 ms and costs no CPU; '' = 0, every packet is 10 ms)
+  ten_ms_lowdelay: ''          # -> AW_10MS_LOWDELAY          (1 = libopus low-delay mode; '' = 0, best for music)
+
 # Official API vs unofficial (public pages) for each music service.
 #   mode: auto       -> official API when its key is set, otherwise the unofficial way;
 #                       and if an official call fails, the unofficial way is tried
