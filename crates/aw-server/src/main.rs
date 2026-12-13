@@ -169,6 +169,10 @@ async fn main() {
     let stop = Arc::new(AtomicBool::new(false));
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
     bootlog::ok("Audio shards", &format!("{n} thread(s)"));
+    {
+        let (fine, text) = aw_engine::framemode::describe();
+        if fine { bootlog::ok("Voice frame mode (AW_FRAME_MS)", &text); } else { bootlog::warn("Voice frame mode (AW_FRAME_MS)", &text); }
+    }
     let shards = Shards { tx: (0..n).map(|i| spawn_shard(&format!("aw-shard-{i}"), stop.clone()).tx).collect(), next: AtomicUsize::new(0) };
     plugins::init();
     let app = Arc::new(App {
@@ -252,7 +256,7 @@ fn stats_json(app: &App) -> Value {
     json!({"players":players,"playingPlayers":playing,"uptime":app.started.elapsed().as_millis() as u64,
         "memory":{"free":0,"used":rss,"allocated":rss,"reservable":0},
         "cpu":{"cores":cores,"systemLoad":0.0,"lavalinkLoad":0.0},
-        "frameStats":{"sent":sent,"nulled":nulled,"deficit":deficit},
+        "frameStats":{"sent":sent,"nulled":nulled,"deficit":deficit,"frameMs":aw_engine::framemode::frame_ms()},
         "hifi":{"active":app.hifi_max.saturating_sub(app.hifi_slots.available_permits()),"max":app.hifi_max}})   // deficit = underruns = stutter KPI
 }
 async fn stats(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
@@ -649,16 +653,16 @@ fn probe(url: String, secs: u64) -> Value {
     let c2 = ctl.clone();
     let t0 = Instant::now();
     let h = std::thread::spawn(move || run(Input::Url(url), chain, tx, c2, 0, false));
-    let want = secs * 50;
-    let (mut frames, mut pass, mut bytes) = (0u64, 0u64, 0u64);
+    let want_ms = secs * 1000;
+    let (mut frames, mut pass, mut bytes, mut audio_ms) = (0u64, 0u64, 0u64, 0u64);
     loop {
         match rx.pop() {
-            Ok(p) => { frames += 1; bytes += p.len as u64; if p.passthrough { pass += 1; } if frames >= want { ctl.stop.store(true, Relaxed); } }
+            Ok(p) => { frames += 1; bytes += p.len as u64; audio_ms += p.samples as u64 / 48; if p.passthrough { pass += 1; } if audio_ms >= want_ms { ctl.stop.store(true, Relaxed); } }
             Err(_) => { if h.is_finished() { break; } std::thread::sleep(Duration::from_millis(1)); }
         }
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.001);
-    let audio_s = frames as f64 * 0.02;
+    let audio_s = audio_ms as f64 / 1000.0;   // packets are 20 ms or 10 ms: add up what each one says
     match h.join() {
         Ok(Ok(st)) => json!({"ok":true,"codec":st.codec,"source_rate":st.source_rate,"frames":frames,"audio_seconds":audio_s,
             "passthrough_frames":pass,"avg_kbps": if audio_s > 0.0 { bytes as f64 * 8.0 / audio_s / 1000.0 } else { 0.0 },
