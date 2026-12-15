@@ -1,3 +1,4 @@
+pub mod bench;
 pub mod crossfade;
 pub mod dsp;
 pub mod framemode;
