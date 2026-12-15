@@ -43,6 +43,29 @@ impl Transport {
     }
 }
 
+impl Transport {
+    /// Receiver side (used by the antutu benchmark to prove every datagram is a valid, authentic packet).
+    /// `datagram` = header(12) | ciphertext | tag(16) | counter(4). On success `out` holds the plain payload.
+    pub fn open(&self, datagram: &[u8], out: &mut Vec<u8>) -> bool {
+        if datagram.len() < 12 + 16 + 4 { return false; }
+        let header = &datagram[..12];
+        let ctr: [u8; 4] = match datagram[datagram.len() - 4..].try_into() { Ok(c) => c, Err(_) => return false };
+        let tag = &datagram[datagram.len() - 20..datagram.len() - 4];
+        out.clear();
+        out.extend_from_slice(&datagram[12..datagram.len() - 20]);
+        match &self.cipher {
+            Cipher::Aes(c) => {
+                let mut n = [0u8; 12]; n[..4].copy_from_slice(&ctr);
+                c.decrypt_in_place_detached(Nonce::from_slice(&n), header, out, tag.into()).is_ok()
+            }
+            Cipher::XChaCha(c) => {
+                let mut n = [0u8; 24]; n[..4].copy_from_slice(&ctr);
+                c.decrypt_in_place_detached(XNonce::from_slice(&n), header, out, tag.into()).is_ok()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +118,29 @@ mod tests {
                 }
                 assert_eq!(body, payload);
             }
+        }
+    }
+
+    #[test]
+    fn open_accepts_sealed_packets_and_rejects_tampering() {
+        let key = [0x11u8; 32];
+        for mode in ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"] {
+            let mut tx = Transport::new(mode, &key).unwrap();
+            let rx = Transport::new(mode, &key).unwrap();
+            let mut dg = Vec::new();
+            let header = [0x80u8, 0x78, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3];
+            let payload: Vec<u8> = (0..120u8).collect();
+            tx.seal(&header, &payload, &mut dg);
+            let mut plain = Vec::new();
+            assert!(rx.open(&dg, &mut plain), "{mode}");
+            assert_eq!(plain, payload);
+            let mut bad = dg.clone();
+            bad[20] ^= 1;
+            assert!(!rx.open(&bad, &mut plain), "{mode}: tampered payload must fail");
+            let mut bad_hdr = dg.clone();
+            bad_hdr[3] ^= 1;
+            assert!(!rx.open(&bad_hdr, &mut plain), "{mode}: tampered header must fail");
+            assert!(!rx.open(&dg[..20], &mut plain));
         }
     }
 }
