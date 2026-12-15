@@ -21,3 +21,4 @@ getrandom = "0.2" # random salt + per-process key
 sha2 = "0.10"     # fast in-memory check after the first successful login (HMAC-SHA256)
 hmac = "0.12"
 subtle = "2"      # constant-time compare
+libc.workspace = true   # antutu: lower priority for the room builder threads
