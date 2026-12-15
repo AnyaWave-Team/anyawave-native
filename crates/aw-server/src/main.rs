@@ -32,6 +32,7 @@ use std::{
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+mod antutu;
 mod auth;
 mod authguard;
 mod bootlog;
@@ -198,6 +199,10 @@ async fn main() {
         .route("/v4/sessions/:sid/players/:gid", get(get_player).patch(update_player).delete(delete_player))
         .route("/hifi/tiers", get(hifi_tiers))
         .route("/hifi/stream", get(hifi_stream))
+        .route("/antutu/start", axum::routing::post(antutu_start))
+        .route("/antutu/status", get(antutu_status))
+        .route("/antutu/stop", axum::routing::post(antutu_stop))
+        .route("/antutu/report", get(antutu_report))
         .route("/debug/probe", get(debug_probe))
         .route("/debug/sc", get(debug_sc))
         .with_state(app)
@@ -635,6 +640,37 @@ fn shutdown_all(app: &App) {
 
 // ------------------------------------------------------------------ pipeline self-test
 // A wrong key answers 401 (not 200) so the wrong-password lock in authguard.rs counts it.
+// ------------------------------------------------------------------ antutu benchmark (see antutu.rs)
+async fn antutu_start(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let req = antutu::StartReq {
+        max_rooms: v.get("maxRooms").and_then(|x| x.as_u64()).unwrap_or(antutu::HARD_MAX_ROOMS as u64).min(u32::MAX as u64) as u32,
+        duration_secs: v.get("durationSecs").and_then(|x| x.as_u64()).unwrap_or(antutu::DEFAULT_DURATION_SECS),
+        force: v.get("force").and_then(|x| x.as_bool()).unwrap_or(false),
+    };
+    let playing = stats_json(&app)["playingPlayers"].as_u64().unwrap_or(0);
+    match antutu::start(req, playing) {
+        Ok(j) => (StatusCode::OK, Json(j)),
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"error": msg}))),
+    }
+}
+async fn antutu_status(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    (StatusCode::OK, Json(antutu::status()))
+}
+async fn antutu_stop(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    (StatusCode::OK, Json(antutu::stop()))
+}
+async fn antutu_report(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    match antutu::report() {
+        Some(r) => (StatusCode::OK, Json(r)),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "no antutu report yet: run /antutu/start first"}))),
+    }
+}
+
 fn bad_key() -> (StatusCode, Json<Value>) {
     (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized: add &key=<password>"})))
 }
