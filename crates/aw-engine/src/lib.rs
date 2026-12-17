@@ -1,5 +1,7 @@
+pub mod bench;
 pub mod crossfade;
 pub mod dsp;
+pub mod framemode;
 pub mod hifi;
 pub mod mqa;
 pub mod player;
