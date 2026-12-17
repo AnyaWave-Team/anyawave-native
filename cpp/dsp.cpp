@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #if defined(__SSE__)
+#include <emmintrin.h>
 #include <xmmintrin.h>
 #endif
 
@@ -349,6 +350,50 @@ struct Dsp {
 
     double tempo() const { return tsOn ? ts.Ts * ts.r : 1.0; }
 
+    // cascade of biquads. Plain stereo bands run L and R together in one SIMD register.
+    void equalize(float* pcm, uint32_t frames) {
+#if defined(__SSE2__)
+        bool stereo = true;
+        for (int idx : act) if (idx >= 15 && p.eq[idx - 15].mode != 0) stereo = false;
+        if (stereo) {
+            struct Lane { __m128d b0, b1, b2, a1, a2, z1, z2; } v[15 + kEqBands];
+            const size_t n = act.size();
+            for (size_t k = 0; k < n; k++) {
+                const Biquad& f = bq[act[k]];
+                v[k] = { _mm_set1_pd(f.b0), _mm_set1_pd(f.b1), _mm_set1_pd(f.b2), _mm_set1_pd(f.a1), _mm_set1_pd(f.a2),
+                         _mm_loadu_pd(f.z1), _mm_loadu_pd(f.z2) };
+            }
+            for (uint32_t i = 0; i < frames; i++) {
+                __m128d x = _mm_set_pd(pcm[2 * i + 1], pcm[2 * i]);
+                for (size_t k = 0; k < n; k++) {
+                    Lane& f = v[k];
+                    const __m128d y = _mm_add_pd(_mm_mul_pd(f.b0, x), f.z1);
+                    f.z1 = _mm_add_pd(_mm_sub_pd(_mm_mul_pd(f.b1, x), _mm_mul_pd(f.a1, y)), f.z2);
+                    f.z2 = _mm_sub_pd(_mm_mul_pd(f.b2, x), _mm_mul_pd(f.a2, y));
+                    x = y;
+                }
+                _mm_storel_pi(reinterpret_cast<__m64*>(pcm + 2 * i), _mm_cvtpd_ps(x));
+            }
+            for (size_t k = 0; k < n; k++) { _mm_storeu_pd(bq[act[k]].z1, v[k].z1); _mm_storeu_pd(bq[act[k]].z2, v[k].z2); }
+            return;
+        }
+#endif
+        for (uint32_t i = 0; i < frames; i++) {
+            double l = pcm[2 * i], r = pcm[2 * i + 1];
+            for (int idx : act) {
+                Biquad& f = bq[idx];
+                switch (idx < 15 ? 0 : p.eq[idx - 15].mode) {
+                case 0: l = f.run(0, l); r = f.run(1, r); break;
+                case 1: l = f.run(0, l); break;
+                case 2: r = f.run(1, r); break;
+                case 3: { double m = 0.5 * (l + r), s = 0.5 * (l - r); m = f.run(0, m); l = m + s; r = m - s; break; }
+                default: { double m = 0.5 * (l + r), s = 0.5 * (l - r); s = f.run(1, s); l = m + s; r = m - s; break; }
+                }
+            }
+            pcm[2 * i] = (float)l; pcm[2 * i + 1] = (float)r;
+        }
+    }
+
     void process(float* pcm, uint32_t frames) {
         DenormalGuard denormals;
         if (!active) return;
@@ -362,6 +407,15 @@ struct Dsp {
         const double rvW1 = p.rvWet * 3.0 * (p.rvWidth / 2 + 0.5), rvW2 = p.rvWet * 3.0 * ((1 - p.rvWidth) / 2);
         const double vk = 1.0 - std::exp(-1.0 / (0.01 * sr));   // 10 ms volume smoothing
 
+        // below this peak the compressor cannot reduce anything: skip its log/pow
+        const double cFloor = cOn ? db2lin(p.cThr - p.cKnee / 2) : 0.0;
+        // slow LFOs (rotation, tremolo) are computed every kCtl samples and ramped in between
+        constexpr uint32_t kCtl = 32;
+        double rotL = 1, rotR = 1, rotDL = 0, rotDR = 0, trG = 1, trD = 0;
+        auto rotGains = [&](double ph, double& gl, double& gr) { double a = (std::sin(ph) + 1.0) * kPi / 4.0; gl = std::cos(a) * 1.41421356; gr = std::sin(a) * 1.41421356; };
+        auto tremGain = [&](double ph) { return 1.0 - clampv(p.tremD, 0.0, 1.0) * (0.5 + 0.5 * std::sin(ph)); };
+
+        // stage 1: preamp + channel mix
         for (uint32_t i = 0; i < frames; i++) {
             double l = pcm[2 * i], r = pcm[2 * i + 1];
             l *= preamp; r *= preamp;
@@ -374,19 +428,13 @@ struct Dsp {
                 l *= balL; r *= balR;
                 if (p.width != 1.0) { double m = 0.5 * (l + r), s = 0.5 * (l - r) * p.width; l = m + s; r = m - s; }
             }
-            if (eqOn) {
-                for (int idx : act) {
-                    Biquad& f = bq[idx];
-                    int mode = idx < 15 ? 0 : p.eq[idx - 15].mode;
-                    switch (mode) {
-                    case 0: l = f.run(0, l); r = f.run(1, r); break;
-                    case 1: l = f.run(0, l); break;
-                    case 2: r = f.run(1, r); break;
-                    case 3: { double m = 0.5 * (l + r), s = 0.5 * (l - r); m = f.run(0, m); l = m + s; r = m - s; break; }
-                    default: { double m = 0.5 * (l + r), s = 0.5 * (l - r); s = f.run(1, s); l = m + s; r = m - s; break; }
-                    }
-                }
-            }
+            pcm[2 * i] = (float)l; pcm[2 * i + 1] = (float)r;
+        }
+        // stage 2: EQ
+        if (eqOn) equalize(pcm, frames);
+        // stage 3: everything else
+        for (uint32_t i = 0; i < frames; i++) {
+            double l = pcm[2 * i], r = pcm[2 * i + 1];
             if (kOn) { double v = kbp.run(0, 0.5 * (l + r)) * p.kLevel * p.kMono; l -= v; r -= v; }
             if (lpOn) { lpY[0] += (l - lpY[0]) / p.lpSmooth; lpY[1] += (r - lpY[1]) / p.lpSmooth; l = lpY[0]; r = lpY[1]; }
             if (p.dOn) {
@@ -407,13 +455,24 @@ struct Dsp {
                 vibIdx = (vibIdx + 1) % n;
             }
             if (tremOn) {
-                double g = 1.0 - clampv(p.tremD, 0.0, 1.0) * (0.5 + 0.5 * std::sin(tremPh)); tremPh += 2 * kPi * p.tremF * dt; if (tremPh > 2 * kPi) tremPh -= 2 * kPi;
-                l *= g; r *= g;
+                if (i % kCtl == 0) {
+                    const uint32_t n = std::min(kCtl, frames - i);
+                    const double next = tremPh + 2 * kPi * p.tremF * dt * n;
+                    trG = tremGain(tremPh); trD = (tremGain(next) - trG) / n;
+                    tremPh = std::fmod(next, 2 * kPi);
+                }
+                l *= trG; r *= trG; trG += trD;
             }
             if (rotOn) {
-                double ph = rotPh; rotPh += 2 * kPi * p.rotHz * dt; if (rotPh > 2 * kPi) rotPh -= 2 * kPi; else if (rotPh < -2 * kPi) rotPh += 2 * kPi;
-                double a = (std::sin(ph) + 1.0) * kPi / 4.0;
-                l *= std::cos(a) * 1.41421356; r *= std::sin(a) * 1.41421356;
+                if (i % kCtl == 0) {
+                    const uint32_t n = std::min(kCtl, frames - i);
+                    const double next = rotPh + 2 * kPi * p.rotHz * dt * n;
+                    double el, er;
+                    rotGains(rotPh, rotL, rotR); rotGains(next, el, er);
+                    rotDL = (el - rotL) / n; rotDR = (er - rotR) / n;
+                    rotPh = std::fmod(next, 2 * kPi);
+                }
+                l *= rotL; r *= rotR; rotL += rotDL; rotR += rotDR;
             }
             if (echoOn) {
                 double dl = echoBuf[0][echoIdx], dr = echoBuf[1][echoIdx];
@@ -428,12 +487,15 @@ struct Dsp {
                 double nl = p.rvDry * l + ol * rvW1 + orr * rvW2, nr = p.rvDry * r + orr * rvW1 + ol * rvW2; l = nl; r = nr;
             }
             if (cOn) {
-                double lvl = lin2db(std::max(std::fabs(l), std::fabs(r))), over = lvl - p.cThr, gr = 0;
-                if (2 * over < -p.cKnee) gr = 0;
-                else if (2 * std::fabs(over) <= p.cKnee) gr = cSlope * (over + p.cKnee / 2) * (over + p.cKnee / 2) / (2 * std::max(p.cKnee, 1e-6));
-                else gr = cSlope * over;
+                const double pkIn = std::max(std::fabs(l), std::fabs(r));
+                double gr = 0;
+                if (pkIn > cFloor) {
+                    const double over = lin2db(pkIn) - p.cThr;
+                    if (2 * std::fabs(over) <= p.cKnee) gr = cSlope * (over + p.cKnee / 2) * (over + p.cKnee / 2) / (2 * std::max(p.cKnee, 1e-6));
+                    else if (over > 0) gr = cSlope * over;
+                }
                 double co = gr < cEnv ? cAtk : cRel; cEnv = gr + co * (cEnv - gr);
-                double g = db2lin(cEnv) * cMake; l *= g; r *= g;
+                double g = cEnv > -1e-4 ? cMake : db2lin(cEnv) * cMake; l *= g; r *= g;
             }
             vCur += (vTarget - vCur) * vk; if (std::fabs(vTarget - vCur) < 1e-6) vCur = vTarget;
             l *= vCur; r *= vCur;
