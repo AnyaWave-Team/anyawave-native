@@ -44,7 +44,8 @@ pub fn apply(p: &Player) {
 fn len_of(track: &Value) -> Option<u64> { track["info"]["length"].as_u64().filter(|&l| l > 0) }
 
 fn next_of(track: &Value, start_ms: i64) -> Option<NextTrack> {
-    let url = track["info"]["uri"].as_str().unwrap_or("").to_string();
+    // plugin tracks hide their real (playable) URL inside `encoded`
+    let url = crate::plugins::play_url_of_track(track);
     if url.is_empty() { return None; }
     Some(NextTrack { input: Input::Url(url), start_ms: start_ms.max(0), len_ms: len_of(track) })
 }
