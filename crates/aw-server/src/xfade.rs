@@ -44,8 +44,7 @@ pub fn apply(p: &Player) {
 fn len_of(track: &Value) -> Option<u64> { track["info"]["length"].as_u64().filter(|&l| l > 0) }
 
 fn next_of(track: &Value, start_ms: i64) -> Option<NextTrack> {
-    // plugin tracks hide their real (playable) URL inside `encoded`
-    let url = crate::plugins::play_url_of_track(track);
+    let url = track["info"]["uri"].as_str().unwrap_or("").to_string();
     if url.is_empty() { return None; }
     Some(NextTrack { input: Input::Url(url), start_ms: start_ms.max(0), len_ms: len_of(track) })
 }
@@ -72,7 +71,7 @@ pub fn try_crossfade(p: &mut Player, track: &Value, start_ms: i64) -> bool {
 }
 
 /// body["nextTrack"]: {"encoded": ...} queues, null / anything else clears
-pub fn queue_next(p: &mut Player, v: &Value) {
+pub fn queue_next(p: &mut Player, sess: &Session, v: &Value) {
     if p.next_manual { return; } // a skip is in flight; do not disturb it
     let info = v.get("encoded").and_then(|e| e.as_str())
         .and_then(|enc| B64.decode(enc.as_bytes()).ok())
@@ -85,7 +84,8 @@ pub fn queue_next(p: &mut Player, v: &Value) {
                     p.next_track = Some(tv);
                     if let Some(c) = &p.ctl { c.set_next(Some(nt)); }
                 }
-                None => {}
+                None => emit(sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":p.gid.to_string(),"track":tv,
+                    "exception":{"message":"nextTrack has no uri","severity":"common","cause":"nextTrack has no uri"}})),
             }
         }
         None => {
@@ -99,7 +99,7 @@ fn make_cb(sess: &Arc<Session>, gid: String) -> HandoffCb {
     let weak = Arc::downgrade(sess);
     Arc::new(move |h: Handoff| {
         let Some(sess) = weak.upgrade() else { return };
-        let mut ps = match sess.players.lock() { Ok(g) => g, Err(_) => return };
+        let mut ps = match sess.players.lock() { Ok(g) => g, Err(e) => e.into_inner() };
         let Some(p) = ps.get_mut(&gid) else { return };
         match &h {
             Handoff::Natural | Handoff::Manual => {

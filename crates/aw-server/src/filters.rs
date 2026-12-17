@@ -20,7 +20,33 @@ fn mode_id(s: &str) -> i32 { match s { "left" => 1, "right" => 2, "mid" => 3, "s
 
 type Kv = Vec<(String, f64)>;
 
-fn put(kv: &mut Kv, key: &str, v: f64) { kv.push((key.to_string(), v)); }
+/// allowed range per DSP key; None = no limit needed beyond being a finite number
+fn range(key: &str) -> Option<(f64, f64)> {
+    if key.starts_with("geq.") { return Some((-0.25, 1.0)); }
+    if key.starts_with("eq.") {
+        return if key.ends_with(".freq") { Some((5.0, 24_000.0)) } else if key.ends_with(".gain") { Some((-30.0, 30.0)) }
+               else if key.ends_with(".q") { Some((0.05, 30.0)) } else { None };
+    }
+    Some(match key {
+        "gain.volume" => (0.0, 10.0),
+        "gain.preamp" => (-60.0, 24.0),
+        "timescale.speed" | "timescale.pitch" | "timescale.rate" => (0.1, 8.0),
+        "echo.time" => (0.0, 2000.0),
+        "echo.feedback" => (0.0, 0.95),
+        "echo.mix" | "reverb.room" | "reverb.damp" | "reverb.wet" | "reverb.dry" | "reverb.width" | "tremolo.depth" | "vibrato.depth" => (0.0, 1.0),
+        "tremolo.freq" | "vibrato.freq" => (0.0, 50.0),
+        "rotation.hz" => (-20.0, 20.0),
+        k if k.starts_with("mix.") => (-4.0, 4.0),
+        k if k.starts_with("distortion.") => (-10.0, 10.0),
+        _ => return None,
+    })
+}
+
+fn put(kv: &mut Kv, key: &str, v: f64) {
+    if !v.is_finite() { return; }
+    let v = match range(key) { Some((lo, hi)) => v.clamp(lo, hi), None => v };
+    kv.push((key.to_string(), v));
+}
 
 fn band(kv: &mut Kv, i: usize, ty: &str, f: f64, g: f64, q: f64) {
     if i >= 32 { return; }
@@ -78,7 +104,7 @@ pub fn apply(chain: &mut FilterChain, f: &Value, volume_pct: u32) {
 
     if let Some(arr) = f.get("equalizer").and_then(|v| v.as_array()) {
         for b in arr {
-            if let (Some(i), Some(g)) = (b.get("band").and_then(|v| v.as_u64()), b.get("gain").and_then(num)) { put(&mut kv, &format!("geq.{i}"), g); }
+            if let (Some(i), Some(g)) = (b.get("band").and_then(|v| v.as_u64()), b.get("gain").and_then(num)) { if i < 15 { put(&mut kv, &format!("geq.{i}"), g); } }
         }
     }
     if let Some(k) = f.get("karaoke").filter(|v| v.is_object()) {
@@ -179,4 +205,17 @@ pub fn schema() -> Value {
       },
       "chainOrder": ["timescale", "preamp", "channelMix/stereo", "EQ (graphic + parametric)", "karaoke", "lowPass", "distortion", "vibrato", "tremolo", "rotation", "echo", "reverb", "compressor", "volume", "limiter"]
     })
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    #[test]
+    fn dangerous_values_are_clamped() {
+        let mut kv = Vec::new();
+        put(&mut kv, "echo.feedback", 5.0);
+        put(&mut kv, "timescale.speed", 0.0);
+        put(&mut kv, "gain.volume", f64::NAN);
+        assert_eq!(kv, vec![("echo.feedback".to_string(), 0.95), ("timescale.speed".to_string(), 0.1)]);
+    }
 }
