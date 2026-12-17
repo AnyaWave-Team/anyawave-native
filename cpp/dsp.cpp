@@ -161,6 +161,52 @@ struct TimeScale {
 
     inline float at(long long frame, int ch) const { return in[(size_t)(frame - base) * 2 + ch]; }
 
+    std::vector<float> tmpl, dec[2];   // decimated mono: template, and search area for even / odd offsets
+
+    // Same score as a plain double loop, but over contiguous arrays (SIMD) with a sliding energy sum.
+    long long search(long long lo, long long hi, int n2) {
+        auto mono = [&](long long f) { return at(f, 0) + at(f, 1); };
+        tmpl.resize(n2);
+        for (int j = 0; j < n2; j++) tmpl[j] = mono(cont + 2 * j);
+        const long long span = hi - lo + 1;
+        for (int par = 0; par < 2; par++) {
+            const long long cnt = (span - par + 1) / 2 + n2;
+            dec[par].resize((size_t)std::max<long long>(cnt, 0));
+            for (long long j = 0; j < cnt; j++) {
+                const long long f = lo + par + 2 * j;
+                dec[par][(size_t)j] = f < base + (long long)(in.size() / 2) ? mono(f) : 0.f;
+            }
+        }
+        double energy[2] = {1e-9, 1e-9};
+        for (int par = 0; par < 2; par++)
+            for (int j = 0; j < n2 && j < (int)dec[par].size(); j++) energy[par] += (double)dec[par][j] * dec[par][j];
+        double bestScore = -1e300; long long best = lo;
+        for (long long o = 0; o < span; o++) {
+            const int par = (int)(o & 1); const size_t k = (size_t)(o / 2);
+            const float* x = dec[par].data() + k;
+            double c = dot(tmpl.data(), x, n2);
+            double sc = c / std::sqrt(std::max(energy[par], 1e-9));
+            if (sc > bestScore) { bestScore = sc; best = lo + o; }
+            if (k + n2 < dec[par].size()) energy[par] += (double)x[n2] * x[n2] - (double)x[0] * x[0];
+        }
+        return best;
+    }
+
+    static double dot(const float* a, const float* b, int n) {
+        int j = 0; double sum = 0;
+#if defined(__SSE2__)
+        __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+        for (; j + 8 <= n; j += 8) {
+            acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(a + j), _mm_loadu_ps(b + j)));
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(a + j + 4), _mm_loadu_ps(b + j + 4)));
+        }
+        float t[4]; _mm_storeu_ps(t, _mm_add_ps(acc0, acc1));
+        sum = (double)t[0] + t[1] + t[2] + t[3];
+#endif
+        for (; j < n; j++) sum += (double)a[j] * b[j];
+        return sum;
+    }
+
     void wsola() {
         const double Ha = hop * Ts;
         const int D = seek / 2;
@@ -176,18 +222,8 @@ struct TimeScale {
             if (avail < need) return;
             long long lo = std::max<long long>((long long)pos - D, base), hi = (long long)pos + D;
             // search the offset whose overlap best matches the natural continuation (normalised correlation on decimated mono)
-            int n2 = ovl / 2;
-            double bestScore = -1e300; long long bestStart = (long long)pos;
-            for (long long s = lo; s <= hi; s++) {
-                double c = 0, e = 1e-9;
-                for (int j = 0; j < n2; j++) {
-                    double t = at(cont + 2 * j, 0) + at(cont + 2 * j, 1);
-                    double x = at(s + 2 * j, 0) + at(s + 2 * j, 1);
-                    c += t * x; e += x * x;
-                }
-                double sc = c / std::sqrt(e);
-                if (sc > bestScore) { bestScore = sc; bestStart = s; }
-            }
+            const int n2 = ovl / 2;
+            const long long bestStart = search(lo, hi, n2);
             long long st = bestStart;
             for (int k = 0; k < ovl; k++) {
                 double wt = 0.5 - 0.5 * std::cos(kPi * (double)k / (double)ovl);
