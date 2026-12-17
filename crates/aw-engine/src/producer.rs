@@ -36,7 +36,7 @@ use symphonia::core::units::Time;
 
 pub const MAX_PACKET: usize = 1275;
 pub const FRAME_SAMPLES: usize = 960; // per channel, 20 ms @ 48 kHz
-pub const RING_FRAMES: usize = 128;          // hard capacity (~2.5 s). Actual fill target = AW_BUFFER_MS
+pub const RING_FRAMES: usize = 64;           // hard capacity (~1.3 s, ~80 KB per room). Actual fill target = AW_BUFFER_MS
 pub const BASE_COMPLEXITY: i32 = 6;
 
 /// Runtime tuning (env vars) so one binary fits both a 0.1-vCPU free host and a big VPS.
@@ -60,7 +60,7 @@ pub fn cfg() -> &'static Config {
       };
       Config {
         bitrate: env_i("AW_BITRATE", br).clamp(6_000, 510_000) as i32,
-        complexity: cx as i32,
+        complexity: env_i("AW_COMPLEXITY", cx).clamp(0, 10) as i32,
         unconstrained_vbr: unc,
         target_ahead: ((env_i("AW_BUFFER_MS", 1000) / 20).clamp(5, (RING_FRAMES - 2) as i64)) as usize,
         adaptive: env_i("AW_ADAPTIVE", 1) != 0,
@@ -232,23 +232,25 @@ impl OpusDec {
 impl Drop for OpusDec { fn drop(&mut self) { unsafe { opus::opus_decoder_destroy(self.0) } } }
 
 // ---------------------------------------------------------------- resampler
-struct Resamp { r: FftFixedIn<f32>, planar: [Vec<f32>; 2] }
+struct Resamp { r: FftFixedIn<f32>, planar: [Vec<f32>; 2], out: Vec<Vec<f32>> }
 impl Resamp {
     fn new(rate: u32) -> Result<Self, String> {
         let r = FftFixedIn::<f32>::new(rate as usize, 48000, 1024, 2, 2).map_err(|e| e.to_string())?;
-        Ok(Self { r, planar: [Vec::new(), Vec::new()] })
+        let out = r.output_buffer_allocate(true);
+        Ok(Self { r, planar: [Vec::new(), Vec::new()], out })
     }
     fn process(&mut self, stereo: &[f32], out: &mut Vec<f32>) {
         for f in stereo.chunks_exact(2) { self.planar[0].push(f[0]); self.planar[1].push(f[1]); }
         loop {
             let need = self.r.input_frames_next();
             if self.planar[0].len() < need { break; }
-            let chunk = [self.planar[0][..need].to_vec(), self.planar[1][..need].to_vec()];
+            let chunk = [&self.planar[0][..need], &self.planar[1][..need]];
+            let done = self.r.process_into_buffer(&chunk, &mut self.out, None);
+            if let Ok((_, n)) = done {
+                for i in 0..n { out.push(self.out[0][i]); out.push(self.out[1][i]); }
+            }
             self.planar[0].drain(..need);
             self.planar[1].drain(..need);
-            if let Ok(o) = self.r.process(&chunk[..], None) {
-                for i in 0..o[0].len() { out.push(o[0][i]); out.push(o[1][i]); }
-            }
         }
     }
     fn reset(&mut self) { self.planar[0].clear(); self.planar[1].clear(); self.r.reset(); }
@@ -284,7 +286,9 @@ impl Pipe {
                     Err(rtrb::PushError::Full(p)) => pkt = p,
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            // the ring holds ~1 s: waking every 2 ms per room just to find it full burns CPU
+            let nap = if self.throttle && cfg().target_ahead >= 10 { 40 } else { 5 };
+            std::thread::sleep(Duration::from_millis(nap));
         }
     }
 
