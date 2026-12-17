@@ -255,6 +255,10 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     let mut pending = Some(first);
     let mut failure: Option<String> = None;
     let mut ffmpeg_died = false;
+    // AW_HIFI_MAX_SECS (default 3600): an endless source must not hold a slot forever
+    let max_secs: u64 = std::env::var("AW_HIFI_MAX_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
+    let max_samples = max_secs.saturating_mul(rate as u64).saturating_mul(ch.max(1) as u64);
+    let mut seen = 0u64;
     loop {
         let samples = match pending.take() {
             Some(x) => x,
@@ -269,7 +273,8 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
                 Err(e) => { failure = Some(e); break; }
             },
         };
-        if dead.load(Relaxed) { break; }
+        seen += samples.len() as u64;
+        if dead.load(Relaxed) || seen > max_samples { break; }
         let out = process_block(&samples, ch, filtered, &mut chain, &mut tmp);
         bytes.clear();
         for f in &out { bytes.extend_from_slice(&f.to_le_bytes()); }

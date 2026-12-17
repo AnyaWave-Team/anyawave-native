@@ -1,11 +1,7 @@
 //! Producer: source -> demux/decode -> stereo f32 48 kHz -> filters -> Opus 20 ms packets -> SPSC ring.
 //!
-//! * Frame mode (see `framemode.rs`): packets are 20 ms (basic, default) or 10 ms (AW_FRAME_MS=10). In 10 ms mode
-//!   the encoder is fed 480-sample blocks. Every `Packet` says how long it is (`samples` = 480 or 960) so the voice
-//!   sender can keep RTP time exact even when 20 ms passthrough packets and 10 ms packets are mixed.
 //! * Opus sources (webm/ogg) with NO active filter and 20 ms stereo packets are forwarded untouched
-//!   (`passthrough = true`): zero decode, zero encode, zero resample. In 10 ms mode this shortcut is off unless
-//!   AW_10MS_PASSTHROUGH=1 (otherwise the packets would not be 10 ms).
+//!   (`passthrough = true`): zero decode, zero encode, zero resample.
 //! * Everything else: symphonia decode (or libopus decode for Opus) -> rubato resample -> C++ filter
 //!   chain -> libopus encode (128 kbps VBR, music).
 //! * Seek: producer bumps `Control::epoch`; the consumer drops packets whose epoch is stale, so the
@@ -20,7 +16,6 @@
 //!   window (the Opus decoder is warmed up 2 s earlier so the switch is clean) and resumes afterwards.
 //! * `Control::request_skip` = manual skip: quick fade (<= 2.5 s) into the queued track.
 //! * Hand-offs are reported through `Control::on_handoff`, and `Control::track_seq` counts them.
-use crate::framemode;
 use crate::crossfade::{self, apply_fade_in, leading_silence_frames, mix_block, plan, rms_db, Level, PlanIn, Silence};
 use audiopus_sys as opus;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -41,13 +36,11 @@ use symphonia::core::units::Time;
 
 pub const MAX_PACKET: usize = 1275;
 pub const FRAME_SAMPLES: usize = 960; // per channel, 20 ms @ 48 kHz
-pub const RING_FRAMES: usize = framemode::RING_20; // hard capacity in 20 ms mode (~2.5 s; 10 ms mode: framemode::RING_10 = ~1.9 s). Actual fill target = AW_BUFFER_MS
+pub const RING_FRAMES: usize = 128;          // hard capacity (~2.5 s). Actual fill target = AW_BUFFER_MS
 pub const BASE_COMPLEXITY: i32 = 6;
 
 /// Runtime tuning (env vars) so one binary fits both a 0.1-vCPU free host and a big VPS.
-///   AW_FRAME_MS   20 (default, basic) or 10 (low-latency): length of every Opus packet sent to Discord
 ///   AW_BITRATE    Opus bitrate in bit/s, 6000..510000 (default 128000). Opus is the ONLY codec Discord voice accepts.
-///                 In 10 ms mode the preset bitrate gets AW_10MS_BOOST percent more (default 15); an explicit AW_BITRATE is used as is.
 ///   AW_BUFFER_MS  how far ahead the producer fills the ring (default 1000). Bigger = survives CPU throttling.
 ///   AW_ADAPTIVE   1 (default) = lower Opus complexity automatically while the buffer is draining.
 ///   AW_CROSSFADE_MS    default crossfade length for new players, 0 = off (default 0). Max 12000.
@@ -65,17 +58,11 @@ pub fn cfg() -> &'static Config {
           "max" => (320_000, 10, true),
           _ => (128_000, BASE_COMPLEXITY as i64, false),
       };
-      let fm = framemode::settings();
-      let bitrate = match std::env::var("AW_BITRATE").ok().and_then(|v| v.parse::<i64>().ok()) {
-          Some(b) => b,                                                   // explicit: used exactly as given
-          None if fm.frame_ms == 10 => br * (100 + fm.boost_pct as i64) / 100, // short frames: pay back the extra side info
-          None => br,
-      };
       Config {
-        bitrate: bitrate.clamp(6_000, 510_000) as i32,
+        bitrate: env_i("AW_BITRATE", br).clamp(6_000, 510_000) as i32,
         complexity: cx as i32,
         unconstrained_vbr: unc,
-        target_ahead: ((env_i("AW_BUFFER_MS", 1000) / fm.frame_ms as i64).clamp(5, (framemode::ring_frames() - 2) as i64)) as usize,
+        target_ahead: ((env_i("AW_BUFFER_MS", 1000) / 20).clamp(5, (RING_FRAMES - 2) as i64)) as usize,
         adaptive: env_i("AW_ADAPTIVE", 1) != 0,
       }
     })
@@ -83,7 +70,6 @@ pub fn cfg() -> &'static Config {
 
 // libopus ctl numbers (stable ABI constants from opus_defines.h)
 const OPUS_APPLICATION_AUDIO: i32 = 2049;
-const OPUS_APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051;
 const OPUS_SET_BITRATE: i32 = 4002;
 const OPUS_SET_VBR: i32 = 4006;
 const OPUS_SET_COMPLEXITY: i32 = 4010;
@@ -107,12 +93,11 @@ pub struct Packet {
     pub epoch: u32,
     pub len: u16,
     pub passthrough: bool,
-    pub samples: u16,            // length of this packet in samples per channel @ 48 kHz: 960 = 20 ms, 480 = 10 ms
     pub pos_ms: u64,             // media position of this packet (for playerUpdate)
     pub data: [u8; MAX_PACKET],
 }
 
-pub fn packet_ring() -> (Producer<Packet>, Consumer<Packet>) { RingBuffer::new(framemode::ring_frames()) }
+pub fn packet_ring() -> (Producer<Packet>, Consumer<Packet>) { RingBuffer::new(RING_FRAMES) }
 
 #[derive(Clone)]
 pub enum Input { Url(String), File(PathBuf) }
@@ -210,8 +195,7 @@ unsafe impl Send for OpusEnc {}
 impl OpusEnc {
     fn new() -> Result<Self, String> {
         let mut err: i32 = 0;
-        let app = if framemode::lowdelay() { OPUS_APPLICATION_RESTRICTED_LOWDELAY } else { OPUS_APPLICATION_AUDIO };
-        let p = unsafe { opus::opus_encoder_create(48000, 2, app, &mut err) };
+        let p = unsafe { opus::opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &mut err) };
         if p.is_null() || err != 0 { return Err(format!("opus_encoder_create failed ({err})")); }
         unsafe {
             opus::opus_encoder_ctl(p, OPUS_SET_BITRATE, cfg().bitrate);
@@ -225,10 +209,8 @@ impl OpusEnc {
         Ok(Self(p))
     }
     fn set_complexity(&mut self, c: i32) { unsafe { opus::opus_encoder_ctl(self.0, OPUS_SET_COMPLEXITY, c); } }
-    /// `pcm` holds exactly `frame` stereo frames (960 = 20 ms, 480 = 10 ms)
-    fn encode(&mut self, pcm: &[f32], frame: usize, out: &mut [u8]) -> i32 {
-        debug_assert_eq!(pcm.len(), frame * 2);
-        unsafe { opus::opus_encode_float(self.0, pcm.as_ptr(), frame as i32, out.as_mut_ptr(), out.len() as i32) }
+    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> i32 {
+        unsafe { opus::opus_encode_float(self.0, pcm.as_ptr(), FRAME_SAMPLES as i32, out.as_mut_ptr(), out.len() as i32) }
     }
 }
 impl Drop for OpusEnc { fn drop(&mut self) { unsafe { opus::opus_encoder_destroy(self.0) } } }
@@ -277,8 +259,7 @@ struct Pipe {
     chain: Arc<Mutex<crate::dsp::FilterChain>>,
     enc: OpusEnc,
     acc: Vec<f32>,                 // pending interleaved stereo 48 kHz
-    fs: usize,                     // encoder frame in samples per channel: 960 (20 ms) or 480 (10 ms)
-    fbuf: [f32; FRAME_SAMPLES * 2],   // big enough for either frame size; only the first fs*2 values are used
+    fbuf: [f32; FRAME_SAMPLES * 2],
     tx: Producer<Packet>,
     ctl: Arc<Control>,
     throttle: bool,
@@ -296,7 +277,7 @@ impl Pipe {
         let mut pkt = pkt;
         loop {
             if self.ctl.stop.load(Relaxed) { return false; }
-            let room = if self.throttle { self.tx.slots() > framemode::ring_frames() - cfg().target_ahead } else { self.tx.slots() > 0 };
+            let room = if self.throttle { self.tx.slots() > RING_FRAMES - cfg().target_ahead } else { self.tx.slots() > 0 };
             if room {
                 match self.tx.push(pkt) {
                     Ok(()) => return true,
@@ -307,13 +288,12 @@ impl Pipe {
         }
     }
 
-    /// `samples` = length of this packet per channel: 960 (20 ms) or 480 (10 ms)
-    fn emit(&mut self, data: &[u8], passthrough: bool, samples: usize) -> bool {
-        let mut p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, samples: samples as u16, pos_ms: self.ctl.position_ms.load(Relaxed), data: [0; MAX_PACKET] };
+    fn emit(&mut self, data: &[u8], passthrough: bool) -> bool {
+        let mut p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, pos_ms: self.ctl.position_ms.load(Relaxed), data: [0; MAX_PACKET] };
         p.data[..data.len()].copy_from_slice(data);
         self.stats.frames += 1;
         if passthrough { self.stats.passthrough_frames += 1; }
-        self.pos_frac += (samples as f64 / 48.0) * self.tempo;
+        self.pos_frac += 20.0 * self.tempo;
         let whole = self.pos_frac as u64;
         self.pos_frac -= whole as f64;
         self.ctl.position_ms.fetch_add(whole, Relaxed);
@@ -324,14 +304,13 @@ impl Pipe {
     fn adapt(&mut self) {
         if !self.throttle || !cfg().adaptive { return; }
         let t = cfg().target_ahead;
-        let occ = framemode::ring_frames() - self.tx.slots();
+        let occ = RING_FRAMES - self.tx.slots();
         if occ * 3 < t {
             self.healthy = 0;
             if self.cx > 1 { self.cx -= 1; self.enc.set_complexity(self.cx); }
         } else if occ + 1 >= t {
             self.healthy += 1;
-            // 3 seconds of a full buffer (150 packets at 20 ms, 300 at 10 ms)
-            if self.healthy >= 3000 / framemode::frame_ms() && self.cx < cfg().complexity { self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0; }
+            if self.healthy >= 150 && self.cx < cfg().complexity { self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0; }
         }
     }
 
@@ -348,17 +327,17 @@ impl Pipe {
         };
         if used { self.acc.extend_from_slice(&tmp); } else { self.acc.extend_from_slice(stereo48); }
         self.tsbuf = tmp;
-        let n = self.fs * 2;
+        let n = FRAME_SAMPLES * 2;
         let mut off = 0;
         let mut ok = true;
         while self.acc.len() - off >= n {
-            self.fbuf[..n].copy_from_slice(&self.acc[off..off + n]);
+            self.fbuf.copy_from_slice(&self.acc[off..off + n]);
             off += n;
-            if let Ok(mut c) = self.chain.lock() { c.process(&mut self.fbuf[..n]); }
+            if let Ok(mut c) = self.chain.lock() { c.process(&mut self.fbuf); }
             self.adapt();
             let mut out = [0u8; MAX_PACKET];
-            let len = self.enc.encode(&self.fbuf[..n], self.fs, &mut out);
-            if len > 0 && !self.emit(&out[..len as usize], false, self.fs) { ok = false; break; }
+            let len = self.enc.encode(&self.fbuf, &mut out);
+            if len > 0 && !self.emit(&out[..len as usize], false) { ok = false; break; }
         }
         self.acc.drain(..off);
         ok
@@ -366,7 +345,7 @@ impl Pipe {
 
     fn flush_tail(&mut self) {
         if self.acc.is_empty() { return; }
-        let n = self.fs * 2;
+        let n = FRAME_SAMPLES * 2;
         self.acc.resize(n, 0.0);
         let tail = std::mem::take(&mut self.acc);
         self.feed(&tail);
@@ -469,19 +448,22 @@ impl Track {
             rms_in_db: -120.0, warm_frames: 0, force_decode: false,
         };
         if start_ms > 0 {
-            t.seek_to(start_ms);
+            if let Err(e) = t.seek_to(start_ms) {
+                tracing::warn!("cannot start at {start_ms} ms, playing from the beginning: {e}");
+                t.start_ms = 0;
+            }
             if let Some(d) = t.sym_dec.as_mut() { d.reset(); }
         }
         Ok(t)
     }
 
-    fn seek_to(&mut self, ms: i64) {
+    fn seek_to(&mut self, ms: i64) -> Result<(), String> {
         let time = Time::new((ms / 1000) as u64, (ms % 1000) as f64 / 1000.0);
-        let _ = self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) });
+        self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }).map(|_| ()).map_err(|e| format!("seek: {e}"))
     }
 
-    fn seek(&mut self, ms: i64) {
-        self.seek_to(ms);
+    fn seek(&mut self, ms: i64) -> Result<(), String> {
+        self.seek_to(ms)?;
         self.start_ms = ms.max(0) as u64;
         self.frames = 0;
         self.pre.clear();
@@ -489,6 +471,7 @@ impl Track {
         self.eof = false;
         if let Some(r) = self.resamp.as_mut() { r.reset(); }
         if let Some(d) = self.sym_dec.as_mut() { d.reset(); }
+        Ok(())
     }
 
     /// position in the source in ms (decoded frames minus lead-in that has not been delivered yet)
@@ -586,7 +569,9 @@ impl Track {
     /// incoming track: decode the first seconds now (in the loader thread), drop leading silence, measure level
     fn prepare_lead(&mut self) -> Result<(), String> {
         let want = LEAD_SCAN_MS * 48;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while self.pre.len() / 2 < want && !self.eof {
+            if std::time::Instant::now() > until { return Err("next track is loading too slowly".into()); }
             match self.next(Mode::Decode)? {
                 Item::Pcm(v) => self.pre.extend_from_slice(&v),
                 Item::Eof => self.eof = true,
@@ -672,11 +657,10 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
 // ---------------------------------------------------------------- main loop
 /// Blocking. Run on a dedicated thread (see `spawn`). `throttle=false` decodes as fast as possible (benchmarks).
 pub fn run(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Producer<Packet>, ctl: Arc<Control>, start_ms: i64, throttle: bool) -> Result<Stats, String> {
-    let c2 = chain.clone();
-    let c3 = ctl.clone();
+    let (c2, c3) = (chain.clone(), ctl.clone());
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run_inner(input, c2, tx, c3, start_ms, throttle)))
         .unwrap_or_else(|_| {
-            chain.clear_poison();   // the next track on this player must still get its filters
+            chain.clear_poison();
             Err("decoder crashed on this track".to_string())
         });
     if let Err(e) = &res { if let Ok(mut g) = ctl.error.lock() { *g = Some(e.clone()); } }
@@ -690,7 +674,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
     ctl.cur_len_ms.store(cur.len_ms.unwrap_or(0), Relaxed);
 
     let mut pipe = Pipe {
-        chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fs: framemode::frame_samples(), fbuf: [0.0; FRAME_SAMPLES * 2],
+        chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fbuf: [0.0; FRAME_SAMPLES * 2],
         tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0,
     };
     pipe.stats.codec = cur.codec.clone();
@@ -709,12 +693,16 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         if ctl.stop.load(Relaxed) { break; }
         let s = ctl.seek_ms.swap(-1, SeqCst);
         if s >= 0 {
-            cur.seek(s);
-            ctl.epoch.fetch_add(1, SeqCst);
-            ctl.position_ms.store(s as u64, Relaxed);
-            pipe.acc.clear();
-            if let Ok(mut c) = pipe.chain.lock() { c.reset_state(); }
-            pref = None; ready = None; level.reset(); quiet.reset();
+            match cur.seek(s) {
+                Ok(()) => {
+                    ctl.epoch.fetch_add(1, SeqCst);
+                    ctl.position_ms.store(s as u64, Relaxed);
+                    pipe.acc.clear();
+                    pipe.chain.lock().unwrap_or_else(|e| e.into_inner()).reset_state();
+                    pref = None; ready = None; level.reset(); quiet.reset();
+                }
+                Err(e) => tracing::warn!("seek to {s} ms refused, still playing from the old position: {e}"),
+            }
         }
 
         // ---- what is queued next?
@@ -791,7 +779,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         }
 
         // ---- normal playback of the current track
-        let mode = if cur.force_decode || !framemode::allow_passthrough() || !(pipe.acc.is_empty() && pipe.identity()) { Mode::Decode }
+        let mode = if cur.force_decode || !(pipe.acc.is_empty() && pipe.identity()) { Mode::Decode }
                    else if warm { Mode::Warm } else { Mode::Pass };
         match cur.next(mode)? {
             Item::Pcm(v) => {
@@ -804,7 +792,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     level.push(&cur.pcm_opus[..n]);
                     quiet.push(&cur.pcm_opus[..n]);
                 }
-                if !pipe.emit(&b, true, FRAME_SAMPLES) { break; }       // PASSTHROUGH: no decode / encode (source packets are 20 ms)
+                if !pipe.emit(&b, true) { break; }       // PASSTHROUGH: no decode / encode
             }
             Item::Eof => {
                 // end of this track: gapless hand-off if something is queued, otherwise we are done
@@ -842,7 +830,13 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
 }
 
 /// One OS thread per *playing* track (mostly parked while the ring is full). A bounded pool is a later optimisation.
-pub fn spawn(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Producer<Packet>, ctl: Arc<Control>, start_ms: i64) -> std::thread::JoinHandle<Result<Stats, String>> {
-    std::thread::Builder::new().name("aw-producer".into()).stack_size(1 << 20)
-        .spawn(move || run(input, chain, tx, ctl, start_ms, true)).expect("spawn producer")
+pub fn spawn(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Producer<Packet>, ctl: Arc<Control>, start_ms: i64) {
+    let c = ctl.clone();
+    let spawned = std::thread::Builder::new().name("aw-producer".into()).stack_size(1 << 20)
+        .spawn(move || run(input, chain, tx, ctl, start_ms, true));
+    if let Err(e) = spawned {
+        // out of threads: fail this track only
+        *c.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("cannot start decoder: {e}"));
+        c.finished.store(true, SeqCst);
+    }
 }

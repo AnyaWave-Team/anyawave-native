@@ -19,7 +19,11 @@ pub struct FilterChain(*mut c_void);
 unsafe impl Send for FilterChain {}
 
 impl FilterChain {
-    pub fn new(sr: u32) -> Self { Self(unsafe { aw_dsp_new(sr) }) }
+    pub fn new(sr: u32) -> Self {
+        let p = unsafe { aw_dsp_new(sr) };
+        assert!(!p.is_null(), "dsp allocation failed");
+        Self(p)
+    }
     /// back to "no filters" (delay lines / biquad memory are kept, so changes do not click)
     pub fn reset_params(&mut self) { unsafe { aw_dsp_reset_params(self.0) } }
     /// returns false for an unknown key
@@ -40,7 +44,8 @@ impl FilterChain {
     pub fn timescale(&mut self, input: &[f32], out: &mut Vec<f32>) -> bool {
         if unsafe { aw_dsp_timescale_active(self.0) } == 0 { return false; }
         let frames = input.len() / 2;
-        let cap = frames * 8 + 4096;
+        // output length is input / tempo (tempo can be far below 1)
+        let cap = (frames as f64 / self.tempo().max(0.01) * 2.0) as usize + 8192;
         out.resize(cap * 2, 0.0);
         let n = unsafe { aw_dsp_timescale(self.0, input.as_ptr(), frames as u32, out.as_mut_ptr(), cap as u32) };
         out.truncate(n as usize * 2);

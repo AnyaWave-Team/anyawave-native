@@ -54,7 +54,7 @@ pub fn gains(t: f32) -> (f32, f32) {
 /// `out`, `inn`, `dst` are equal-length interleaved stereo slices.
 pub fn mix_block(out: &[f32], inn: &[f32], dst: &mut [f32], f0: usize, total: usize, norm: f32) {
     let tab = sin_table();
-    let frames = dst.len() / 2;
+    let frames = dst.len().min(out.len()).min(inn.len()) / 2;
     let inv = 1.0 / total.max(1) as f32;
     for i in 0..frames {
         let t = (f0 + i) as f32 * inv;
