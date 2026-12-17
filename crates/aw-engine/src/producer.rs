@@ -672,7 +672,13 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
 // ---------------------------------------------------------------- main loop
 /// Blocking. Run on a dedicated thread (see `spawn`). `throttle=false` decodes as fast as possible (benchmarks).
 pub fn run(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Producer<Packet>, ctl: Arc<Control>, start_ms: i64, throttle: bool) -> Result<Stats, String> {
-    let res = run_inner(input, chain, tx, ctl.clone(), start_ms, throttle);
+    let c2 = chain.clone();
+    let c3 = ctl.clone();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run_inner(input, c2, tx, c3, start_ms, throttle)))
+        .unwrap_or_else(|_| {
+            chain.clear_poison();   // the next track on this player must still get its filters
+            Err("decoder crashed on this track".to_string())
+        });
     if let Err(e) = &res { if let Ok(mut g) = ctl.error.lock() { *g = Some(e.clone()); } }
     ctl.finished.store(true, SeqCst);
     res
