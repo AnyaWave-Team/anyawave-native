@@ -1,6 +1,6 @@
 [package]
 name = "aw-voice"
-version = "1.3"
+version = "1.3.0"
 edition = "2021"
 build = false          # the old C++ bridge build script is no longer used (DAVE is pure Rust via `davey`)
 
