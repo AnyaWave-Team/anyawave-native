@@ -92,7 +92,10 @@ fn spawn_ahead(agent: ureq::Agent, url: String, len: Option<u64>, seekable: bool
                     // the server closed early although we know the total size: reconnect where we stopped
                     Some(l) if pos < l && seekable => {
                         rd = None;
-                        if !wait_retry(&mut fails, &stop2) { return; }
+                        if !wait_retry(&mut fails, &stop2) {
+                            let _ = tx.send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the server kept cutting the stream short")));
+                            return;
+                        }
                     }
                     _ => return,
                 },
