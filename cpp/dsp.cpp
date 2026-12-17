@@ -2,6 +2,15 @@
 // Control plane:  aw_dsp_reset_params / aw_dsp_set("key", v) ... / aw_dsp_commit      (key list: see Dsp::set)
 // Data plane:     aw_dsp_timescale (variable-length pre-stage)  ->  aw_dsp_process (fixed frames, in place)
 // No allocation inside process(); delay lines are allocated in commit() (control thread, under the Rust mutex).
+//
+// LOUD MODE (player volume above 100 %, up to 1000 %):
+//   volume -> loudness leveler -> look-ahead limiter -> soft clipper
+//   * leveler : slow RMS-based gain that keeps the AVERAGE level at a target (default -8 dBFS RMS, AW_LOUD_TARGET),
+//               so quiet music can really be boosted by up to 20 dB while loud music is not smashed into the limiter.
+//   * limiter : 5 ms look-ahead, smooth attack (the gain is already down when the peak arrives), 120 ms release.
+//               No sample ever exceeds the ceiling (-1 dBFS in loud mode), so there is no hard clipping and no clicks.
+//   * clipper : transparent below 0.95, rounds anything above (safety net, normally idle).
+//   AW_LOUD=0 turns the leveler off for good.  Cost: 5 ms of latency while any filter / volume != 100 % is active.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +32,26 @@ inline void flush_denormals() {
 #if defined(__SSE__)
     _mm_setcsr(_mm_getcsr() | 0x8040);   // FTZ | DAZ: reverb/echo tails must not stall the CPU
 #endif
+}
+
+// default leveler settings come from the environment (read on the control thread only)
+inline double env_loud_target_db() {
+    const char* s = std::getenv("AW_LOUD_TARGET");
+    if (!s || !*s) return -8.0;
+    char* end = nullptr; double v = std::strtod(s, &end);
+    if (end == s) return -8.0;
+    return clampv(v, -30.0, -1.0);
+}
+inline int env_loud_default() {                 // -1 = automatic (on when volume > 100 %), 0 = never
+    const char* s = std::getenv("AW_LOUD");
+    return (s && s[0] == '0') ? 0 : -1;
+}
+// transparent below 0.95, smooth rounding above, never beyond +-1
+inline double softclip(double x) {
+    double a = std::fabs(x);
+    if (a <= 0.95) return x;
+    double y = 0.95 + 0.05 * std::tanh((a - 0.95) / 0.05);
+    return x < 0 ? -y : y;
 }
 
 // ----------------------------------------------------------------------------- biquad (RBJ cookbook)
@@ -95,7 +124,10 @@ struct Params {
     double rvRoom = 0.5, rvDamp = 0.5, rvWet = 0, rvDry = 1.0, rvWidth = 1.0;
     bool cOn = false; double cThr = -18, cRatio = 3, cAtk = 10, cRel = 120, cMake = 0, cKnee = 6;
     int limOn = -1;                                // -1 auto (on whenever any filter is active), 0 off, 1 on
-    double limCeil = -0.3, limRel = 80;
+    double limCeil = -0.3, limRel = 120, limLook = 5.0;
+    int levOn = env_loud_default();                // loudness leveler: -1 auto (volume > 100 %), 0 off, 1 always on
+    double levTarget = env_loud_target_db();       // dBFS RMS the leveler holds loud material at
+    double levRel = 1000;                          // ms, how fast the leveler gives the level back
     double tsSpeed = 1, tsPitch = 1, tsRate = 1;
 };
 
@@ -228,7 +260,7 @@ struct Dsp {
     Biquad kbp;
     bool kOn = false, lpOn = false, vibOn = false, tremOn = false, rotOn = false, echoOn = false, rvOn = false, cOn = false, mixOn = false, tsOn = false, active = false, limOn = false;
     double vTarget = 1.0, vCur = 1.0, preamp = 1.0;
-    double limCeil = 0.97, limRelCoef = 0, limG = 1.0;
+    double limCeil = 0.97, limRelCoef = 0;
     double lpY[2] = {0, 0};
     double vibPh = 0, tremPh = 0, rotPh = 0;
     std::vector<float> vibBuf[2]; size_t vibIdx = 0;
@@ -237,7 +269,31 @@ struct Dsp {
     double cEnv = 0;
     TimeScale ts;
 
-    explicit Dsp(double s) : sr(s) { ts.configure(s); }
+    // ---- loudness leveler
+    bool levOn = false;
+    double levTgt = 0.398, pw = 0, gA = 1.0, aPwAtk = 0, aPwRel = 0, aGdn = 0, aGup = 0;
+    // ---- look-ahead limiter: delayed signal + sliding minimum of the wanted gain + smoothing
+    size_t N = 0;                                   // look-ahead in samples
+    std::vector<float> dly[2]; size_t dIdx = 0;     // delay line (the signal is output N samples late)
+    std::vector<double> dqV; std::vector<long long> dqI; size_t dqHead = 0, dqCount = 0, dqCap = 0; long long nIdx = 0;
+    std::vector<double> box; size_t bIdx = 0; double bSum = 0;
+    double limR = 1.0;
+    // ---- crossfade between the plain input and the processed path when filters switch on / off
+    double fade = 0.0, fadeStep = 0.0; bool wasRun = false;
+
+    explicit Dsp(double s) : sr(s) { ts.configure(s); allocLook(); fadeStep = 1.0 / std::max(1.0, 0.005 * s); }
+
+    void allocLook() {
+        N = (size_t)std::max<long long>(8, std::llround(clampv(p.limLook, 0.5, 20.0) * 0.001 * sr));
+        for (int c = 0; c < 2; c++) dly[c].assign(N, 0.f);
+        dIdx = 0;
+        dqCap = N + 3; dqV.assign(dqCap, 1.0); dqI.assign(dqCap, 0); dqHead = dqCount = 0; nIdx = 0;
+        box.assign(N, 1.0); bIdx = 0; bSum = (double)N; limR = 1.0;
+    }
+    void resetLimiter() {
+        dqHead = dqCount = 0; nIdx = 0;
+        std::fill(box.begin(), box.end(), 1.0); bIdx = 0; bSum = (double)N; limR = 1.0;
+    }
 
     static void split(const std::string& s, std::vector<std::string>& out) {
         size_t a = 0; for (;;) { size_t b = s.find('.', a); out.push_back(s.substr(a, b == std::string::npos ? b : b - a)); if (b == std::string::npos) break; a = b + 1; }
@@ -287,7 +343,14 @@ struct Dsp {
             if (b == "on") p.cOn = v != 0; else if (b == "threshold") { p.cThr = v; p.cOn = true; } else if (b == "ratio") p.cRatio = v;
             else if (b == "attack") p.cAtk = v; else if (b == "release") p.cRel = v; else if (b == "makeup") p.cMake = v; else if (b == "knee") p.cKnee = v; else return -1;
         }
-        else if (a == "limiter") { if (b == "on") p.limOn = v != 0 ? 1 : 0; else if (b == "ceiling") p.limCeil = v; else if (b == "release") p.limRel = v; else return -1; }
+        else if (a == "limiter") {
+            if (b == "on") p.limOn = v != 0 ? 1 : 0; else if (b == "ceiling") p.limCeil = v; else if (b == "release") p.limRel = v;
+            else if (b == "lookahead") p.limLook = v; else return -1;
+        }
+        else if (a == "level") {
+            if (b == "on") p.levOn = v != 0 ? 1 : 0; else if (b == "auto") p.levOn = -1; else if (b == "target") p.levTarget = clampv(v, -30.0, -1.0);
+            else if (b == "release") p.levRel = v; else return -1;
+        }
         else if (a == "timescale") { if (b == "speed") p.tsSpeed = v; else if (b == "pitch") p.tsPitch = v; else if (b == "rate") p.tsRate = v; else return -1; }
         else return -1;
         return 0;
@@ -325,25 +388,53 @@ struct Dsp {
         double sp = clampv(p.tsSpeed, 0.1, 8.0), pi = clampv(p.tsPitch, 0.1, 8.0), ra = clampv(p.tsRate, 0.1, 8.0);
         ts.Ts = clampv(sp / pi, 0.25, 4.0); ts.r = clampv(pi * ra, 0.25, 4.0);
         bool wasTs = tsOn; tsOn = ts.active(); if (wasTs && !tsOn) ts.reset();
-        bool anyEffect = preamp != 1.0 || vTarget != 1.0 || mixOn || !act.empty() || kOn || lpOn || p.dOn || vibOn || tremOn || rotOn || echoOn || rvOn || cOn;
+
+        // loud mode: leveler automatic above 100 %, ceiling pulled down to -1 dBFS so a lossy encoder cannot overshoot
+        const bool loud = vTarget > 1.0001;
+        levOn = p.levOn == -1 ? loud : p.levOn == 1;
+        levTgt = db2lin(p.levTarget);
+        aPwAtk = 1.0 - std::exp(-1.0 / (0.010 * sr));
+        aPwRel = 1.0 - std::exp(-1.0 / (0.300 * sr));
+        aGdn = 1.0 - std::exp(-1.0 / (0.030 * sr));
+        aGup = 1.0 - std::exp(-1.0 / (std::max(p.levRel, 50.0) * 0.001 * sr));
+
+        bool anyEffect = preamp != 1.0 || vTarget != 1.0 || mixOn || !act.empty() || kOn || lpOn || p.dOn || vibOn || tremOn || rotOn || echoOn || rvOn || cOn || p.levOn == 1;
         active = anyEffect || tsOn;
         limOn = p.limOn == -1 ? anyEffect : p.limOn == 1;
-        limCeil = db2lin(std::min(p.limCeil, 0.0));
+        double ceilDb = std::min(p.limCeil, 0.0);
+        if (loud) ceilDb = std::min(ceilDb, -1.0);
+        limCeil = db2lin(ceilDb);
         limRelCoef = std::exp(-1.0 / (std::max(p.limRel, 1.0) * 0.001 * sr));
+        size_t want = (size_t)std::max<long long>(8, std::llround(clampv(p.limLook, 0.5, 20.0) * 0.001 * sr));
+        if (want != N) { allocLook(); wasRun = false; }
     }
 
     void reset_state() {
         for (auto& b : bq) b.clear();
         kbp.clear(); lpY[0] = lpY[1] = 0; vibPh = tremPh = rotPh = 0;
         for (int c = 0; c < 2; c++) { std::fill(vibBuf[c].begin(), vibBuf[c].end(), 0.f); std::fill(echoBuf[c].begin(), echoBuf[c].end(), 0.f); }
-        rv.clear(); cEnv = 0; limG = 1.0; ts.reset(); vCur = vTarget;
+        rv.clear(); cEnv = 0; ts.reset(); vCur = vTarget;
+        for (int c = 0; c < 2; c++) std::fill(dly[c].begin(), dly[c].end(), 0.f);
+        resetLimiter(); pw = 0; gA = 1.0;
     }
 
     double tempo() const { return tsOn ? ts.Ts * ts.r : 1.0; }
 
+    // while nothing is active the plain input keeps the delay line filled, so switching on later has no gap
+    void prime(const float* pcm, uint32_t frames) {
+        for (uint32_t i = 0; i < frames; i++) {
+            dly[0][dIdx] = pcm[2 * i]; dly[1][dIdx] = pcm[2 * i + 1];
+            if (++dIdx >= N) dIdx = 0;
+        }
+    }
+
     void process(float* pcm, uint32_t frames) {
         flush_denormals();
-        if (!active) return;
+        const bool run = active || fade > 0.0;
+        if (!run) { wasRun = false; prime(pcm, frames); return; }
+        if (!wasRun) {                                  // just switched on: start every smoother from neutral
+            resetLimiter(); pw = 0; gA = 1.0; vCur = 1.0; wasRun = true;
+        }
         const bool eqOn = !act.empty();
         const double dt = 1.0 / sr;
         const double vibMax = 0.008 * sr;
@@ -353,9 +444,11 @@ struct Dsp {
         const float rvFb = (float)(p.rvRoom * 0.28 + 0.7), rvD1 = (float)(p.rvDamp * 0.4), rvD2 = 1.0f - rvD1;
         const double rvW1 = p.rvWet * 3.0 * (p.rvWidth / 2 + 0.5), rvW2 = p.rvWet * 3.0 * ((1 - p.rvWidth) / 2);
         const double vk = 1.0 - std::exp(-1.0 / (0.01 * sr));   // 10 ms volume smoothing
+        const size_t W = N + 1;                                  // sliding-minimum window (samples)
 
         for (uint32_t i = 0; i < frames; i++) {
             double l = pcm[2 * i], r = pcm[2 * i + 1];
+            const double dryL = l, dryR = r;
             l *= preamp; r *= preamp;
             if (mixOn) {
                 double nl = l * p.mix[0] + r * p.mix[2], nr = l * p.mix[1] + r * p.mix[3]; l = nl; r = nr;
@@ -390,10 +483,10 @@ struct Dsp {
             }
             if (vibOn) {
                 double lfo = 0.5 + 0.5 * std::sin(vibPh); vibPh += 2 * kPi * p.vibF * dt; if (vibPh > 2 * kPi) vibPh -= 2 * kPi;
-                double dly = 1.0 + clampv(p.vibD, 0.0, 1.0) * vibMax * lfo;
+                double dly2 = 1.0 + clampv(p.vibD, 0.0, 1.0) * vibMax * lfo;
                 size_t n = vibBuf[0].size();
                 vibBuf[0][vibIdx] = (float)l; vibBuf[1][vibIdx] = (float)r;
-                double rp = (double)vibIdx - dly; while (rp < 0) rp += (double)n;
+                double rp = (double)vibIdx - dly2; while (rp < 0) rp += (double)n;
                 size_t i0 = (size_t)rp % n, i1 = (i0 + 1) % n; double fr = rp - std::floor(rp);
                 l = vibBuf[0][i0] * (1 - fr) + vibBuf[0][i1] * fr; r = vibBuf[1][i0] * (1 - fr) + vibBuf[1][i1] * fr;
                 vibIdx = (vibIdx + 1) % n;
@@ -429,12 +522,45 @@ struct Dsp {
             }
             vCur += (vTarget - vCur) * vk; if (std::fabs(vTarget - vCur) < 1e-6) vCur = vTarget;
             l *= vCur; r *= vCur;
-            if (limOn) {
-                double pk = std::max(std::fabs(l), std::fabs(r)), tg = pk > limCeil ? limCeil / pk : 1.0;
-                if (tg < limG) limG = tg; else limG = 1.0 - (1.0 - limG) * limRelCoef;
-                l *= limG; r *= limG;
+
+            // ---- loudness leveler: hold the AVERAGE level at the target so the limiter only has to shave peaks
+            if (levOn) {
+                double pwr = 0.5 * (l * l + r * r);
+                pw += (pwr > pw ? aPwAtk : aPwRel) * (pwr - pw);
+                double rms = std::sqrt(pw);
+                double gd = rms > levTgt ? levTgt / rms : 1.0;
+                gA += (gd < gA ? aGdn : aGup) * (gd - gA);
+            } else if (gA < 1.0) {
+                gA += aGup * (1.0 - gA);
             }
-            pcm[2 * i] = (float)clampv(l, -1.0, 1.0); pcm[2 * i + 1] = (float)clampv(r, -1.0, 1.0);
+            l *= gA; r *= gA;
+
+            // ---- look-ahead limiter: the signal leaves N samples late, so the gain can be down before the peak arrives
+            double pk = std::max(std::fabs(l), std::fabs(r));
+            double tg = (limOn && pk > limCeil) ? limCeil / pk : 1.0;
+            {   // sliding minimum of the wanted gain over the last W samples (monotonic queue, O(1))
+                while (dqCount > 0 && dqV[(dqHead + dqCount - 1) % dqCap] >= tg) dqCount--;
+                size_t slot = (dqHead + dqCount) % dqCap;
+                dqV[slot] = tg; dqI[slot] = nIdx; dqCount++;
+                while (dqI[dqHead] <= nIdx - (long long)W) { dqHead = (dqHead + 1) % dqCap; dqCount--; }
+            }
+            double m = dqV[dqHead];
+            nIdx++;
+            bSum += m - box[bIdx]; box[bIdx] = m; if (++bIdx >= N) bIdx = 0;     // moving average = smooth attack ramp
+            double gb = clampv(bSum / (double)N, 0.0, 1.0);
+            double gr2 = 1.0 - (1.0 - limR) * limRelCoef;                        // slow exponential release
+            limR = gb < gr2 ? gb : gr2;                                          // never above gb => never overshoots
+
+            double oldL = dly[0][dIdx], oldR = dly[1][dIdx];
+            dly[0][dIdx] = (float)l; dly[1][dIdx] = (float)r;
+            if (++dIdx >= N) dIdx = 0;
+            double wl = softclip(oldL * limR), wr = softclip(oldR * limR);
+
+            // ---- crossfade with the plain input while switching on / off (5 ms)
+            if (active) { if (fade < 1.0) { fade += fadeStep; if (fade > 1.0) fade = 1.0; } }
+            else if (fade > 0.0) { fade -= fadeStep; if (fade < 0.0) fade = 0.0; }
+            double ol2 = dryL * (1.0 - fade) + wl * fade, or2 = dryR * (1.0 - fade) + wr * fade;
+            pcm[2 * i] = (float)clampv(ol2, -1.0, 1.0); pcm[2 * i + 1] = (float)clampv(or2, -1.0, 1.0);
         }
     }
 };
