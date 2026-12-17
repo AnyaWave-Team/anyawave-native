@@ -146,7 +146,7 @@ impl DaveCtx {
         self.session.as_ref().and_then(|s| s.voice_privacy_code().map(|c| c.to_string()))
     }
 
-    /// hot path (every 20 ms per player). Plain copy when E2EE is not active / has no key yet.
+    /// hot path (every 20 ms per player). Plain copy only while E2EE is not active.
     /// davey leaves the standard Opus silence frame unencrypted on its own.
     pub fn encrypt(&mut self, frame: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         out.clear();
@@ -158,6 +158,7 @@ impl DaveCtx {
                     return Ok(());
                 }
             }
+            return Err("end-to-end encryption is on but has no usable key: frame dropped".into());
         }
         out.extend_from_slice(frame);
         Ok(())

@@ -30,19 +30,16 @@ pub const OP_MLS_INVALID_COMMIT: u8 = 31; // sent by the client as JSON
 
 pub const MAX_DAVE_VERSION: u16 = 1;
 
-pub fn identify(guild: u64, channel: u64, user: u64, session_id: &str, token: &str) -> Value {
-    // ids are strings in the voice protocol. The channel id is sent too (the newer region voice servers expect it).
-    let mut d = json!({
+pub fn identify(guild: u64, user: u64, session_id: &str, token: &str) -> Value {
+    json!({"op":0,"d":{
         "server_id": guild.to_string(), "user_id": user.to_string(),
         "session_id": session_id, "token": token,
-        "max_dave_protocol_version": MAX_DAVE_VERSION });
-    if channel != 0 { d["channel_id"] = json!(channel.to_string()); }
-    json!({"op": 0, "d": d})
+        "max_dave_protocol_version": MAX_DAVE_VERSION }})
 }
-/// continue a voice session after the websocket dropped (UDP and keys stay as they are)
 pub fn resume(guild: u64, session_id: &str, token: &str, seq_ack: i64) -> Value {
     json!({"op": OP_RESUME, "d": {"server_id": guild.to_string(), "session_id": session_id, "token": token, "seq_ack": seq_ack}})
 }
+pub fn silent(ssrc: u32) -> Value { json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}}) }
 pub fn select_protocol(ip: &str, port: u16, mode: &str) -> Value {
     json!({"op":1,"d":{"protocol":"udp","data":{"address":ip,"port":port,"mode":mode}}})
 }

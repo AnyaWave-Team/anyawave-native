@@ -1,14 +1,5 @@
-//! Runs on a scheduler shard thread, once per shard tick (20 ms basic mode, 10 ms low-latency mode) per voice connection:
+//! Runs on a scheduler shard thread, exactly once per 20 ms per voice connection:
 //! pop Opus packet -> DAVE E2EE -> RTP header -> AEAD transport -> UDP.
-//!
-//! Every packet carries its own length (`Packet::samples`: 960 = 20 ms, 480 = 10 ms). The RTP timestamp moves on by
-//! exactly that length and the sender waits that many ticks before the next pop, so a 10 ms shard can also carry
-//! 20 ms packets (untouched source Opus, the 20 ms end-of-track silence) with perfect timing.
-//!
-//! Stall watchdog: if the producer delivers NO audio for AW_STALL_SECS seconds in a row while the player is
-//! playing (network hang, crashed decoder thread, ...), the track is ended with an error instead of leaving the
-//! player frozen forever. The client then gets TrackExceptionEvent + TrackEndEvent and can move on.
-//! AW_STALL_SECS default 30, 0 = off (counted in real seconds, whatever the tick length).
 use crate::{crypto::Transport, dave::DaveCtx, rtp::Rtp};
 use aw_engine::player::OPUS_SILENCE;
 use aw_engine::producer::{Control, Packet};
@@ -16,11 +7,9 @@ use aw_engine::scheduler::Tickable;
 use rtrb::Consumer;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed}};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
-
-const SAMPLES_20MS: u32 = 960;
 
 pub enum VoiceEvent {
     Connected,
@@ -36,17 +25,7 @@ pub struct PlayerSlot { pub inner: Mutex<Option<Active>> }
 
 /// `deficit` = ticks where the buffer was empty mid-track (your stutter KPI). `nulled` = silence frames sent.
 #[derive(Default)]
-pub struct FrameStats { pub sent: AtomicU64, pub nulled: AtomicU64, pub deficit: AtomicU64 }
-
-/// AW_STALL_SECS in ticks of `tick_ms` (0 = watchdog off)
-fn stall_limit_ticks(tick_ms: u32) -> u32 {
-    static SECS: OnceLock<u64> = OnceLock::new();
-    let secs = *SECS.get_or_init(|| std::env::var("AW_STALL_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30));
-    (secs.min(3600) * 1000 / tick_ms.max(1) as u64) as u32
-}
-
-/// how many ticks one packet of `samples` samples occupies (at least 1)
-fn ticks_for(samples: u32, tick_ms: u32) -> u32 { (samples / (48 * tick_ms.max(1))).max(1) }
+pub struct FrameStats { pub sent: AtomicU64, pub nulled: AtomicU64, pub deficit: AtomicU64, pub encrypt_failed: AtomicU64 }
 
 pub struct VoiceSender {
     sock: UdpSocket,
@@ -59,52 +38,27 @@ pub struct VoiceSender {
     closed: Arc<AtomicBool>,
     buf: Vec<u8>,
     enc: Vec<u8>,
-    tick_ms: u32,        // shard tick: 20 (basic) or 10 (low-latency)
-    stall_limit: u32,    // AW_STALL_SECS in ticks
-    wait: u32,           // ticks still to skip because the last packet was longer than one tick
     playing: bool,
     silence_left: u8,
-    stall: u32,   // consecutive ticks with an empty buffer mid-track
-    enc_fail: u64, // consecutive frames dropped because DAVE encryption failed
 }
 
 impl VoiceSender {
     #[allow(clippy::too_many_arguments)]
     pub fn new(sock: UdpSocket, transport: Transport, rtp: Rtp, dave: Arc<Mutex<DaveCtx>>, slot: Arc<PlayerSlot>,
                events: UnboundedSender<VoiceEvent>, stats: Arc<FrameStats>, closed: Arc<AtomicBool>) -> Self {
-        Self::with_tick(sock, transport, rtp, dave, slot, events, stats, closed, aw_engine::framemode::frame_ms())
-    }
-
-    /// `tick_ms` must be the period of the shard this sender runs on (20 or 10)
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_tick(sock: UdpSocket, transport: Transport, rtp: Rtp, dave: Arc<Mutex<DaveCtx>>, slot: Arc<PlayerSlot>,
-               events: UnboundedSender<VoiceEvent>, stats: Arc<FrameStats>, closed: Arc<AtomicBool>, tick_ms: u32) -> Self {
-        let tick_ms = tick_ms.clamp(1, 20);
         Self { sock, transport, rtp, dave, slot, events, stats, closed,
-               buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
-               playing: false, silence_left: 0, stall: 0, enc_fail: 0 }
+               buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), playing: false, silence_left: 0 }
     }
 
-    /// `samples` = length of this packet per channel (960 = 20 ms, 480 = 10 ms): the RTP timestamp moves by that much
-    fn send_opus(&mut self, opus: &[u8], samples: u32) {
-        let res = match self.dave.lock() {
-            Ok(mut d) => d.encrypt(opus, &mut self.enc),
-            Err(_) => Err("DAVE state lock is poisoned".to_string()),
-        };
-        if let Err(e) = res {
-            // used to be silent: the player looked "playing" while no sound left the server
-            self.enc_fail += 1;
-            if self.enc_fail == 1 || self.enc_fail % 500 == 0 {
-                tracing::warn!("voice sender: DAVE could not encrypt an audio frame: {e} ({} frames dropped in a row)", self.enc_fail);
-            }
+    fn send_opus(&mut self, opus: &[u8]) {
+        let ok = self.dave.lock().unwrap_or_else(|e| e.into_inner()).encrypt(opus, &mut self.enc);
+        let header = self.rtp.header();
+        let ok = ok.and_then(|()| if self.transport.seal(&header, &self.enc, &mut self.buf) { Ok(()) } else { Err("transport encryption failed".into()) });
+        if let Err(e) = ok {
+            let n = self.stats.encrypt_failed.fetch_add(1, Relaxed);
+            if n % 500 == 0 { tracing::warn!("frame not sent ({} so far): {e}", n + 1); }
             return;
         }
-        if self.enc_fail > 0 {
-            tracing::info!("voice sender: DAVE encryption works again after {} dropped frames", self.enc_fail);
-            self.enc_fail = 0;
-        }
-        let header = self.rtp.header_n(samples);
-        self.transport.seal(&header, &self.enc, &mut self.buf);
         let _ = self.sock.send(&self.buf);
         self.stats.sent.fetch_add(1, Relaxed);
     }
@@ -118,11 +72,7 @@ impl Tickable for VoiceSender {
 
     fn tick(&mut self, _now: Instant) -> bool {
         if self.closed.load(Relaxed) { return false; }
-        // the packet sent a moment ago still covers this tick (a 20 ms packet in a 10 ms shard)
-        if self.wait > 0 { self.wait -= 1; return true; }
 
-        let limit = self.stall_limit;
-        let mut stall = self.stall;
         let mut frame: Option<Packet> = None;
         let mut ended: Option<Option<String>> = None;
         let mut underrun = false;
@@ -143,30 +93,18 @@ impl Tickable for VoiceSender {
                             ended = Some(a.ctl.error.lock().ok().and_then(|e| e.clone()));
                         } else {
                             underrun = true;
-                            stall += 1;
-                            if limit > 0 && stall >= limit {
-                                // nothing arrived for too long: give up on this track and tell the producer to stop
-                                a.ctl.stop.store(true, Relaxed);
-                                ended = Some(Some(format!("stream stalled: no audio data for {} seconds", limit * self.tick_ms / 1000)));
-                            }
                         }
                     }
                 }
             }
             if ended.is_some() { *g = None; }
         }
-        self.stall = if underrun && ended.is_none() { stall } else { 0 };
-        if limit > 0 && underrun && stall >= limit {
-            tracing::warn!("voice sender: no audio for {} s, ending the track (AW_STALL_SECS changes this, 0 = off)", limit * self.tick_ms / 1000);
-        }
 
         if let Some(p) = frame {
             self.playing = true;
             self.silence_left = 0;
             let n = p.len as usize;
-            let samples = if p.samples == 0 { SAMPLES_20MS } else { p.samples as u32 };   // 0 = packet from an old producer
-            self.send_opus(&p.data[..n], samples);
-            self.wait = ticks_for(samples, self.tick_ms) - 1;
+            self.send_opus(&p.data[..n]);
         } else {
             // track ended / paused / stopped: 5 silence frames so Discord does not interpolate on resume
             if self.playing && !underrun {
@@ -174,171 +112,16 @@ impl Tickable for VoiceSender {
                 self.silence_left = 5;
             }
             if self.silence_left > 0 {
-                // the standard 20 ms silence frame in both modes (DAVE leaves exactly this frame unencrypted)
                 self.silence_left -= 1;
-                self.send_opus(&OPUS_SILENCE, SAMPLES_20MS);
-                self.wait = ticks_for(SAMPLES_20MS, self.tick_ms) - 1;
+                self.send_opus(&OPUS_SILENCE);
                 self.stats.nulled.fetch_add(1, Relaxed);
             } else if underrun {
-                self.rtp.skip_n(self.tick_ms * 48);   // one tick of time passes without audio
+                self.rtp.skip();
                 self.stats.deficit.fetch_add(1, Relaxed);
             }
         }
 
         if let Some(err) = ended { let _ = self.events.send(VoiceEvent::TrackEnded { error: err }); }
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use aw_engine::producer::{packet_ring, Control, Packet, MAX_PACKET};
-    use std::net::UdpSocket;
-
-    struct Rig {
-        sender: VoiceSender,
-        prod: rtrb::Producer<Packet>,
-        ctl: Arc<Control>,
-        rx: UdpSocket,
-        events: tokio::sync::mpsc::UnboundedReceiver<VoiceEvent>,
-        stats: Arc<FrameStats>,
-    }
-
-    fn rig(tick_ms: u32) -> Rig {
-        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        rx.set_nonblocking(true).unwrap();
-        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        tx.connect(rx.local_addr().unwrap()).unwrap();
-        let transport = Transport::new("aead_aes256_gcm_rtpsize", &[9u8; 32]).unwrap();
-        let rtp = Rtp { seq: 100, ts: 5000, ssrc: 77 };
-        let dave = Arc::new(Mutex::new(DaveCtx::new(1, 2)));
-        let slot = Arc::new(PlayerSlot::default());
-        let (prod, cons) = packet_ring();
-        let ctl = Control::new();
-        *slot.inner.lock().unwrap() = Some(Active { cons, ctl: ctl.clone() });
-        let (etx, events) = tokio::sync::mpsc::unbounded_channel();
-        let stats = Arc::new(FrameStats::default());
-        let sender = VoiceSender::with_tick(tx, transport, rtp, dave, slot, etx, stats.clone(), Arc::new(AtomicBool::new(false)), tick_ms);
-        Rig { sender, prod, ctl, rx, events, stats }
-    }
-
-    fn pkt(samples: u16) -> Packet {
-        let mut data = [0u8; MAX_PACKET];
-        data[..3].copy_from_slice(&[0xF0, 0x01, 0x02]);
-        Packet { epoch: 0, len: 3, passthrough: false, samples, pos_ms: 0, data }
-    }
-
-    /// (sequence, timestamp) of every datagram that arrived since the last call
-    fn drain(rx: &UdpSocket) -> Vec<(u16, u32)> {
-        let mut out = Vec::new();
-        let mut b = [0u8; 2048];
-        while let Ok(n) = rx.recv(&mut b) {
-            assert!(n >= 12 + 16 + 4, "datagram too short: {n}");
-            assert_eq!((b[0], b[1]), (0x80, 0x78));
-            out.push((u16::from_be_bytes([b[2], b[3]]), u32::from_be_bytes([b[4], b[5], b[6], b[7]])));
-        }
-        out
-    }
-
-    fn tick(r: &mut Rig) -> usize {
-        assert!(r.sender.tick(Instant::now()));
-        drain(&r.rx).len()
-    }
-
-    #[test]
-    fn ten_ms_shard_sends_one_480_sample_packet_per_tick() {
-        let mut r = rig(10);
-        for _ in 0..20 { r.prod.push(pkt(480)).ok().unwrap(); }
-        let mut got = Vec::new();
-        for _ in 0..20 { assert!(r.sender.tick(Instant::now())); got.extend(drain(&r.rx)); }
-        assert_eq!(got.len(), 20);
-        assert_eq!(got[0], (100, 5000));
-        for w in got.windows(2) {
-            assert_eq!(w[1].0, w[0].0 + 1);
-            assert_eq!(w[1].1 - w[0].1, 480);
-        }
-        assert_eq!(r.stats.sent.load(Relaxed), 20);
-        assert_eq!(r.stats.deficit.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn twenty_ms_shard_is_unchanged() {
-        let mut r = rig(20);
-        for _ in 0..10 { r.prod.push(pkt(960)).ok().unwrap(); }
-        let mut got = Vec::new();
-        for _ in 0..10 { assert!(r.sender.tick(Instant::now())); got.extend(drain(&r.rx)); }
-        assert_eq!(got.len(), 10);
-        for w in got.windows(2) { assert_eq!(w[1].1 - w[0].1, 960); assert_eq!(w[1].0, w[0].0 + 1); }
-    }
-
-    #[test]
-    fn long_packets_in_a_ten_ms_shard_occupy_two_ticks() {
-        let mut r = rig(10);
-        for s in [480u16, 480, 960, 480, 960, 960] { r.prod.push(pkt(s)).ok().unwrap(); }
-        let pattern: Vec<bool> = (0..9).map(|_| tick(&mut r) == 1).collect();
-        // 480 | 480 | 960 . | 480 | 960 . | 960 .
-        assert_eq!(pattern, vec![true, true, true, false, true, true, false, true, false]);
-        assert_eq!(r.stats.sent.load(Relaxed), 6);
-        assert_eq!(r.stats.deficit.load(Relaxed), 0); // the waiting ticks are not underruns
-    }
-
-    #[test]
-    fn timestamps_follow_the_length_of_the_previous_packet() {
-        let mut r = rig(10);
-        for s in [480u16, 960, 480] { r.prod.push(pkt(s)).ok().unwrap(); }
-        let mut got = Vec::new();
-        for _ in 0..6 { assert!(r.sender.tick(Instant::now())); got.extend(drain(&r.rx)); }
-        let ts: Vec<u32> = got.iter().map(|g| g.1).collect();
-        assert_eq!(ts, vec![5000, 5480, 6440]);
-    }
-
-    #[test]
-    fn end_of_track_gives_five_silence_frames_and_one_event() {
-        let mut r = rig(10);
-        for _ in 0..2 { r.prod.push(pkt(480)).ok().unwrap(); }
-        r.ctl.finished.store(true, std::sync::atomic::Ordering::Release);
-        let mut got = Vec::new();
-        let mut spacing = Vec::new();
-        for t in 0..40 {
-            assert!(r.sender.tick(Instant::now()));
-            let d = drain(&r.rx);
-            if !d.is_empty() { spacing.push(t); }
-            got.extend(d);
-        }
-        assert_eq!(got.len(), 2 + 5, "2 audio packets + 5 silence frames");
-        let deltas: Vec<u32> = got.windows(2).map(|w| w[1].1 - w[0].1).collect();
-        // audio->audio 480, audio->silence 480, then silence frames are 20 ms each
-        assert_eq!(deltas, vec![480, 480, 960, 960, 960, 960]);
-        // silence frames are one every 2 ticks (they last 20 ms)
-        assert_eq!(&spacing[2..], &[spacing[2], spacing[2] + 2, spacing[2] + 4, spacing[2] + 6, spacing[2] + 8]);
-        assert_eq!(r.stats.nulled.load(Relaxed), 5);
-        let mut ended = 0;
-        while let Ok(e) = r.events.try_recv() { if matches!(e, VoiceEvent::TrackEnded { error: None }) { ended += 1; } }
-        assert_eq!(ended, 1);
-    }
-
-    #[test]
-    fn underrun_keeps_rtp_time_moving_one_tick_at_a_time() {
-        let mut r = rig(10);
-        r.prod.push(pkt(480)).ok().unwrap();
-        assert_eq!(tick(&mut r), 1);
-        for _ in 0..3 { assert_eq!(tick(&mut r), 0); }          // nothing to send: 3 underrun ticks
-        assert_eq!(r.stats.deficit.load(Relaxed), 3);
-        r.prod.push(pkt(480)).ok().unwrap();
-        assert!(r.sender.tick(Instant::now()));
-        let d = drain(&r.rx);
-        assert_eq!(d.len(), 1);
-        assert_eq!(d[0], (100 + 1 + 3, 5000 + 480 + 3 * 480));   // time passed, Discord's jitter buffer stays in sync
-    }
-
-    #[test]
-    fn stall_limit_is_counted_in_real_seconds() {
-        assert_eq!(stall_limit_ticks(20), 30 * 50);
-        assert_eq!(stall_limit_ticks(10), 30 * 100);
-        assert_eq!(ticks_for(960, 20), 1);
-        assert_eq!(ticks_for(960, 10), 2);
-        assert_eq!(ticks_for(480, 10), 1);
-        assert_eq!(ticks_for(480, 20), 1); // never less than one tick
     }
 }

@@ -66,64 +66,6 @@ pub fn connect(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<Playe
     h
 }
 
-/// a voice endpoint split into its parts
-#[derive(Debug, PartialEq)]
-struct Endpoint {
-    host: String,
-    port: Option<u16>,
-    /// "" or "/123456" (leading slash, no trailing slash, no query)
-    path: String,
-}
-
-/// "wss://C-ABC.discord.media:443/123?v=4 " -> host "c-abc.discord.media", port 443, path "/123".
-/// Only a plain host name, an optional port and a plain path are accepted, so nothing else can ever end up inside
-/// the connect URL.
-fn normalize_endpoint(raw: &str) -> Result<Endpoint, String> {
-    let mut s = raw.trim();
-    for scheme in ["wss://", "ws://", "https://", "http://"] {
-        if let Some(rest) = s.strip_prefix(scheme) { s = rest; break; }
-    }
-    let s = s.split(['?', '#']).next().unwrap_or("");
-    let (authority, path) = match s.find('/') {
-        Some(i) => (&s[..i], s[i..].trim_end_matches('/')),
-        None => (s, ""),
-    };
-    let authority = authority.trim_end_matches('.');
-    if authority.is_empty() { return Err("empty voice endpoint".to_string()); }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, pt)) => (h, Some(pt.parse::<u16>().map_err(|_| format!("voice endpoint has an invalid port '{pt}'"))?)),
-        None => (authority, None),
-    };
-    let host = host.to_ascii_lowercase();
-    if host.is_empty() || host.len() > 253 || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
-        return Err("voice endpoint is not a valid host name".to_string());
-    }
-    if path.len() > 200 || path.contains("..") || !path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~')) {
-        return Err("voice endpoint has a path that is not valid".to_string());
-    }
-    Ok(Endpoint { host, port, path: path.to_string() })
-}
-
-/// URLs to try, in order. The address exactly as Discord gave it comes first (port and path kept). A refused
-/// handshake on a custom port is retried once on the default port. Port 80 is plain HTTP: a secure websocket never
-/// works there. With a path, the form `<path>/?v=8` (what Discord's own client sends) is tried before `<path>?v=8`.
-fn endpoint_urls(e: &Endpoint) -> Vec<String> {
-    let hosts: Vec<String> = match e.port {
-        Some(pt) if pt != 80 && pt != 443 => vec![format!("{}:{pt}", e.host), e.host.clone()],
-        _ => vec![e.host.clone()],
-    };
-    let mut out = Vec::new();
-    for h in hosts {
-        if e.path.is_empty() {
-            out.push(format!("wss://{h}/?v=8"));
-        } else {
-            out.push(format!("wss://{h}{}/?v=8", e.path));
-            out.push(format!("wss://{h}{}?v=8", e.path));
-        }
-    }
-    out
-}
-
 fn conn_closed(h: &VoiceHandle) -> bool { h.closed.load(Relaxed) }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -167,37 +109,14 @@ struct Conn {
 enum Ev { Stop, Timeout, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
 
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
-    // Discord's endpoint is "host[:port][/path]": since 2026-12 it carries a PATH, for example
-    // "enam.discord.media:443/<channel id>". The URL is wss://<endpoint>/?v=8 with the endpoint taken WHOLE:
-    // cutting the path off answers HTTP 404. The port is kept too (the port-less address reaches another server
-    // that does not know this session -> close code 4006). Clients may add a scheme or a query, so it is cleaned first.
-    let ep = normalize_endpoint(&p.endpoint).map_err(|e| (1006u16, format!("connect: {e}")))?;
-    let mut ws_and_host = None;
-    let mut last_error = String::new();
-    for url in endpoint_urls(&ep) {
-        match open_ws(&url).await {
-            Ok(ws) => { ws_and_host = Some((ws, url)); break; }
-            Err(e) => {
-                // an HTTP answer (404, 403 ...) can carry a hint in its body: log a short, clean preview
-                let preview = match &e {
-                    tokio_tungstenite::tungstenite::Error::Http(r) => r.body().as_ref().map(|b| {
-                        String::from_utf8_lossy(b).chars().filter(|c| !c.is_control()).take(160).collect::<String>()
-                    }).filter(|t| !t.is_empty()).map(|t| format!(" body: {t}")).unwrap_or_default(),
-                    _ => String::new(),
-                };
-                tracing::warn!("voice[{}] websocket to {url} failed: {e}{preview}", p.guild_id);
-                last_error = format!("connect: {e} ({url})");
-            }
-        }
-        if conn_closed(&h) { return Ok(()); }
-    }
-    let Some((ws, host)) = ws_and_host else { return Err((1006u16, last_error)) };
+    let host = p.endpoint.trim_start_matches("wss://").split(':').next().unwrap_or("").to_string();
+    let ws = open_ws(&format!("wss://{host}/?v=8")).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
     tracing::info!("voice[{}] websocket connected to {host}", p.guild_id);
     let (tx, mut rx) = ws.split();
     let dave = Arc::new(Mutex::new(DaveCtx::new(p.user_id, p.channel_id)));
     let mut conn = Conn { tx, p: p.clone(), shard, slot, events, h, seq: -1, ssrc: 0, sock: None, hb_sent: None, hb_ms: None,
                           missed_acks: 0, ready: false, resumes: 0, dave };
-    conn.send_json(identify(p.guild_id, p.channel_id, p.user_id, &p.session_id, &p.token)).await?;
+    conn.send_json(identify(p.guild_id, p.user_id, &p.session_id, &p.token)).await?;
 
     loop {
         let Err((mut code, mut reason)) = conn.drive(&mut rx).await else { return Ok(()) };
@@ -209,7 +128,7 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
             let wait = Duration::from_millis(500 * (1u64 << (conn.resumes - 1).min(4)));
             tracing::warn!("voice[{}] connection lost ({code} {reason}), resume {}/{MAX_RESUMES} in {wait:?}", p.guild_id, conn.resumes);
             tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = conn.h.notify.notified() => return Ok(()) }
-            match open_ws(&host).await {
+            match open_ws(&format!("wss://{host}/?v=8")).await {
                 Ok(ws) => {
                     let (tx, new_rx) = ws.split();
                     conn.tx = tx;
@@ -244,7 +163,10 @@ impl Conn {
                 m = rx.next() => Ev::Msg(m),
             };
             match ev {
-                Ev::Stop => return Ok(()),
+                Ev::Stop => {
+                    if self.ssrc != 0 { let _ = self.send_json(silent(self.ssrc)).await; }
+                    return Ok(());
+                }
                 Ev::Timeout => return Err((1006, "voice handshake timed out".into())),
                 Ev::Beat => {
                     if self.hb_sent.is_some() {
@@ -291,13 +213,13 @@ impl Conn {
     /// id 0 = execute immediately and send no ready; otherwise tell the gateway we are ready (op 23)
     /// and wait for op 22 to actually switch keys.
     async fn begin_transition(&mut self, id: u16, ver: u16) -> Result<(), Fail> {
-        let r = { let mut d = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; d.prepare_transition(id, ver) };
+        let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.prepare_transition(id, ver) };
         if let Err(e) = r {
             tracing::warn!("voice[{}] dave: prepare_transition({id}, v{ver}) failed: {e}", self.p.guild_id);
             return self.recover(Some(id)).await;
         }
         if id == 0 {
-            let r = { let mut d = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; d.execute_transition(0) };
+            let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.execute_transition(0) };
             match r {
                 Ok(_) => tracing::info!("voice[{}] dave: initial transition executed (v{ver})", self.p.guild_id),
                 Err(e) => tracing::debug!("voice[{}] dave: execute_transition(0): {e}", self.p.guild_id),
@@ -311,7 +233,7 @@ impl Conn {
     /// unprocessable commit/welcome: tell the gateway, reset local group, send a fresh key package
     async fn recover(&mut self, id: Option<u16>) -> Result<(), Fail> {
         if let Some(id) = id { self.send_json(invalid_commit(id)).await?; }
-        let kp = { let mut d = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; let v = d.version.max(1); d.init(v) };
+        let kp = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); let v = d.version.max(1); d.init(v) };
         if let Some(kp) = kp.map_err(|e| (1011u16, e))? { self.send_bin(OP_MLS_KEY_PACKAGE, &kp).await?; }
         Ok(())
     }
@@ -338,12 +260,7 @@ impl Conn {
                 let (sock, my_ip, my_port) = tokio::task::spawn_blocking(move || -> std::io::Result<(UdpSocket, String, u16)> {
                     let s = udp::bind()?;
                     s.set_read_timeout(Some(Duration::from_secs(2)))?;
-                    let mut found = udp::discover(&s, addr, ssrc);
-                    for _ in 0..2 {
-                        if found.is_ok() { break; }
-                        found = udp::discover(&s, addr, ssrc);
-                    }
-                    let (ip, port) = found?;
+                    let (ip, port) = udp::discover(&s, addr, ssrc)?;
                     s.connect(addr)?;
                     s.set_nonblocking(true)?;
                     Ok((s, ip, port))
@@ -362,7 +279,7 @@ impl Conn {
 
                 tracing::info!("voice[{}] session description: mode={mode} dave_protocol_version={ver}", self.p.guild_id);
                 self.send_json(speaking(self.ssrc)).await?;
-                let kp = { let mut g = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; g.init(ver) };
+                let kp = { let mut g = self.dave.lock().unwrap_or_else(|e| e.into_inner()); g.init(ver) };
                 if let Some(kp) = kp.map_err(|e| (1011u16, e))? { self.send_bin(OP_MLS_KEY_PACKAGE, &kp).await?; }
 
                 let sock = self.sock.take().ok_or_else(|| (1011u16, "udp not ready".to_string()))?;
@@ -397,7 +314,7 @@ impl Conn {
             }
             OP_DAVE_EXECUTE_TRANSITION => {
                 let id = d["transition_id"].as_u64().unwrap_or(0) as u16;
-                let r = { let mut g = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; g.execute_transition(id) };
+                let r = { let mut g = self.dave.lock().unwrap_or_else(|e| e.into_inner()); g.execute_transition(id) };
                 match r {
                     Ok(true) => tracing::info!("voice[{}] dave: transition {id} executed", self.p.guild_id),
                     Ok(false) => tracing::debug!("voice[{}] dave: execute {id}: nothing pending", self.p.guild_id),
@@ -410,7 +327,7 @@ impl Conn {
                 let ver = d["protocol_version"].as_u64().unwrap_or(0) as u16;
                 let epoch = d["epoch"].as_u64().unwrap_or(0);
                 if epoch == 1 && ver > 0 {
-                    let kp = { let mut g = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; g.init(ver) };
+                    let kp = { let mut g = self.dave.lock().unwrap_or_else(|e| e.into_inner()); g.init(ver) };
                     if let Some(kp) = kp.map_err(|e| (1011u16, e))? { self.send_bin(OP_MLS_KEY_PACKAGE, &kp).await?; }
                 }
             }
@@ -426,12 +343,12 @@ impl Conn {
         let pl = &b[3..];
         match op {
             OP_MLS_EXTERNAL_SENDER => {
-                let r = { let mut d = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; d.set_external_sender(pl) };
+                let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.set_external_sender(pl) };
                 if let Err(e) = r { tracing::warn!("dave external sender: {e}"); }
             }
             OP_MLS_PROPOSALS => {
                 if pl.is_empty() { return Ok(()); }
-                let r = { let mut d = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?; d.process_proposals(pl[0], &pl[1..]) };
+                let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.process_proposals(pl[0], &pl[1..]) };
                 match r {
                     Ok(Some(cw)) => {
                         tracing::info!("voice[{}] dave: sending commit{}", self.p.guild_id, if cw.welcome.is_some() { "+welcome" } else { "" });
@@ -447,7 +364,7 @@ impl Conn {
                 if pl.len() < 2 { return Ok(()); }
                 let id = u16::from_be_bytes([pl[0], pl[1]]);
                 let (r, ver) = {
-                    let mut d = self.dave.lock().map_err(|_| (1011u16, "dave lock".to_string()))?;
+                    let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner());
                     let r = if op == OP_MLS_ANNOUNCE_COMMIT { d.process_commit(&pl[2..]) } else { d.process_welcome(&pl[2..]).map(|_| true) };
                     (r, d.version)
                 };
@@ -468,45 +385,10 @@ impl Conn {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn ep(host: &str, port: Option<u16>, path: &str) -> Endpoint { Endpoint { host: host.into(), port, path: path.into() } }
-
-    #[test]
-    fn endpoints_are_cleaned_and_keep_their_path() {
-        assert_eq!(normalize_endpoint("c-mad01-9952e77e.discord.media:2096"), Ok(ep("c-mad01-9952e77e.discord.media", Some(2096), "")));
-        assert_eq!(normalize_endpoint("sweetwater-12345.discord.media:2048"), Ok(ep("sweetwater-12345.discord.media", Some(2048), "")));
-        // since 2026-12: the endpoint carries a path (the channel id)
-        assert_eq!(normalize_endpoint("enam.discord.media:443/1564227670806364345"), Ok(ep("enam.discord.media", Some(443), "/1564227670806364345")));
-        assert_eq!(normalize_endpoint("enam.discord.media/123/"), Ok(ep("enam.discord.media", None, "/123")));
-        assert_eq!(normalize_endpoint("  wss://C-ABC.discord.media:2096/77?v=4#x "), Ok(ep("c-abc.discord.media", Some(2096), "/77")));
-        assert_eq!(normalize_endpoint("https://us-east1234.discord.media/"), Ok(ep("us-east1234.discord.media", None, "")));
-        assert_eq!(normalize_endpoint("us-east1234.discord.media."), Ok(ep("us-east1234.discord.media", None, "")));
-    }
-
+    use super::resumable;
     #[test]
     fn only_network_and_server_crashes_are_resumed() {
         assert!(resumable(1006) && resumable(4015));
         for c in [1000, 4004, 4006, 4009, 4014] { assert!(!resumable(c), "{c}"); }
-    }
-
-    #[test]
-    fn bad_endpoints_are_refused() {
-        for bad in ["", "   ", "wss://", "host:abc", "ho st.discord.media", "a@evil.example", "host:99999", ":2096",
-                    "enam.discord.media/../x", "enam.discord.media/a b", "enam.discord.media/%2e%2e", "enam.discord.media/a\\b"] {
-            assert!(normalize_endpoint(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn urls_keep_the_path_and_try_the_default_port_second() {
-        // the 2026-12 endpoint: the path must be in the URL, otherwise Discord answers 404
-        assert_eq!(endpoint_urls(&ep("enam.discord.media", Some(443), "/123")),
-                   vec!["wss://enam.discord.media/123/?v=8", "wss://enam.discord.media/123?v=8"]);
-        assert_eq!(endpoint_urls(&ep("a.discord.media", Some(2096), "")), vec!["wss://a.discord.media:2096/?v=8", "wss://a.discord.media/?v=8"]);
-        assert_eq!(endpoint_urls(&ep("a.discord.media", Some(2096), "/9")),
-                   vec!["wss://a.discord.media:2096/9/?v=8", "wss://a.discord.media:2096/9?v=8", "wss://a.discord.media/9/?v=8", "wss://a.discord.media/9?v=8"]);
-        assert_eq!(endpoint_urls(&ep("a.discord.media", Some(80), "")), vec!["wss://a.discord.media/?v=8"]);
-        assert_eq!(endpoint_urls(&ep("a.discord.media", None, "")), vec!["wss://a.discord.media/?v=8"]);
     }
 }
