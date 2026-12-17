@@ -1,15 +1,11 @@
 //! Lavalink password check.
 //!
-//! The server never stores the plaintext password. It stores only
-//!     AW_PASSWORD_DIGEST = HMAC-SHA256(key = AW_PEPPER, msg = password)   (64 hex chars)
-//! The pepper is a separate secret, so a leaked digest alone is not enough to test guesses offline.
-//! Lavalink clients still send the password in plaintext over the wire: run the server over HTTPS/WSS.
-//!
-//! Setup:
+//! Simple mode: AW_PASSWORD=<password, 8+ characters>.
+//! Digest mode (no plaintext in the environment):
 //!   AW_PEPPER=<random, >= 32 chars>  printf '%s' '<password>' | AW_PEPPER=... aw-server --make-digest
-//!   -> put the printed hex in AW_PASSWORD_DIGEST, put the same password in your Lavalink client.
-//!
-//! The server refuses to start without both variables. There is no default password.
+//!   -> put the printed hex in AW_PASSWORD_DIGEST, keep the same AW_PEPPER.
+//! Lavalink clients send the password over the wire: run the server over HTTPS/WSS.
+//! There is no default password.
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -19,6 +15,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MIN_PEPPER: usize = 32;
 const MIN_PASSWORD: usize = 20;
+const MIN_PLAIN: usize = 8;
 
 pub struct Auth {
     pepper: Vec<u8>,
@@ -56,8 +53,27 @@ fn read_pepper() -> Result<Vec<u8>, String> {
 }
 
 impl Auth {
-    /// Load from AW_PEPPER and AW_PASSWORD_DIGEST. Err => the server must not start.
+    /// Plain mode: the password itself is in AW_PASSWORD. The pepper is random and lives only in memory.
+    fn plain(password: &str) -> Result<Self, String> {
+        if password.len() < MIN_PLAIN {
+            return Err(format!("AW_PASSWORD must be at least {MIN_PLAIN} characters"));
+        }
+        let mut pepper = vec![0u8; 32];
+        getrandom::getrandom(&mut pepper).map_err(|e| format!("no random source: {e}"))?;
+        let digest = digest(&pepper, password.as_bytes());
+        Ok(Self { pepper, digest })
+    }
+
+    /// Two modes: AW_PASSWORD (simple), or AW_PEPPER + AW_PASSWORD_DIGEST (no plaintext stored).
+    /// The digest mode wins when AW_PASSWORD_DIGEST is set. Err => the server must not start.
     pub fn from_env() -> Result<Self, String> {
+        let set = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        if set("AW_PASSWORD_DIGEST").is_none() {
+            let Some(pw) = set("AW_PASSWORD") else {
+                return Err("set AW_PASSWORD (or AW_PEPPER + AW_PASSWORD_DIGEST)".into());
+            };
+            return Self::plain(&pw);
+        }
         let pepper = read_pepper()?;
         let hex = std::env::var("AW_PASSWORD_DIGEST").map_err(|_| {
             "AW_PASSWORD_DIGEST is not set (create it with: aw-server --make-digest)".to_string()
@@ -140,6 +156,14 @@ mod tests {
         for _ in 0..MAX_FAILS { assert!(!t.blocked(a)); t.fail(a); }
         assert!(t.blocked(a));
         assert!(!t.blocked(b));
+    }
+
+    #[test]
+    fn plain_mode_checks_the_password() {
+        let a = Auth::plain("youshallnotpass").unwrap();
+        assert!(a.check("youshallnotpass"));
+        assert!(!a.check("youshallnotpas"));
+        assert!(Auth::plain("short").is_err());
     }
 
     #[test]
