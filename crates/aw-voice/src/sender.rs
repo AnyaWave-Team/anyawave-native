@@ -111,6 +111,11 @@ impl VoiceSender {
 }
 
 impl Tickable for VoiceSender {
+    fn on_panic(&mut self) {
+        self.closed.store(true, Relaxed);
+        let _ = self.events.send(VoiceEvent::Closed { code: 4000, reason: "internal audio error, please reconnect".into() });
+    }
+
     fn tick(&mut self, _now: Instant) -> bool {
         if self.closed.load(Relaxed) { return false; }
         // the packet sent a moment ago still covers this tick (a 20 ms packet in a 10 ms shard)
@@ -122,7 +127,7 @@ impl Tickable for VoiceSender {
         let mut ended: Option<Option<String>> = None;
         let mut underrun = false;
         {
-            let Ok(mut g) = self.slot.inner.lock() else { return true };
+            let mut g = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(a) = g.as_mut() {
                 if !a.ctl.paused.load(Relaxed) {
                     let ep = a.ctl.epoch.load(Relaxed);

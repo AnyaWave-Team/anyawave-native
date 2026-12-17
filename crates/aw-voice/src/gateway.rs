@@ -9,7 +9,9 @@ pub const OP_HEARTBEAT: u8 = 3;
 pub const OP_SESSION_DESC: u8 = 4;
 pub const OP_SPEAKING: u8 = 5;
 pub const OP_HEARTBEAT_ACK: u8 = 6;
+pub const OP_RESUME: u8 = 7;
 pub const OP_HELLO: u8 = 8;
+pub const OP_RESUMED: u8 = 9;
 pub const OP_CLIENTS_CONNECT: u8 = 11;   // {"user_ids":["..."]}
 pub const OP_CLIENT_DISCONNECT: u8 = 13; // {"user_id":"..."}
 // DAVE (JSON)
@@ -36,6 +38,10 @@ pub fn identify(guild: u64, channel: u64, user: u64, session_id: &str, token: &s
         "max_dave_protocol_version": MAX_DAVE_VERSION });
     if channel != 0 { d["channel_id"] = json!(channel.to_string()); }
     json!({"op": 0, "d": d})
+}
+/// continue a voice session after the websocket dropped (UDP and keys stay as they are)
+pub fn resume(guild: u64, session_id: &str, token: &str, seq_ack: i64) -> Value {
+    json!({"op": OP_RESUME, "d": {"server_id": guild.to_string(), "session_id": session_id, "token": token, "seq_ack": seq_ack}})
 }
 pub fn select_protocol(ip: &str, port: u16, mode: &str) -> Value {
     json!({"op":1,"d":{"protocol":"udp","data":{"address":ip,"port":port,"mode":mode}}})

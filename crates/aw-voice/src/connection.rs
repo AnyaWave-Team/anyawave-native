@@ -4,7 +4,7 @@ use crate::dave::DaveCtx;
 use crate::gateway::*;
 use crate::{crypto::Transport, rtp::Rtp, sender::*, udp};
 use aw_engine::scheduler::Tickable;
-use futures_util::{stream::SplitSink, SinkExt, StreamExt};
+use futures_util::{stream::{SplitSink, SplitStream}, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
@@ -36,6 +36,8 @@ pub struct VoiceHandle {
     notify: Arc<Notify>,
 }
 impl VoiceHandle {
+    /// true once this connection is finished for good (a new one is needed)
+    pub fn is_closed(&self) -> bool { self.closed.load(Relaxed) }
     pub fn close(&self) {
         self.closed.store(true, Relaxed);
         self.notify.notify_one();
@@ -124,6 +126,25 @@ fn endpoint_urls(e: &Endpoint) -> Vec<String> {
 
 fn conn_closed(h: &VoiceHandle) -> bool { h.closed.load(Relaxed) }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// time from websocket open until audio can be sent (or until a resume is confirmed)
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// heartbeats in a row without an answer before the connection is treated as dead
+const MAX_MISSED_ACKS: u8 = 2;
+const MAX_RESUMES: u32 = 5;
+
+/// 1006 = the network connection broke, 4015 = the voice server crashed. Everything else is final.
+fn resumable(code: u16) -> bool { matches!(code, 1006 | 4015) }
+
+type Rx = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+
+async fn open_ws(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::Error> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url)).await {
+        Ok(r) => r.map(|(ws, _)| ws),
+        Err(_) => Err(tokio_tungstenite::tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into())),
+    }
+}
+
 struct Conn {
     tx: Tx,
     p: VoiceParams,
@@ -136,10 +157,14 @@ struct Conn {
     sock: Option<UdpSocket>,
     hb_sent: Option<Instant>,
     hb_ms: Option<u64>,
+    missed_acks: u8,
+    /// false while a handshake or a resume is still waiting for its answer
+    ready: bool,
+    resumes: u32,
     dave: Arc<Mutex<DaveCtx>>,
 }
 
-enum Ev { Stop, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
+enum Ev { Stop, Timeout, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
 
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
     // Discord's endpoint is "host[:port][/path]": since 2026-12 it carries a PATH, for example
@@ -150,8 +175,8 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
     let mut ws_and_host = None;
     let mut last_error = String::new();
     for url in endpoint_urls(&ep) {
-        match connect_async(url.as_str()).await {
-            Ok((ws, _)) => { ws_and_host = Some((ws, url)); break; }
+        match open_ws(&url).await {
+            Ok(ws) => { ws_and_host = Some((ws, url)); break; }
             Err(e) => {
                 // an HTTP answer (404, 403 ...) can carry a hint in its body: log a short, clean preview
                 let preview = match &e {
@@ -169,40 +194,84 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
     let Some((ws, host)) = ws_and_host else { return Err((1006u16, last_error)) };
     tracing::info!("voice[{}] websocket connected to {host}", p.guild_id);
     let (tx, mut rx) = ws.split();
-    let notify = h.notify.clone();
     let dave = Arc::new(Mutex::new(DaveCtx::new(p.user_id, p.channel_id)));
-    let mut conn = Conn { tx, p: p.clone(), shard, slot, events, h, seq: -1, ssrc: 0, sock: None, hb_sent: None, hb_ms: None, dave };
+    let mut conn = Conn { tx, p: p.clone(), shard, slot, events, h, seq: -1, ssrc: 0, sock: None, hb_sent: None, hb_ms: None,
+                          missed_acks: 0, ready: false, resumes: 0, dave };
     conn.send_json(identify(p.guild_id, p.channel_id, p.user_id, &p.session_id, &p.token)).await?;
 
-    let mut hb: Option<tokio::time::Interval> = None;
     loop {
-        if conn.h.closed.load(Relaxed) { break; }
-        let ev = tokio::select! {
-            _ = notify.notified() => Ev::Stop,
-            _ = async { match hb.as_mut() { Some(i) => { i.tick().await; } None => std::future::pending::<()>().await } } => Ev::Beat,
-            m = rx.next() => Ev::Msg(m),
-        };
-        match ev {
-            Ev::Stop => break,
-            Ev::Beat => conn.heartbeat().await?,
-            Ev::Msg(None) => return Err((1006, "websocket stream ended".into())),
-            Ev::Msg(Some(Err(e))) => return Err((1006, e.to_string())),
-            Ev::Msg(Some(Ok(m))) => match m {
-                Message::Text(t) => conn.on_text(&t).await?,
-                Message::Binary(b) => conn.on_binary(&b).await?,
-                Message::Close(cf) => {
-                    let (c, r) = cf.map(|c| (u16::from(c.code), c.reason.to_string())).unwrap_or((1005, String::new()));
-                    return Err((c, r));
+        let Err((mut code, mut reason)) = conn.drive(&mut rx).await else { return Ok(()) };
+        // resume: only once audio is set up; the sender keeps running meanwhile
+        loop {
+            if conn_closed(&conn.h) { return Ok(()); }
+            if !resumable(code) || !conn.h.connected.load(Relaxed) || conn.resumes >= MAX_RESUMES { return Err((code, reason)); }
+            conn.resumes += 1;
+            let wait = Duration::from_millis(500 * (1u64 << (conn.resumes - 1).min(4)));
+            tracing::warn!("voice[{}] connection lost ({code} {reason}), resume {}/{MAX_RESUMES} in {wait:?}", p.guild_id, conn.resumes);
+            tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = conn.h.notify.notified() => return Ok(()) }
+            match open_ws(&host).await {
+                Ok(ws) => {
+                    let (tx, new_rx) = ws.split();
+                    conn.tx = tx;
+                    rx = new_rx;
+                    conn.hb_sent = None;
+                    conn.hb_ms = None;
+                    conn.missed_acks = 0;
+                    conn.ready = false;
+                    match conn.send_json(resume(p.guild_id, &p.session_id, &p.token, conn.seq)).await {
+                        Ok(()) => break,
+                        Err(e) => { code = e.0; reason = e.1; }
+                    }
                 }
-                _ => {}
-            },
+                Err(e) => { code = 1006; reason = format!("reconnect: {e}"); }
+            }
         }
-        if let Some(ms) = conn.hb_ms.take() { hb = Some(tokio::time::interval(Duration::from_millis(ms.max(1000)))); }
     }
-    Ok(())
 }
 
 impl Conn {
+    /// Read one websocket until it fails (Err) or the player closes the connection (Ok).
+    async fn drive(&mut self, rx: &mut Rx) -> Result<(), Fail> {
+        let notify = self.h.notify.clone();
+        let mut hb: Option<tokio::time::Interval> = None;
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        loop {
+            if self.h.closed.load(Relaxed) { return Ok(()); }
+            let ev = tokio::select! {
+                _ = notify.notified() => Ev::Stop,
+                _ = tokio::time::sleep_until(deadline), if !self.ready => Ev::Timeout,
+                _ = async { match hb.as_mut() { Some(i) => { i.tick().await; } None => std::future::pending::<()>().await } } => Ev::Beat,
+                m = rx.next() => Ev::Msg(m),
+            };
+            match ev {
+                Ev::Stop => return Ok(()),
+                Ev::Timeout => return Err((1006, "voice handshake timed out".into())),
+                Ev::Beat => {
+                    if self.hb_sent.is_some() {
+                        self.missed_acks += 1;
+                        if self.missed_acks >= MAX_MISSED_ACKS { return Err((1006, "heartbeat not answered".into())); }
+                    }
+                    self.heartbeat().await?;
+                }
+                Ev::Msg(None) => return Err((1006, "websocket stream ended".into())),
+                Ev::Msg(Some(Err(e))) => return Err((1006, e.to_string())),
+                Ev::Msg(Some(Ok(m))) => match m {
+                    Message::Text(t) => self.on_text(&t).await?,
+                    Message::Binary(b) => self.on_binary(&b).await?,
+                    Message::Close(cf) => {
+                        let (c, r) = cf.map(|c| (u16::from(c.code), c.reason.to_string())).unwrap_or((1005, String::new()));
+                        return Err((c, r));
+                    }
+                    _ => {}
+                },
+            }
+            if let Some(ms) = self.hb_ms.take() {
+                let mut i = tokio::time::interval(Duration::from_millis(ms.max(1000)));
+                i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                hb = Some(i);
+            }
+        }
+    }
     async fn send_json(&mut self, v: Value) -> Result<(), Fail> {
         self.tx.send(Message::Text(v.to_string())).await.map_err(|e| (1006u16, e.to_string()))
     }
@@ -254,6 +323,7 @@ impl Conn {
         match v["op"].as_u64().unwrap_or(999) as u8 {
             OP_HELLO => { self.hb_ms = d["heartbeat_interval"].as_f64().map(|x| x as u64); }
             OP_HEARTBEAT_ACK => {
+                self.missed_acks = 0;
                 if let Some(t0) = self.hb_sent.take() { self.h.ping_ms.store(t0.elapsed().as_millis() as i64, Relaxed); }
             }
             OP_READY => {
@@ -267,8 +337,13 @@ impl Conn {
                 let ssrc = self.ssrc;
                 let (sock, my_ip, my_port) = tokio::task::spawn_blocking(move || -> std::io::Result<(UdpSocket, String, u16)> {
                     let s = udp::bind()?;
-                    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-                    let (ip, port) = udp::discover(&s, addr, ssrc)?;
+                    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut found = udp::discover(&s, addr, ssrc);
+                    for _ in 0..2 {
+                        if found.is_ok() { break; }
+                        found = udp::discover(&s, addr, ssrc);
+                    }
+                    let (ip, port) = found?;
                     s.connect(addr)?;
                     s.set_nonblocking(true)?;
                     Ok((s, ip, port))
@@ -296,8 +371,14 @@ impl Conn {
                 let sender = VoiceSender::new(sock, transport, rtp, self.dave.clone(), self.slot.clone(),
                                               self.events.clone(), self.h.stats.clone(), self.h.closed.clone());
                 self.shard.send(Box::new(sender)).map_err(|_| (1011u16, "scheduler down".to_string()))?;
+                self.ready = true;
                 self.h.connected.store(true, Relaxed);
                 let _ = self.events.send(VoiceEvent::Connected);
+            }
+            OP_RESUMED => {
+                self.ready = true;
+                self.resumes = 0;
+                tracing::info!("voice[{}] session resumed", self.p.guild_id);
             }
             OP_CLIENTS_CONNECT => {
                 let ids: Vec<u64> = d["user_ids"].as_array()
@@ -401,6 +482,12 @@ mod tests {
         assert_eq!(normalize_endpoint("  wss://C-ABC.discord.media:2096/77?v=4#x "), Ok(ep("c-abc.discord.media", Some(2096), "/77")));
         assert_eq!(normalize_endpoint("https://us-east1234.discord.media/"), Ok(ep("us-east1234.discord.media", None, "")));
         assert_eq!(normalize_endpoint("us-east1234.discord.media."), Ok(ep("us-east1234.discord.media", None, "")));
+    }
+
+    #[test]
+    fn only_network_and_server_crashes_are_resumed() {
+        assert!(resumable(1006) && resumable(4015));
+        for c in [1000, 4004, 4006, 4009, 4014] { assert!(!resumable(c), "{c}"); }
     }
 
     #[test]
