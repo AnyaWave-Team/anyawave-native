@@ -1,0 +1,371 @@
+//! Plugin system. A plugin turns an identifier (link or "prefix:query") into Lavalink tracks.
+//!
+//!   soundcloud   stream + metadata   (always on: it is the audio source for the other plugins)
+//!   youtube      metadata            (video / playlist links, ytsearch:)   -> audio is matched on SoundCloud
+//!   spotify      metadata            (track / album / playlist / artist links) -> audio is matched on SoundCloud
+//!   applemusic   metadata            (song / album / playlist links, amsearch:) -> audio is matched on SoundCloud
+//!   deezer       metadata            (track / album / playlist / artist links, dzsearch:) -> audio is matched on SoundCloud
+//!   tidal        metadata            (official TIDAL API, needs AW_TIDAL_CLIENT_ID / _SECRET; links, tidalsearch:) -> audio is matched on SoundCloud
+//!   audius       stream + metadata   (track / playlist / album / artist links, ausearch:) -> played from Audius itself
+//!   bandcamp     stream + metadata   (track / album pages, bcsearch:) -> played from Bandcamp itself (free MP3 stream)
+//!   qqmusic      metadata            (song / album / playlist / toplist / singer links, qqsearch:) -> audio is matched on SoundCloud
+//!   joox         metadata            (song / album / artist links, jooxsearch:) -> audio is matched on SoundCloud
+//!   amazonmusic  metadata            (track / album / playlist / artist links, no search) -> audio is matched on SoundCloud
+//!   radio        live streams        (50,000+ stations from Radio Browser, radiosearch:, radio:<uuid>) -> played from the station itself
+//!
+//! Metadata-only plugins never download audio from their own service (audius and bandcamp are different: they play
+//! their own streams; bandcamp stores a hidden `aw-bandcamp:` token and reads the real MP3 URL when the track starts). Each track keeps the ORIGINAL title, artist,
+//! cover art and link, and carries a hidden "play" URL (`aw-resolve:...`). When the player opens the track, the engine
+//! calls `resolve::resolve_play_url`, which finds the best audio match at that moment (so nothing expires):
+//! SoundCloud first, then Audius (see resolve.rs).
+//!
+//! Remote plugins (any language, separate process, no recompiling): see remote.rs and docs/plugin-protocol.md.
+//!
+//! Add a plugin: create `plugins/<name>.rs` with a struct that implements `Plugin`, add `mod <name>;` below and one
+//! line in `init()`. Nothing else in the server changes.
+//!
+//! Settings: AW_PLUGINS=youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic
+//!           ,radio (default: all eleven; soundcloud is always on).
+//!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
+//!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
+//!           AW_PLUGIN_TIMEOUT_SECONDS=30 (a load that takes longer gives an error; 0 = no deadline)
+//!           AW_PLUGIN_MAX_PARALLEL=16 (loads running at the same time; more get "busy"; 0 = no limit)
+//! Plugin code must never panic: the release build uses panic = "abort", so a panic would stop the whole server.
+use crate::bootlog;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{atomic::{AtomicUsize, Ordering}, mpsc::RecvTimeoutError, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+mod amazonmusic;
+mod applemusic;
+mod audius;
+mod bandcamp;
+mod deezer;
+mod joox;
+mod qqmusic;
+mod radio;
+mod remote;
+mod resolve;
+mod soundcloud;
+mod spotify;
+mod tidal;
+mod util;
+mod youtube;
+
+pub enum Loaded {
+    Track(Value),
+    Playlist { name: String, tracks: Vec<Value> },
+    Search(Vec<Value>),
+    Empty,
+}
+
+pub trait Plugin: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn describes(&self) -> &'static str;
+    /// value of `info.sourceName` for its tracks
+    fn source_name(&self) -> &'static str;
+    /// cheap check, no network
+    fn handles(&self, id: &str) -> bool;
+    /// blocking (network): runs on the blocking pool
+    fn load(&self, id: &str) -> Result<Loaded, String>;
+}
+
+static REG: OnceLock<Vec<Box<dyn Plugin>>> = OnceLock::new();
+
+fn registry() -> &'static [Box<dyn Plugin>] {
+    REG.get().map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+// ------------------------------------------------------------------ load cache
+// The same link or search is often asked many times in a row (several servers, retries, queue refills).
+// Only successful answers are kept; errors and "empty" are never cached.
+static CACHE: Mutex<Option<HashMap<String, (Instant, Value)>>> = Mutex::new(None);
+const CACHE_DEFAULT_SECS: u64 = 300;
+const CACHE_MAX: usize = 200;
+
+/// Err(raw value) when AW_PLUGIN_CACHE_SECONDS is set but is not a number
+fn cache_ttl_from_env() -> Result<Duration, String> {
+    match std::env::var("AW_PLUGIN_CACHE_SECONDS") {
+        Err(_) => Ok(Duration::from_secs(CACHE_DEFAULT_SECS)),
+        Ok(v) => v.trim().parse::<u64>().map(Duration::from_secs).map_err(|_| v),
+    }
+}
+
+fn cache_ttl() -> Duration {
+    static TTL: OnceLock<Duration> = OnceLock::new();
+    *TTL.get_or_init(|| cache_ttl_from_env().unwrap_or(Duration::from_secs(CACHE_DEFAULT_SECS)))
+}
+
+fn cache_get(id: &str) -> Option<Value> {
+    let ttl = cache_ttl();
+    if ttl.is_zero() { return None; }
+    let g = CACHE.lock().ok()?;
+    let (t, v) = g.as_ref()?.get(id)?;
+    if t.elapsed() < ttl { Some(v.clone()) } else { None }
+}
+
+fn cache_put(id: &str, v: &Value) {
+    let ttl = cache_ttl();
+    if ttl.is_zero() { return; }
+    if let Ok(mut g) = CACHE.lock() {
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= CACHE_MAX { m.retain(|_, (t, _)| t.elapsed() < ttl); }
+        if m.len() >= CACHE_MAX { m.clear(); }
+        m.insert(id.to_string(), (Instant::now(), v.clone()));
+    }
+}
+
+// ------------------------------------------------------------------ stability: input check, deadline, parallel cap
+fn env_u64(name: &str, default: u64) -> Result<u64, String> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(v) => v.trim().parse::<u64>().map_err(|_| v),
+    }
+}
+
+const TIMEOUT_DEFAULT_SECS: u64 = 30;
+const PARALLEL_DEFAULT: u64 = 16;
+
+struct Limits {
+    timeout: Duration,
+    max_parallel: usize,
+}
+
+fn limits() -> &'static Limits {
+    static L: OnceLock<Limits> = OnceLock::new();
+    L.get_or_init(|| Limits {
+        timeout: Duration::from_secs(env_u64("AW_PLUGIN_TIMEOUT_SECONDS", TIMEOUT_DEFAULT_SECS).unwrap_or(TIMEOUT_DEFAULT_SECS)),
+        max_parallel: env_u64("AW_PLUGIN_MAX_PARALLEL", PARALLEL_DEFAULT).unwrap_or(PARALLEL_DEFAULT) as usize,
+    })
+}
+
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// One running plugin load. It is given back when the worker thread ends, even if the caller stopped waiting
+/// long ago, so slow loads can never pile up without limit.
+struct Slot;
+
+impl Slot {
+    fn take(max: usize) -> Option<Slot> {
+        let before = IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        if max > 0 && before >= max {
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            None
+        } else {
+            Some(Slot)
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Some(reason) when the identifier must not reach a plugin at all
+fn bad_identifier(id: &str) -> Option<&'static str> {
+    if id.len() > 2000 { return Some("identifier is too long (2000 characters at most)"); }
+    if id.chars().any(|c| c.is_control()) { return Some("identifier contains control characters"); }
+    None
+}
+
+/// Runs `f` on its own thread and waits at most `d` for the answer (`d` = 0: run it right here, no deadline).
+/// A job that overruns keeps running in the background until its own HTTP timeouts end it.
+fn run_with_deadline<T: Send + 'static>(d: Duration, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    if d.is_zero() { return Ok(f()); }
+    let (tx, rx) = std::sync::mpsc::channel::<T>();
+    let spawned = std::thread::Builder::new().name("aw-plugin-load".to_string()).spawn(move || { let _ = tx.send(f()); });
+    if spawned.is_err() { return Err("could not start a worker thread".to_string()); }
+    match rx.recv_timeout(d) {
+        Ok(v) => Ok(v),
+        Err(RecvTimeoutError::Timeout) => Err(format!("took longer than {} s, try again", d.as_secs())),
+        Err(RecvTimeoutError::Disconnected) => Err("worker stopped unexpectedly".to_string()),
+    }
+}
+
+/// Build the plugin list, print it, and install the audio resolver hook into the engine.
+pub fn init() {
+    let want: Vec<String> = match std::env::var("AW_PLUGINS") {
+        Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
+        _ => ["youtube", "spotify", "applemusic", "deezer", "tidal", "audius", "bandcamp", "qqmusic", "joox", "amazonmusic", "radio"].iter().map(|s| s.to_string()).collect(),
+    };
+    let mut reg: Vec<Box<dyn Plugin>> = vec![Box::new(soundcloud::SoundCloud)];
+    let mut seen: Vec<String> = Vec::new();
+    for w in &want {
+        if seen.contains(w) { continue; }
+        seen.push(w.clone());
+        match w.as_str() {
+            "youtube" => reg.push(Box::new(youtube::YouTube)),
+            "spotify" => reg.push(Box::new(spotify::Spotify)),
+            "applemusic" | "apple" | "apple-music" => reg.push(Box::new(applemusic::AppleMusic)),
+            "deezer" => reg.push(Box::new(deezer::Deezer)),
+            "tidal" => {
+                reg.push(Box::new(tidal::Tidal));
+                // the official TIDAL API needs a free developer app; say so at start-up instead of failing later
+                if let Some(problem) = tidal::config_problem() { bootlog::warn("Plugin: tidal", &problem); }
+            }
+            "audius" => reg.push(Box::new(audius::Audius)),
+            "bandcamp" => reg.push(Box::new(bandcamp::Bandcamp)),
+            "qqmusic" | "qq" | "qq-music" => reg.push(Box::new(qqmusic::QqMusic)),
+            "joox" => reg.push(Box::new(joox::Joox)),
+            "amazonmusic" | "amazon" | "amazon-music" => reg.push(Box::new(amazonmusic::AmazonMusic)),
+            "radio" | "radiobrowser" | "radio-browser" => reg.push(Box::new(radio::Radio)),
+            "soundcloud" => {}
+            other => bootlog::warn("Plugin (AW_PLUGINS)", &format!("unknown plugin '{other}' ignored")),
+        }
+    }
+    for p in &reg {
+        bootlog::ok(&format!("Plugin: {}", p.name()), p.describes());
+    }
+    // remote plugins (protocol aw-plugin/1): built-in plugins come first, so a remote plugin can never take over
+    // links that a built-in plugin handles
+    let (remote_plugins, remote_warnings) = remote::load_manifests();
+    for w in &remote_warnings {
+        bootlog::warn("Remote plugin", w);
+    }
+    for m in &remote_plugins {
+        bootlog::ok(&format!("Remote plugin: {}", m.name), &remote::summary(m));
+        if !m.prefixes.is_empty() || !m.hosts.is_empty() {
+            reg.push(Box::new(remote::RemoteSource::new(m.clone())));
+        }
+    }
+    remote::start(remote_plugins);
+    bootlog::ok("Audio matching", &resolve::describe());
+    match cache_ttl_from_env() {
+        Ok(d) if d.is_zero() => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", "off"),
+        Ok(d) => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("{} s", d.as_secs())),
+        Err(v) => bootlog::warn("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("invalid value '{v}', using default: {CACHE_DEFAULT_SECS} s")),
+    }
+    match env_u64("AW_PLUGIN_TIMEOUT_SECONDS", TIMEOUT_DEFAULT_SECS) {
+        Ok(0) => bootlog::ok("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", "off"),
+        Ok(n) => bootlog::ok("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", &format!("{n} s")),
+        Err(v) => bootlog::warn("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", &format!("invalid value '{v}', using default: {TIMEOUT_DEFAULT_SECS} s")),
+    }
+    match env_u64("AW_PLUGIN_MAX_PARALLEL", PARALLEL_DEFAULT) {
+        Ok(0) => bootlog::ok("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", "no limit"),
+        Ok(n) => bootlog::ok("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", &format!("{n} at once")),
+        Err(v) => bootlog::warn("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", &format!("invalid value '{v}', using default: {PARALLEL_DEFAULT} at once")),
+    }
+    let _ = REG.set(reg);
+    aw_engine::sources::set_url_resolver(resolve_any);
+}
+
+/// The one engine hook: Bandcamp tokens first (their MP3 URL is read from the page at play time), then radio
+/// stations (their current stream address is asked from Radio Browser), then the audio matching of the
+/// metadata-only plugins (resolve.rs). Every other URL: None, the engine opens it as it is.
+fn resolve_any(u: &str) -> Option<Result<String, String>> {
+    bandcamp::resolve_play(u).or_else(|| radio::resolve_play(u)).or_else(|| resolve::resolve_play_url(u))
+}
+
+/// Lavalink loadtracks answer for `id`, or None when no plugin handles it (the old code path then runs).
+pub fn load(id: &str) -> Option<Value> {
+    let p = registry().iter().find(|p| p.handles(id))?;
+    if let Some(hit) = cache_get(id) { return Some(hit); }
+    if let Some(why) = bad_identifier(id) { return Some(crate::load_error(why.to_string())); }
+    let lim = limits();
+    let Some(slot) = Slot::take(lim.max_parallel) else {
+        return Some(crate::load_error("plugins are busy, try again in a moment".to_string()));
+    };
+    let plugin: &'static dyn Plugin = &**p;
+    let owned = id.to_string();
+    let result = match run_with_deadline(lim.timeout, move || { let _slot = slot; plugin.load(&owned) }) {
+        Ok(r) => r,
+        Err(why) => Err(format!("{}: {why}", p.name())),
+    };
+    let out = match result {
+        Ok(Loaded::Track(t)) => json!({"loadType":"track","data":t}),
+        Ok(Loaded::Playlist { name, tracks }) => json!({"loadType":"playlist","data":{
+            "info":{"name":name,"selectedTrack":-1},"pluginInfo":{},"tracks":tracks}}),
+        Ok(Loaded::Search(v)) if !v.is_empty() => json!({"loadType":"search","data":v}),
+        Ok(_) => json!({"loadType":"empty","data":{}}),
+        Err(e) => crate::load_error(e),
+    };
+    if matches!(out["loadType"].as_str(), Some("track") | Some("playlist") | Some("search")) { cache_put(id, &out); }
+    Some(out)
+}
+
+/// for /v4/info "plugins"
+pub fn describe() -> Value {
+    let mut v: Vec<Value> = registry().iter()
+        .filter(|p| !remote::describe().iter().any(|r| r["name"] == p.name()))
+        .map(|p| json!({"name":p.name(),"version":env!("CARGO_PKG_VERSION"),"description":p.describes()}))
+        .collect();
+    v.extend(remote::describe());
+    Value::Array(v)
+}
+
+/// A player event (TrackStartEvent, TrackEndEvent, ...) for the remote plugins that asked for it. Never blocks.
+pub fn publish_event(ev: &Value) {
+    remote::publish(ev);
+}
+
+/// Forward a request of /v4/plugins/{name}/{path} to a remote plugin.
+pub use remote::proxy;
+
+/// for /v4/info "sourceManagers"
+pub fn source_managers() -> Value {
+    let mut v: Vec<&str> = vec!["http"];
+    for p in registry() {
+        let s = p.source_name();
+        if !v.contains(&s) { v.push(s); }
+    }
+    json!(v)
+}
+
+/// The URL the engine should really open for a decoded track `info` (hidden `aw.play`, else the public `uri`).
+pub fn play_url(info: &Value) -> String {
+    info["aw"]["play"].as_str().or_else(|| info["uri"].as_str()).unwrap_or("").to_string()
+}
+
+/// Same, from a track object that has `encoded` (the hidden part only lives inside `encoded`).
+pub fn play_url_of_track(track: &Value) -> String {
+    let info = track["encoded"].as_str()
+        .and_then(|e| B64.decode(e.as_bytes()).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    match info {
+        Some(i) => play_url(&i),
+        None => track["info"]["uri"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_are_checked() {
+        assert!(bad_identifier("https://open.spotify.com/track/abc").is_none());
+        assert!(bad_identifier(&"a".repeat(2001)).is_some());
+        assert!(bad_identifier("scsearch:one\ntwo").is_some());
+    }
+
+    #[test]
+    fn fast_job_returns_its_value() {
+        assert_eq!(run_with_deadline(Duration::from_secs(5), || 7).unwrap(), 7);
+    }
+
+    #[test]
+    fn slow_job_is_given_up_on() {
+        let r = run_with_deadline(Duration::from_millis(50), || { std::thread::sleep(Duration::from_millis(400)); 1 });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn zero_deadline_runs_the_job_directly() {
+        assert_eq!(run_with_deadline(Duration::ZERO, || 3).unwrap(), 3);
+    }
+
+    #[test]
+    fn slots_are_counted_and_given_back() {
+        let a = Slot::take(2).expect("first");
+        let _b = Slot::take(2).expect("second");
+        assert!(Slot::take(2).is_none(), "third must be refused");
+        drop(a);
+        assert!(Slot::take(2).is_some(), "a freed slot can be used again");
+    }
+}
