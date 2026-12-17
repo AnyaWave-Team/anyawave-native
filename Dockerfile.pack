@@ -1,0 +1,20 @@
+# AnyaWave image that reads application.yml (via start.sh)
+FROM rust:1-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake pkg-config libopus-dev clang \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY . .
+RUN cargo build --release -p aw-server
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libopus0 ca-certificates ffmpeg bash \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /app/target/release/aw-server /usr/local/bin/aw-server
+COPY start.sh /app/start.sh
+RUN chmod +x /app/start.sh
+ENV AW_CONFIG=/app/application.yml
+EXPOSE 10000
+CMD ["/app/start.sh"]

@@ -1,0 +1,11 @@
+services:
+  anyawave:
+    build:
+      context: .
+      dockerfile: Dockerfile.pack
+    container_name: anyawave
+    restart: unless-stopped
+    ports:
+      - "10000:10000"          # keep in sync with server.port in application.yml
+    volumes:
+      - ./application.yml:/app/application.yml:ro
