@@ -244,10 +244,10 @@ async fn info(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Va
 }
 
 fn stats_json(app: &App) -> Value {
-    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap().values().cloned().collect();
+    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     let (mut players, mut playing, mut sent, mut nulled, mut deficit) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for s in sessions {
-        let ps = s.players.lock().unwrap();
+        let ps = s.players.lock().unwrap_or_else(|e| e.into_inner());
         for p in ps.values() {
             players += 1;
             if p.track.is_some() && !p.paused { playing += 1; }
@@ -365,7 +365,7 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
             match ev {
                 VoiceEvent::Connected => {}
                 VoiceEvent::TrackEnded { error } => {
-                    let track = { let mut ps = sess.players.lock().unwrap(); ps.get_mut(&gid).and_then(|p| { p.ctl = None; p.next_track = None; p.next_manual = false; p.track.take() }) };
+                    let track = { let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner()); ps.get_mut(&gid).and_then(|p| { p.ctl = None; p.next_track = None; p.next_manual = false; p.track.take() }) };
                     if let Some(t) = track {
                         let reason = if error.is_some() { "loadFailed" } else { "finished" };
                         if let Some(e) = &error {
@@ -387,7 +387,7 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
 
 fn stop_track(p: &mut Player, sess: &Session, reason: &str) {
     if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
-    *p.slot.inner.lock().unwrap() = None;
+    *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
     p.next_track = None;
     p.next_manual = false;
     if let Some(t) = p.track.take() {
@@ -402,7 +402,7 @@ fn start_track(p: &mut Player, sess: &Arc<Session>, url: String, track: Value, s
     ctl.paused.store(p.paused, Relaxed);
     xfade::attach(p, sess, &ctl, &track);   // crossfade settings + hand-off events, BEFORE the producer starts
     producer::spawn(Input::Url(url), p.chain.clone(), tx, ctl.clone(), start_ms);
-    *p.slot.inner.lock().unwrap() = Some(Active { cons: rx, ctl: ctl.clone() });
+    *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active { cons: rx, ctl: ctl.clone() });
     p.ctl = Some(ctl);
     p.track = Some(track.clone());
     emit(sess, json!({"op":"event","type":"TrackStartEvent","guildId":p.gid.to_string(),"track":track}));
@@ -412,26 +412,26 @@ fn refresh_chain(p: &Player) {
     if let Ok(mut c) = p.chain.lock() { filters::apply(&mut c, &p.filters, p.volume); }
 }
 
-fn get_session(app: &App, sid: &str) -> Option<Arc<Session>> { app.sessions.lock().unwrap().get(sid).cloned() }
+fn get_session(app: &App, sid: &str) -> Option<Arc<Session>> { app.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(sid).cloned() }
 
 async fn list_players(State(app): State<Arc<App>>, h: HeaderMap, Path(sid): Path<String>) -> (StatusCode, Json<Value>) {
     if !authed(&app, &h) { return unauthorized(); }
     let Some(s) = get_session(&app, &sid) else { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))) };
-    let ps = s.players.lock().unwrap();
+    let ps = s.players.lock().unwrap_or_else(|e| e.into_inner());
     (StatusCode::OK, Json(Value::Array(ps.values().map(player_json).collect())))
 }
 
 async fn get_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Path<(String, String)>) -> (StatusCode, Json<Value>) {
     if !authed(&app, &h) { return unauthorized(); }
     let Some(s) = get_session(&app, &sid) else { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))) };
-    let ps = s.players.lock().unwrap();
+    let ps = s.players.lock().unwrap_or_else(|e| e.into_inner());
     match ps.get(&gid) { Some(p) => (StatusCode::OK, Json(player_json(p))), None => (StatusCode::NOT_FOUND, Json(json!({"error":"player not found"}))) }
 }
 
 async fn delete_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Path<(String, String)>) -> StatusCode {
     if !authed(&app, &h) { return StatusCode::UNAUTHORIZED; }
     let Some(s) = get_session(&app, &sid) else { return StatusCode::NOT_FOUND };
-    let removed = s.players.lock().unwrap().remove(&gid);
+    let removed = s.players.lock().unwrap_or_else(|e| e.into_inner()).remove(&gid);
     if let Some(mut p) = removed {
         stop_track(&mut p, &s, "cleanup");
         if let Some(v) = p.voice.take() { v.close(); }
@@ -448,13 +448,13 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
 
     // optional cap (AW_MAX_PLAYERS): a full node refuses NEW players, existing ones keep working
     if app.max_players > 0 {
-        let exists = sess.players.lock().unwrap().contains_key(&gid);
+        let exists = sess.players.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&gid);
         if !exists && count_players(&app) >= app.max_players {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": format!("node is full (AW_MAX_PLAYERS={})", app.max_players)})));
         }
     }
 
-    let mut ps = sess.players.lock().unwrap();
+    let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
     let p = ps.entry(gid.clone()).or_insert_with(|| new_player(&sess, gid_n));
 
     // 1) voice server info -> (re)connect voice gateway
@@ -463,7 +463,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
         let endpoint = v["endpoint"].as_str().unwrap_or("");
         let session_id = v["sessionId"].as_str().unwrap_or("");
         let channel = v["channelId"].as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v["channelId"].as_u64()).unwrap_or(0);
-        if !token.is_empty() && !endpoint.is_empty() && !session_id.is_empty() && p.voice_info.as_ref() != Some(v) {
+        if !token.is_empty() && !endpoint.is_empty() && !session_id.is_empty() && (p.voice_info.as_ref() != Some(v) || p.voice.as_ref().map(|h| h.is_closed()).unwrap_or(true)) {
             if let Some(old) = p.voice.take() { old.close(); }
             let params = VoiceParams { guild_id: gid_n, user_id: sess.user_id, channel_id: channel,
                 session_id: session_id.into(), token: token.into(), endpoint: endpoint.into() };
@@ -556,7 +556,7 @@ async fn ws_loop(app: Arc<App>, uid: u64, mut s: WebSocket) {
     let id = format!("{:016x}", (now_ms() << 8) ^ app.counter.fetch_add(1, Relaxed) as u64);
     let (etx, mut erx) = unbounded_channel::<String>();
     let sess = Arc::new(Session { id: id.clone(), user_id: uid, events: etx, players: Mutex::new(HashMap::new()) });
-    app.sessions.lock().unwrap().insert(id.clone(), sess.clone());
+    app.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), sess.clone());
     let _ = s.send(Message::Text(json!({"op":"ready","resumed":false,"sessionId":id}).to_string())).await;
 
     let mut pu = tokio::time::interval(Duration::from_secs(5));
@@ -567,7 +567,7 @@ async fn ws_loop(app: Arc<App>, uid: u64, mut s: WebSocket) {
             e = erx.recv() => match e { Some(t) => { if s.send(Message::Text(t)).await.is_err() { break; } } None => break },
             _ = pu.tick() => {
                 let msgs: Vec<String> = {
-                    let ps = sess.players.lock().unwrap();
+                    let ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
                     ps.values().filter(|p| p.voice.is_some()).map(|p| {
                         let pj = player_json(p);
                         json!({"op":"playerUpdate","guildId":p.gid.to_string(),"state":pj["state"]}).to_string()
@@ -583,19 +583,19 @@ async fn ws_loop(app: Arc<App>, uid: u64, mut s: WebSocket) {
         }
     }
     // cleanup: no resume support yet
-    app.sessions.lock().unwrap().remove(&id);
-    let players: Vec<Player> = sess.players.lock().unwrap().drain().map(|(_, p)| p).collect();
+    app.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let players: Vec<Player> = sess.players.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| p).collect();
     for mut p in players {
         if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
-        *p.slot.inner.lock().unwrap() = None;
+        *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(v) = p.voice.take() { v.close(); }
     }
 }
 
 // ------------------------------------------------------------------ shutdown, player limit, memory
 fn count_players(app: &App) -> usize {
-    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap().values().cloned().collect();
-    sessions.iter().map(|s| s.players.lock().unwrap().len()).sum()
+    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    sessions.iter().map(|s| s.players.lock().unwrap_or_else(|e| e.into_inner()).len()).sum()
 }
 
 /// resident memory of this process in bytes (Linux only, 0 elsewhere)
@@ -627,12 +627,12 @@ async fn shutdown_signal() {
 
 /// stop every track and close every voice connection of every session
 fn shutdown_all(app: &App) {
-    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap().values().cloned().collect();
+    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     for s in sessions {
-        let players: Vec<Player> = s.players.lock().unwrap().drain().map(|(_, p)| p).collect();
+        let players: Vec<Player> = s.players.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| p).collect();
         for mut p in players {
             if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
-            *p.slot.inner.lock().unwrap() = None;
+            *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if let Some(v) = p.voice.take() { v.close(); }
         }
     }
