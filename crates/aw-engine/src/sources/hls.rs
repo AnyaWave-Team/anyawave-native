@@ -1,12 +1,36 @@
 //! Minimal HLS (VOD) reader: downloads the segments one after another and presents them as one byte stream.
-//! Works for MP3 / ADTS-AAC segments. fMP4 (`#EXT-X-MAP`) is not supported.
+//! Works for MP3 / ADTS-AAC segments, and for fMP4 AAC (`#EXT-X-MAP`): the fragments are converted to ADTS
+//! (see `fmp4.rs`) so symphonia can read them. Encrypted playlists (`#EXT-X-KEY`) are refused.
+//!
+//! Robustness: a background thread downloads the next segments (3 ahead) while the current one is being decoded,
+//! so waiting for the network never starves the audio buffer. Every request is retried up to 3 times with a
+//! growing pause, and a segment whose download breaks half-way is downloaded again.
+use super::fmp4;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+/// one segment must stay small (a few seconds of audio); this only stops a broken server from filling memory
+const MAX_SEGMENT: u64 = 16 * 1024 * 1024;
+/// how many finished segments may wait in front of the decoder
+const AHEAD_SEGMENTS: usize = 3;
+/// pauses before retry 1, 2, 3 of a request
+const WAITS_MS: [u64; 3] = [250, 600, 1500];
+/// how often the body of one segment is downloaded again when the connection breaks while reading it
+const BODY_TRIES: usize = 3;
 
 pub struct HlsReader {
-    agent: ureq::Agent,
-    segs: Vec<String>,
-    idx: usize,
-    cur: Option<Box<dyn Read + Send + Sync>>,
+    /// segments in playback order, already converted to ADTS when the stream is fMP4 AAC.
+    /// (In a Mutex only because symphonia needs `Sync`.)
+    rx: Mutex<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    cur: io::Cursor<Vec<u8>>,
+    done: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for HlsReader {
+    fn drop(&mut self) { self.stop.store(true, Relaxed); }
 }
 
 fn join(base: &str, rel: &str) -> String {
@@ -15,10 +39,67 @@ fn join(base: &str, rel: &str) -> String {
     match dir.rfind('/') { Some(i) => format!("{}{}", &dir[..=i], rel), None => rel.to_string() }
 }
 
+/// value of `URI="..."` in a tag line such as `#EXT-X-MAP:URI="init.mp4"`
+fn uri_attr(line: &str) -> Option<String> {
+    let i = line.find("URI=\"")? + 5;
+    let rest = line.get(i..)?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// the segment/URL without its query string, for error messages (query strings can hold tokens)
+fn short(u: &str) -> &str { u.split('?').next().unwrap_or(u) }
+
+/// GET with up to 3 retries for network errors, HTTP 429 and 5xx (a single hiccup must not end the track)
+fn call_with_retry(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, ureq::Error> {
+    let mut attempt = 0usize;
+    loop {
+        match agent.get(url).call() {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                let retry = match &e {
+                    ureq::Error::Status(c, _) => *c == 429 || *c >= 500,
+                    ureq::Error::Transport(_) => true,
+                };
+                if !retry || attempt >= WAITS_MS.len() { return Err(e); }
+                std::thread::sleep(Duration::from_millis(WAITS_MS[attempt]));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..BODY_TRIES {
+        if attempt > 0 { std::thread::sleep(Duration::from_millis(300)); }
+        let r = match call_with_retry(agent, url) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(c, _)) => return Err(format!("hls: HTTP {c} from {}", short(url))),
+            Err(ureq::Error::Transport(t)) => return Err(format!("hls: {} ({})", t.kind(), short(url))),
+        };
+        let mut v = Vec::new();
+        match r.into_reader().take(MAX_SEGMENT).read_to_end(&mut v) {
+            Ok(_) => return Ok(v),
+            Err(e) => last = format!("hls: read failed: {e}"),   // connection broke half-way: download it again
+        }
+    }
+    Err(last)
+}
+
+/// one segment, ready for the decoder
+fn fetch_segment(agent: &ureq::Agent, url: &str, asc: Option<[u8; 2]>) -> io::Result<Vec<u8>> {
+    let bytes = download(agent, url).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    match asc {
+        Some(asc) => fmp4::segment_to_adts(&bytes, asc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        None => Ok(bytes),
+    }
+}
+
 impl HlsReader {
     pub fn open(agent: ureq::Agent, playlist_url: &str) -> Result<Self, String> {
         let mut url = playlist_url.to_string();
-        let mut text = agent.get(&url).call().map_err(|e| format!("hls playlist: {e}"))?.into_string().map_err(|e| e.to_string())?;
+        let mut text = call_with_retry(&agent, &url).map_err(|_| format!("hls: playlist request failed ({})", short(&url)))?.into_string().map_err(|e| e.to_string())?;
         // master playlist -> follow the first variant
         if text.contains("#EXT-X-STREAM-INF") {
             let lines: Vec<&str> = text.lines().collect();
@@ -28,27 +109,52 @@ impl HlsReader {
             }
             let v = variant.ok_or("hls: empty master playlist")?;
             url = join(&url, &v);
-            text = agent.get(&url).call().map_err(|e| format!("hls variant: {e}"))?.into_string().map_err(|e| e.to_string())?;
+            text = call_with_retry(&agent, &url).map_err(|_| format!("hls: variant playlist request failed ({})", short(&url)))?.into_string().map_err(|e| e.to_string())?;
         }
-        if text.contains("#EXT-X-MAP") { return Err("hls: fMP4 segments are not supported".into()); }
+        // encrypted segments (AES-128, SAMPLE-AES, DRM) are not played
+        for l in text.lines() {
+            if l.starts_with("#EXT-X-KEY") && !l.contains("METHOD=NONE") {
+                return Err("hls: encrypted stream (not supported)".into());
+            }
+        }
+        let mut asc = None;
+        if let Some(map_line) = text.lines().find(|l| l.starts_with("#EXT-X-MAP")) {
+            let rel = uri_attr(map_line).ok_or("hls: #EXT-X-MAP without URI")?;
+            let init = download(&agent, &join(&url, &rel))?;
+            asc = Some(fmp4::asc_from_init(&init)?);
+        }
         let segs: Vec<String> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| join(&url, l)).collect();
         if segs.is_empty() { return Err("hls: no segments".into()); }
-        Ok(Self { agent, segs, idx: 0, cur: None })
+
+        // download thread: stays up to AHEAD_SEGMENTS segments in front of the decoder
+        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(AHEAD_SEGMENTS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        std::thread::Builder::new().name("aw-hls".into()).stack_size(512 * 1024).spawn(move || {
+            for seg in segs {
+                if stop2.load(Relaxed) { return; }
+                let item = fetch_segment(&agent, &seg, asc);
+                let failed = item.is_err();
+                if tx.send(item).is_err() || failed { return; }   // reader dropped, or this segment is lost for good
+            }
+            // tx dropped here => the reader sees the end of the stream
+        }).map_err(|e| format!("hls: cannot start the download thread: {e}"))?;
+
+        Ok(Self { rx: Mutex::new(rx), cur: io::Cursor::new(Vec::new()), done: false, stop })
     }
 }
 
 impl Read for HlsReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            if self.cur.is_none() {
-                if self.idx >= self.segs.len() { return Ok(0); }
-                let r = self.agent.get(&self.segs[self.idx]).call().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-                self.idx += 1;
-                self.cur = Some(r.into_reader());
+            let n = self.cur.read(buf)?;
+            if n > 0 || buf.is_empty() || self.done { return Ok(n); }
+            let rx = match self.rx.get_mut() { Ok(r) => r, Err(p) => p.into_inner() };
+            match rx.recv() {
+                Ok(Ok(bytes)) => self.cur = io::Cursor::new(bytes),
+                Ok(Err(e)) => { self.done = true; return Err(e); }
+                Err(_) => { self.done = true; return Ok(0); }      // all segments delivered
             }
-            let n = self.cur.as_mut().unwrap().read(buf)?;
-            if n == 0 { self.cur = None; continue; }
-            return Ok(n);
         }
     }
 }
