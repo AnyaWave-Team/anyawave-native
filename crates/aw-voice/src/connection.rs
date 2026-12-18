@@ -80,6 +80,33 @@ fn resumable(code: u16) -> bool { matches!(code, 1006 | 4015) }
 
 type Rx = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
+/// Build the Discord Voice Gateway URL without losing an optional port.
+/// Discord supplies an endpoint authority (hostname, optionally with port);
+/// it may already include a websocket scheme.
+fn voice_ws_url(endpoint: &str) -> Result<String, Fail> {
+    let endpoint = endpoint.trim();
+    let authority = endpoint
+        .strip_prefix("wss://")
+        .or_else(|| endpoint.strip_prefix("ws://"))
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint)
+        .trim_end_matches('/');
+
+    // The Discord voice endpoint is an authority, not an arbitrary URL path.
+    // Keep ':' intact: it may delimit a port or be part of a bracketed IPv6 host.
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err((1006, "invalid voice endpoint".to_string()));
+    }
+
+    Ok(format!("wss://{authority}/?v=8"))
+}
+
 async fn open_ws(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::Error> {
     match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url)).await {
         Ok(r) => r.map(|(ws, _)| ws),
@@ -109,9 +136,10 @@ struct Conn {
 enum Ev { Stop, Timeout, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
 
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
-    let host = p.endpoint.trim_start_matches("wss://").split(':').next().unwrap_or("").to_string();
-    let ws = open_ws(&format!("wss://{host}/?v=8")).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
-    tracing::info!("voice[{}] websocket connected to {host}", p.guild_id);
+    // Reuse the exact same normalized URL for the initial connection and Resume.
+    let ws_url = voice_ws_url(&p.endpoint)?;
+    let ws = open_ws(&ws_url).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
+    tracing::info!("voice[{}] websocket connected", p.guild_id);
     let (tx, mut rx) = ws.split();
     let dave = Arc::new(Mutex::new(DaveCtx::new(p.user_id, p.channel_id)));
     let mut conn = Conn { tx, p: p.clone(), shard, slot, events, h, seq: -1, ssrc: 0, sock: None, hb_sent: None, hb_ms: None,
@@ -128,7 +156,7 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
             let wait = Duration::from_millis(500 * (1u64 << (conn.resumes - 1).min(4)));
             tracing::warn!("voice[{}] connection lost ({code} {reason}), resume {}/{MAX_RESUMES} in {wait:?}", p.guild_id, conn.resumes);
             tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = conn.h.notify.notified() => return Ok(()) }
-            match open_ws(&format!("wss://{host}/?v=8")).await {
+            match open_ws(&ws_url).await {
                 Ok(ws) => {
                     let (tx, new_rx) = ws.split();
                     conn.tx = tx;
@@ -385,7 +413,31 @@ impl Conn {
 
 #[cfg(test)]
 mod tests {
-    use super::resumable;
+    use super::{resumable, voice_ws_url};
+
+    #[test]
+    fn voice_url_preserves_port_and_normalizes_scheme() {
+        assert_eq!(
+            voice_ws_url("voice.example.com:8443").unwrap(),
+            "wss://voice.example.com:8443/?v=8"
+        );
+        assert_eq!(
+            voice_ws_url("wss://voice.example.com:443/").unwrap(),
+            "wss://voice.example.com:443/?v=8"
+        );
+        assert_eq!(
+            voice_ws_url("[2001:db8::1]:443").unwrap(),
+            "wss://[2001:db8::1]:443/?v=8"
+        );
+    }
+
+    #[test]
+    fn voice_url_rejects_paths_and_empty_endpoint() {
+        assert!(voice_ws_url("").is_err());
+        assert!(voice_ws_url("voice.example.com/voice").is_err());
+        assert!(voice_ws_url("voice.example.com/?v=7").is_err());
+    }
+
     #[test]
     fn only_network_and_server_crashes_are_resumed() {
         assert!(resumable(1006) && resumable(4015));
