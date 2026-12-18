@@ -80,28 +80,53 @@ fn resumable(code: u16) -> bool { matches!(code, 1006 | 4015) }
 
 type Rx = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
-/// Build the Discord Voice Gateway URL from the `endpoint` of VOICE_SERVER_UPDATE.
-/// Discord sends "host:port", but that port is NOT the websocket port: every voice client library
-/// (discord.py, discord.js, ...) drops it and connects to the default wss port 443. Keeping it
-/// makes the server answer "404 Not Found".
-fn voice_ws_url(endpoint: &str) -> Result<String, Fail> {
+/// Candidate websocket URLs for the `endpoint` of VOICE_SERVER_UPDATE, best first.
+/// The endpoint is "host", "host:port" or (newer) "host:port/<path>": host, port AND path must all
+/// reach the voice server, otherwise it answers 404 (or 4006). Alternatives are only tried when
+/// the previous one is refused.
+fn voice_ws_urls(endpoint: &str) -> Result<Vec<String>, Fail> {
+    let bad = || (1006u16, format!("invalid voice endpoint: {endpoint:?}"));
     let raw = endpoint.trim();
-    let rest = raw
-        .strip_prefix("wss://")
-        .or_else(|| raw.strip_prefix("ws://"))
-        .or_else(|| raw.strip_prefix("https://"))
-        .or_else(|| raw.strip_prefix("http://"))
-        .unwrap_or(raw);
-    // be forgiving: anything after the host ("/", "?v=8", "#", spaces) is ignored
-    let authority = rest.split(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace()).next().unwrap_or("");
-    // drop ":port" (a bracketed IPv6 host keeps its brackets)
-    let host = match authority.rfind(':') {
-        Some(i) if !authority[i..].contains(']') && authority[i + 1..].chars().all(|c| c.is_ascii_digit()) => &authority[..i],
-        _ => authority,
+    let mut rest = raw;
+    for scheme in ["wss://", "ws://", "https://", "http://"] {
+        if raw.len() >= scheme.len() && raw.is_char_boundary(scheme.len()) && raw[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            rest = &raw[scheme.len()..];
+            break;
+        }
+    }
+    // a query string / fragment / trailing text is ours to add, not the endpoint's
+    let rest = rest.split(|c: char| matches!(c, '?' | '#') || c.is_whitespace()).next().unwrap_or("");
+    let (hostport, path) = match rest.find('/') { Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')), None => (rest, "") };
+    let hostport = hostport.to_ascii_lowercase();
+    let (host, port) = match hostport.rfind(':') {
+        Some(i) if !hostport[i..].contains(']') => match hostport[i + 1..].parse::<u16>() {
+            Ok(p) if p != 0 => (hostport[..i].to_string(), Some(p)),
+            _ => return Err(bad()),
+        },
+        _ => (hostport.clone(), None),
     };
-    let ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'));
-    if !ok { return Err((1006, format!("invalid voice endpoint: {raw:?}"))); }
-    Ok(format!("wss://{host}/?v=8"))
+    let host = host.trim_end_matches('.');
+    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'));
+    let path_ok = path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '-' | '~' | '%'));
+    if !host_ok || !path_ok { return Err(bad()); }
+
+    let with_port = match port { Some(p) => format!("{host}:{p}"), None => host.to_string() };
+    let mut urls = vec![format!("wss://{with_port}{path}/?v=8")];
+    if !path.is_empty() { urls.push(format!("wss://{with_port}{path}?v=8")); }
+    if port.is_some_and(|p| p != 443) { urls.push(format!("wss://{host}{path}/?v=8")); }   // standard port as a last resort
+    Ok(urls)
+}
+
+/// Try the candidates in order; the first that connects wins. Returns it together with its URL (used again for resume).
+async fn open_voice_ws(urls: &[String], guild: u64) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, String), String> {
+    let mut last = String::new();
+    for u in urls {
+        match open_ws(u).await {
+            Ok(ws) => return Ok((ws, u.clone())),
+            Err(e) => { tracing::warn!("voice[{guild}] websocket failed: {e}"); last = e; }
+        }
+    }
+    Err(last)
 }
 
 /// Connect, and when the server answers with an HTTP error say who answered and what.
@@ -142,8 +167,8 @@ enum Ev { Stop, Timeout, Beat, Msg(Option<Result<Message, tokio_tungstenite::tun
 
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
     // Reuse the exact same normalized URL for the initial connection and Resume.
-    let ws_url = voice_ws_url(&p.endpoint)?;
-    let ws = open_ws(&ws_url).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
+    let urls = voice_ws_urls(&p.endpoint)?;
+    let (ws, ws_url) = open_voice_ws(&urls, p.guild_id).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
     tracing::info!("voice[{}] websocket connected", p.guild_id);
     let (tx, mut rx) = ws.split();
     let dave = Arc::new(Mutex::new(DaveCtx::new(p.user_id, p.channel_id)));
@@ -418,23 +443,23 @@ impl Conn {
 
 #[cfg(test)]
 mod tests {
-    use super::{resumable, voice_ws_url};
+    use super::{resumable, voice_ws_urls};
 
     #[test]
-    fn voice_url_drops_the_endpoint_port() {
-        for e in ["sweetwater-12345.discord.media:2048", "sweetwater-12345.discord.media:443", "wss://sweetwater-12345.discord.media:80/", "sweetwater-12345.discord.media"] {
-            assert_eq!(voice_ws_url(e).unwrap(), "wss://sweetwater-12345.discord.media/?v=8", "{e}");
-        }
-        assert_eq!(voice_ws_url("[2001:db8::1]:443").unwrap(), "wss://[2001:db8::1]/?v=8");
+    fn endpoint_variants_keep_host_port_and_path() {
+        let u = |e: &str| voice_ws_urls(e).unwrap();
+        assert_eq!(u("weu.discord.media"), ["wss://weu.discord.media/?v=8"]);
+        assert_eq!(u("sweetwater-1.discord.media:443"), ["wss://sweetwater-1.discord.media:443/?v=8"]);
+        assert_eq!(u("enam.discord.media:443/1234"), ["wss://enam.discord.media:443/1234/?v=8", "wss://enam.discord.media:443/1234?v=8"]);
+        assert_eq!(u(" WSS://C-X.Discord.Media.:2096/55/?v=8\n"), [
+            "wss://c-x.discord.media:2096/55/?v=8", "wss://c-x.discord.media:2096/55?v=8", "wss://c-x.discord.media/55/?v=8"]);
+        assert_eq!(u("[2001:db8::1]:443"), ["wss://[2001:db8::1]:443/?v=8"]);
     }
 
     #[test]
-    fn voice_url_is_forgiving_but_rejects_garbage() {
-        for e in ["host.discord.media:443/?v=8", " host.discord.media:443\n", "wss://host.discord.media/voice?x=1#f", "host.discord.media:443 "] {
-            assert_eq!(voice_ws_url(e).unwrap(), "wss://host.discord.media/?v=8", "{e:?}");
-        }
-        for e in ["", "   ", "/?v=8", ":443", "ho$st", "host\u{0}.com", "https://"] {
-            let err = voice_ws_url(e).unwrap_err();
+    fn endpoint_garbage_is_rejected_with_the_value() {
+        for e in ["", "   ", "/55", ":443", "host:0", "host:99999", "ho$st.com", "host.com/a$b", "https://"] {
+            let err = voice_ws_urls(e).unwrap_err();
             assert!(err.1.contains("invalid voice endpoint"), "{e:?}");
         }
     }
