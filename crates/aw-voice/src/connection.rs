@@ -80,9 +80,10 @@ fn resumable(code: u16) -> bool { matches!(code, 1006 | 4015) }
 
 type Rx = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
-/// Build the Discord Voice Gateway URL without losing an optional port.
-/// Discord supplies an endpoint authority (hostname, optionally with port);
-/// it may already include a websocket scheme.
+/// Build the Discord Voice Gateway URL from the `endpoint` of VOICE_SERVER_UPDATE.
+/// Discord sends "host:port", but that port is NOT the websocket port: every voice client library
+/// (discord.py, discord.js, ...) drops it and connects to the default wss port 443. Keeping it
+/// makes the server answer "404 Not Found".
 fn voice_ws_url(endpoint: &str) -> Result<String, Fail> {
     let endpoint = endpoint.trim();
     let authority = endpoint
@@ -93,8 +94,6 @@ fn voice_ws_url(endpoint: &str) -> Result<String, Fail> {
         .unwrap_or(endpoint)
         .trim_end_matches('/');
 
-    // The Discord voice endpoint is an authority, not an arbitrary URL path.
-    // Keep ':' intact: it may delimit a port or be part of a bracketed IPv6 host.
     if authority.is_empty()
         || authority.contains('/')
         || authority.contains('?')
@@ -103,14 +102,27 @@ fn voice_ws_url(endpoint: &str) -> Result<String, Fail> {
     {
         return Err((1006, "invalid voice endpoint".to_string()));
     }
-
-    Ok(format!("wss://{authority}/?v=8"))
+    // drop ":port" (a bracketed IPv6 host keeps its brackets)
+    let host = match authority.rfind(':') {
+        Some(i) if !authority[i..].contains(']') && authority[i + 1..].chars().all(|c| c.is_ascii_digit()) => &authority[..i],
+        _ => authority,
+    };
+    if host.is_empty() { return Err((1006, "invalid voice endpoint".to_string())); }
+    Ok(format!("wss://{host}/?v=8"))
 }
 
-async fn open_ws(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::Error> {
+/// Connect, and when the server answers with an HTTP error say who answered and what.
+async fn open_ws(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    use tokio_tungstenite::tungstenite::Error as E;
     match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url)).await {
-        Ok(r) => r.map(|(ws, _)| ws),
-        Err(_) => Err(tokio_tungstenite::tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into())),
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(E::Http(r))) => {
+            let body = r.body().as_deref().map(|b| String::from_utf8_lossy(&b[..b.len().min(120)]).into_owned()).unwrap_or_default();
+            let server = r.headers().get("server").and_then(|v| v.to_str().ok()).unwrap_or("?");
+            Err(format!("HTTP {} from {url} (server: {server}, body: {body:?})", r.status()))
+        }
+        Ok(Err(e)) => Err(format!("{e} ({url})")),
+        Err(_) => Err(format!("timed out after {CONNECT_TIMEOUT:?} ({url})")),
     }
 }
 
@@ -416,19 +428,11 @@ mod tests {
     use super::{resumable, voice_ws_url};
 
     #[test]
-    fn voice_url_preserves_port_and_normalizes_scheme() {
-        assert_eq!(
-            voice_ws_url("voice.example.com:8443").unwrap(),
-            "wss://voice.example.com:8443/?v=8"
-        );
-        assert_eq!(
-            voice_ws_url("wss://voice.example.com:443/").unwrap(),
-            "wss://voice.example.com:443/?v=8"
-        );
-        assert_eq!(
-            voice_ws_url("[2001:db8::1]:443").unwrap(),
-            "wss://[2001:db8::1]:443/?v=8"
-        );
+    fn voice_url_drops_the_endpoint_port() {
+        for e in ["sweetwater-12345.discord.media:2048", "sweetwater-12345.discord.media:443", "wss://sweetwater-12345.discord.media:80/", "sweetwater-12345.discord.media"] {
+            assert_eq!(voice_ws_url(e).unwrap(), "wss://sweetwater-12345.discord.media/?v=8", "{e}");
+        }
+        assert_eq!(voice_ws_url("[2001:db8::1]:443").unwrap(), "wss://[2001:db8::1]/?v=8");
     }
 
     #[test]
