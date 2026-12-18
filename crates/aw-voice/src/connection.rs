@@ -85,29 +85,22 @@ type Rx = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 /// (discord.py, discord.js, ...) drops it and connects to the default wss port 443. Keeping it
 /// makes the server answer "404 Not Found".
 fn voice_ws_url(endpoint: &str) -> Result<String, Fail> {
-    let endpoint = endpoint.trim();
-    let authority = endpoint
+    let raw = endpoint.trim();
+    let rest = raw
         .strip_prefix("wss://")
-        .or_else(|| endpoint.strip_prefix("ws://"))
-        .or_else(|| endpoint.strip_prefix("https://"))
-        .or_else(|| endpoint.strip_prefix("http://"))
-        .unwrap_or(endpoint)
-        .trim_end_matches('/');
-
-    if authority.is_empty()
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.chars().any(char::is_whitespace)
-    {
-        return Err((1006, "invalid voice endpoint".to_string()));
-    }
+        .or_else(|| raw.strip_prefix("ws://"))
+        .or_else(|| raw.strip_prefix("https://"))
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    // be forgiving: anything after the host ("/", "?v=8", "#", spaces) is ignored
+    let authority = rest.split(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace()).next().unwrap_or("");
     // drop ":port" (a bracketed IPv6 host keeps its brackets)
     let host = match authority.rfind(':') {
         Some(i) if !authority[i..].contains(']') && authority[i + 1..].chars().all(|c| c.is_ascii_digit()) => &authority[..i],
         _ => authority,
     };
-    if host.is_empty() { return Err((1006, "invalid voice endpoint".to_string())); }
+    let ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'));
+    if !ok { return Err((1006, format!("invalid voice endpoint: {raw:?}"))); }
     Ok(format!("wss://{host}/?v=8"))
 }
 
@@ -436,10 +429,14 @@ mod tests {
     }
 
     #[test]
-    fn voice_url_rejects_paths_and_empty_endpoint() {
-        assert!(voice_ws_url("").is_err());
-        assert!(voice_ws_url("voice.example.com/voice").is_err());
-        assert!(voice_ws_url("voice.example.com/?v=7").is_err());
+    fn voice_url_is_forgiving_but_rejects_garbage() {
+        for e in ["host.discord.media:443/?v=8", " host.discord.media:443\n", "wss://host.discord.media/voice?x=1#f", "host.discord.media:443 "] {
+            assert_eq!(voice_ws_url(e).unwrap(), "wss://host.discord.media/?v=8", "{e:?}");
+        }
+        for e in ["", "   ", "/?v=8", ":443", "ho$st", "host\u{0}.com", "https://"] {
+            let err = voice_ws_url(e).unwrap_err();
+            assert!(err.1.contains("invalid voice endpoint"), "{e:?}");
+        }
     }
 
     #[test]
