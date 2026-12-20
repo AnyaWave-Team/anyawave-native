@@ -1,3 +1,29 @@
+# AnyaWave V.1.3 Beta 2 – Probe Error Handling Improvements
+
+Understanding the probe reach EOF at 190787 bytes error
+
+The error means that the source delivered 190,787 bytes of data, but Symphonia could not identify the audio file format. As a result, the track could not be played.
+
+* All voice/DAVE log entries are normal. They only indicate that the voice connection was established and are unrelated to this error.
+* The initial transition executed message appearing twice is not an issue either.
+* The exact root cause cannot be determined from the original log alone because it does not reveal what data was actually received.
+
+The most likely causes are:
+
+1. The source returned a web page or JSON response instead of audio, possibly due to an expired link or access restrictions.
+2. The source returned an MP4/M4A container that Symphonia cannot read.
+
+Improvements in producer.rs
+
+The following changes have been implemented:
+
+* Added initial byte inspection: AnyaWave now inspects the first bytes received from the source before passing the data to Symphonia. If probing fails, the error message will provide more specific information, such as:
+    * The source delivered 190062 bytes and this is a web page / XML, not audio: "<!DOCTYPE html>..."
+    * MP4/M4A container (brand "iso5") that Symphonia cannot read
+* Added automatic retry: If the received data appears to be genuine audio but is truncated or no data is received, AnyaWave will attempt to reopen the source one additional time before giving up.
+* Avoided unnecessary retries: Unsupported web pages, JSON responses, and container formats will not be retried because repeating the same request is unlikely to produce a different result.
+* TrackException integration: These improved diagnostic error messages will also be forwarded to the bot through TrackException, making playback failures easier to diagnose.
+
 # AnyaWave Update 1.3 Beta 1
 
 Overview
