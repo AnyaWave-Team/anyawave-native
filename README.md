@@ -1,22 +1,243 @@
-# Anya Wave Update summary 24/11/26
+# AnyaWave Update 1.3 Beta
 
-1. DAVE (E2EE) is done, but untested
+Overview
 
-	•	Upgraded davey from 0.1 to 0.2. Version 0.1 switched keys immediately after a commit/welcome, which violates the protocol (it has to wait for op22), so audio could break up during epoch changes.
-	•	Rewrote dave.rs to use prepare_transition / execute_transition.
-	•	connection.rs: fixed the op21–31 ordering, added handling for op11/op13, removed the misplaced ready message in op24, and a failed commit now sends op31 and restarts the handshake.
-	•	gateway.rs: added opcodes 11 and 13.
+This update focuses on reducing CPU usage, improving multi-room scalability, optimizing audio processing, reducing buffer memory consumption, and fixing Discord Voice Gateway connection issues.
 
-2. Password system that never stores plaintext
+The optimization process also identified and resolved an existing audio quality issue that could silently reduce encoding quality during playback startup and after seeking.
 
-	•	New file auth.rs: the server stores only HMAC-SHA256(pepper, password) and compares it in constant time.
-	•	Removed the youshallnotpass default. If the variables aren't set, the server refuses to start.
-	•	Passwords must be at least 20 characters.
-	•	Generate the value with aw-server --make-digest.
-	•	The full main.rs now uses this system, including /hifi/stream and /debug/*.
-3. Hi-fi stream concurrency limit: done, untested
+All primary test suites passed, and the server compiled successfully.
 
-	•	New env var AW_HIFI_MAX (default 2). Extra requests get 503 with Retry-After: 5.
-	•	Slots are released when encoding finishes or the listener disconnects.
-	•	/v4/stats shows "hifi":{"active":N,"max":M}.
-	•	Set the value after measuring realtime_factor with /debug/probe on Render
+
+
+# 1. CPU Optimization
+
+CPU usage has been optimized across several parts of the audio engine, particularly:
+
+* Equalizer processing
+* Audio effects
+* Multi-room playback
+* Playback speed and pitch processing
+* Audio buffering and packet handling
+
+CPU Benchmark
+
+The following results represent CPU usage as a percentage of one CPU core, measured on a test machine. Actual results may vary depending on hardware and workload.
+
+Scenario	Before	After	After + Eco
+No filters (per room)	0.70%	0.80%	0.48%
+15-band EQ (per room)	1.02%	0.85%	0.65%
+Heavy effects (per room)	1.72%	1.43%	1.17%
+Buffer waiting overhead (100 rooms)	13.6%	1.8%	Not measured
+
+The no-filter result did not improve. The 0.1 percentage-point difference is likely within measurement variance.
+
+Multi-Room Performance
+
+A live playback benchmark with 40 concurrent rooms showed:
+
+Metric	Before	After
+Total CPU usage	34.8%	30.4%
+Buffer configuration	Unchanged	Unchanged
+
+This represents approximately a 13% reduction in CPU usage under the tested workload.
+
+Tests also verified that the outgoing audio data remained byte-for-byte identical.
+
+Playback Speed and Pitch Optimization
+
+The playback speed and pitch processing path was significantly optimized, reducing CPU usage in this specific processing stage by approximately 5–6 times.
+
+Processing Mode	Before	After
+Speed 1.25x	0.49%	0.09%
+Speed 0.8x	0.77%	0.13%
+Pitch 1.2x	0.78%	0.16%
+
+The output audio remained byte-for-byte identical across the tested cases.
+
+
+
+# 2. Audio Quality Improvements
+
+An existing adaptive encoding issue was discovered during performance testing.
+
+Previously, when a track started or playback resumed after seeking, the adaptive quality controller could incorrectly interpret an empty buffer as a processing delay.
+
+This caused the encoder to immediately reduce quality to its minimum level, then gradually recover over several seconds.
+
+Fix
+
+The adaptive controller now reduces encoding quality only when the buffer has previously filled and subsequently becomes genuinely low.
+
+Result:
+
+* Full encoding quality is maintained at playback startup.
+* Seeking no longer triggers unnecessary quality degradation.
+* Adaptive quality adjustments are based on actual buffer conditions.
+
+This fixes a hidden audio quality issue rather than simply improving benchmark performance.
+
+
+
+# 3. Buffer and Memory Optimization
+
+The maximum buffer allocation per room was reduced by approximately 50%.
+
+Additional changes include:
+
+* Grouped buffer waiting to reduce CPU overhead.
+* Reduced frame-mode buffers to approximately 1.3 seconds in both modes, down from 2.5 and 1.9 seconds.
+* Improved buffer handling without changing the tested audio output.
+
+RAM Measurements
+
+Concurrent Rooms	Approximate RAM Usage
+100 rooms	50–52 MB
+Per room	Approximately 0.5 MB
+
+Although the maximum buffer allocation was reduced, actual RAM usage remained around 52 MB at 100 rooms.
+
+Therefore, a significant real-world RAM reduction has not yet been demonstrated.
+
+
+
+# 4. Audio Encoding Optimization
+
+Opus encoding remains one of the largest CPU consumers during normal playback, accounting for more than half of the remaining CPU workload.
+
+An optional lower-complexity configuration is available:
+
+AW_COMPLEXITY=4
+
+In a previous benchmark, this reduced CPU usage from approximately 0.47% to 0.38% per room, representing roughly a 20% reduction while maintaining the same bitrate.
+
+The AW_QUALITY=eco configuration provides another option:
+
+* Reduces bitrate from 128 kbps to 64 kbps.
+* Reduces CPU usage in the tested scenarios.
+* Trades some audio quality for lower resource consumption.
+
+These settings can be configured through Render environment variables.
+
+Opus Library Evaluation
+
+libopus 1.5.2 was tested but provided only approximately 5% improvement, which was within the measurement uncertainty.
+
+It was therefore not adopted to avoid adding unnecessary Docker complexity.
+
+
+
+# 5. Audio Frame Mode Optimization
+
+Additional changes were made to improve frame-mode handling.
+
+Changes
+
+* Reduced buffer duration to approximately 1.3 seconds in both modes.
+* Updated bench.rs to measure elapsed time rather than assuming a fixed 20 ms interval.
+* Updated main.rs to log the active frame mode during startup.
+* Included grouped buffer waiting and adaptive quality fixes from previous optimization work.
+
+Benchmark Results
+
+CPU usage per room with no filters, using an MP3 source:
+
+Metric	20 ms Mode	10 ms Mode
+Audio production	0.48–0.62%	0.55–0.67%
+Packet sending	0.006%	0.011%
+
+The 10 ms mode costs approximately 8–15% more CPU in audio production.
+
+Most of this difference comes from the intentionally increased bitrate through AW_10MS_BOOST, which adds approximately 15%.
+
+Packet-sending overhead remains very small.
+
+AVX2 Evaluation
+
+AVX2 compilation was tested but provided no measurable performance improvement and could introduce compatibility issues on some hosting environments.
+
+It was therefore excluded.
+
+
+
+# 6. Discord Voice Gateway Fix
+
+A connection issue was identified in the latest New-Update branch, commit c652039.
+
+Root Cause
+
+The previous implementation preserved the port from the Discord voice endpoint when constructing the WebSocket URL.
+
+However, the supplied endpoint port is not necessarily the WebSocket connection port.
+
+Other implementations, such as discord.py, remove the supplied port and connect through port 443.
+
+The previous implementation also validated endpoint strings too strictly, rejecting values containing trailing slashes, query parameters, or whitespace.
+
+A previous workaround that removed everything after the hostname also discarded potentially important endpoint information.
+
+Fixes
+
+The endpoint handling and connection logic were revised to:
+
+* Normalize endpoint values before constructing the WebSocket URL.
+* Remove the supplied port when constructing the connection URL.
+* Accept a wider range of endpoint formats.
+* Improve validation and diagnostic logging.
+* Report invalid endpoint values directly in the logs.
+
+If a connection fails, logs now provide the attempted URL and the server response.
+
+Invalid endpoint values are reported in the following format:
+
+invalid voice endpoint: "..."
+
+This makes future connection failures easier to diagnose.
+
+
+
+# 7. Testing and Validation
+
+The following validation work was completed:
+
+* Primary test suite passed.
+* 33 core tests passed.
+* Audio output integrity tests passed.
+* Multi-room performance tests completed.
+* Buffer and frame-mode benchmarks completed.
+* Voice Gateway endpoint tests passed.
+* Full server compilation succeeded.
+
+Important: The latest Voice Gateway fix has passed compilation and automated tests, but has not yet been verified through a real Discord connection.
+
+
+
+# 8. Known Trade-offs and Remaining Work
+
+Some optimizations were intentionally not adopted because their benefits were too small or required unnecessary complexity.
+
+* AVX2 provided no measurable improvement.
+* libopus 1.5.2 provided only approximately 5% improvement.
+* Further Opus CPU reductions require lowering encoding complexity or bitrate.
+* RAM improvements have not yet demonstrated a significant reduction in actual measured usage.
+
+Disk space was also exhausted by multiple build directories. Unused build artifacts are being cleaned up before running additional tests.
+
+
+
+# Summary
+
+This update delivers improvements across CPU efficiency, multi-room scalability, audio processing, buffer management, and Discord Voice Gateway reliability.
+
+The most significant results include:
+
+* Approximately 13% lower CPU usage with 40 concurrent rooms.
+* Approximately 5–6x lower CPU usage in the optimized speed and pitch processing stage.
+* Approximately 87% lower buffer-waiting overhead in the 100-room benchmark.
+* Improved adaptive encoding behavior at playback startup and after seeking.
+* Reduced maximum buffer allocation.
+* Improved endpoint validation and connection diagnostics.
+
+The focus remains on measurable performance improvements while preserving audio output integrity and maintaining compatibility with the existing architecture.
+
+# Note: This release is currently in beta and may contain bugs or unexpected issues.
