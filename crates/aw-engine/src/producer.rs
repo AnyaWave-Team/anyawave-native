@@ -46,7 +46,7 @@ pub const BASE_COMPLEXITY: i32 = 6;
 ///   AW_CROSSFADE_MS    default crossfade length for new players, 0 = off (default 0). Max 12000.
 ///   AW_CROSSFADE_MODE  smart (default) | fixed   (fixed = plain equal-power fade, no silence/loudness logic)
 ///   AW_XF_HANDBACK     1 (default) = go back to Opus passthrough after a fade, 0 = keep re-encoding that track
-pub struct Config { pub bitrate: i32, pub complexity: i32, pub unconstrained_vbr: bool, pub target_ahead: usize, pub adaptive: bool }
+pub struct Config { pub bitrate: i32, pub complexity: i32, pub unconstrained_vbr: bool, pub target_ahead: usize, pub burst: usize, pub adaptive: bool }
 fn env_i(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 pub fn cfg() -> &'static Config {
     static C: OnceLock<Config> = OnceLock::new();
@@ -58,11 +58,13 @@ pub fn cfg() -> &'static Config {
           "max" => (320_000, 10, true),
           _ => (128_000, BASE_COMPLEXITY as i64, false),
       };
+      let ta = ((env_i("AW_BUFFER_MS", 1000) / 20).clamp(5, (RING_FRAMES - 2) as i64)) as usize;
       Config {
         bitrate: env_i("AW_BITRATE", br).clamp(6_000, 510_000) as i32,
         complexity: env_i("AW_COMPLEXITY", cx).clamp(0, 10) as i32,
         unconstrained_vbr: unc,
-        target_ahead: ((env_i("AW_BUFFER_MS", 1000) / 20).clamp(5, (RING_FRAMES - 2) as i64)) as usize,
+        target_ahead: ta,
+        burst: (ta / 3).min(8),
         adaptive: env_i("AW_ADAPTIVE", 1) != 0,
       }
     })
@@ -271,6 +273,8 @@ struct Pipe {
     tempo: f64,        // media seconds per output second (speed*rate)
     pos_frac: f64,
     healthy: u32,   // consecutive frames with a full buffer
+    primed: bool,   // buffer has been full since the last start/seek
+    idle: bool,     // buffer was full: refill only after `burst` frames have drained
 }
 
 impl Pipe {
@@ -279,12 +283,19 @@ impl Pipe {
         let mut pkt = pkt;
         loop {
             if self.ctl.stop.load(Relaxed) { return false; }
-            let room = if self.throttle { self.tx.slots() > RING_FRAMES - cfg().target_ahead } else { self.tx.slots() > 0 };
+            // Once the buffer is full, wait until a few frames have drained, then refill them in one go.
+            // Same buffer, same audio: but the room's decoder/encoder state stays hot in the CPU cache for
+            // several frames instead of being cold for every single one (many rooms => noticeably less CPU).
+            let (free, limit) = (self.tx.slots(), RING_FRAMES - cfg().target_ahead);
+            let room = if !self.throttle { free > 0 } else if self.idle { free > limit + cfg().burst } else { free > limit };
             if room {
+                self.idle = false;
                 match self.tx.push(pkt) {
                     Ok(()) => return true,
                     Err(rtrb::PushError::Full(p)) => pkt = p,
                 }
+            } else {
+                self.idle = true;
             }
             // the ring holds ~1 s: waking every 2 ms per room just to find it full burns CPU
             let nap = if self.throttle && cfg().target_ahead >= 10 { 40 } else { 5 };
@@ -309,10 +320,13 @@ impl Pipe {
         if !self.throttle || !cfg().adaptive { return; }
         let t = cfg().target_ahead;
         let occ = RING_FRAMES - self.tx.slots();
-        if occ * 3 < t {
+        // An empty buffer right after a start or seek is normal (we produce faster than real time), not
+        // overload: only react once the buffer has been full since then and now runs low.
+        if occ + cfg().burst + 1 >= t { self.primed = true; }
+        if occ * 3 < t && self.primed {
             self.healthy = 0;
             if self.cx > 1 { self.cx -= 1; self.enc.set_complexity(self.cx); }
-        } else if occ + 1 >= t {
+        } else if occ + cfg().burst + 1 >= t {
             self.healthy += 1;
             if self.healthy >= 150 && self.cx < cfg().complexity { self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0; }
         }
@@ -679,7 +693,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
 
     let mut pipe = Pipe {
         chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fbuf: [0.0; FRAME_SAMPLES * 2],
-        tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0,
+        tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, primed: false,
     };
     pipe.stats.codec = cur.codec.clone();
     pipe.stats.source_rate = cur.source_rate;
@@ -702,6 +716,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     ctl.epoch.fetch_add(1, SeqCst);
                     ctl.position_ms.store(s as u64, Relaxed);
                     pipe.acc.clear();
+                    pipe.primed = false;
                     pipe.chain.lock().unwrap_or_else(|e| e.into_inner()).reset_state();
                     pref = None; ready = None; level.reset(); quiet.reset();
                 }
