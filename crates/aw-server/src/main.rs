@@ -130,6 +130,10 @@ async fn main() {
     tracing_subscriber::fmt::init();
     let stop = Arc::new(AtomicBool::new(false));
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
+    {
+        let (fine, text) = aw_engine::framemode::describe();
+        if fine { tracing::info!("voice frame mode: {text}"); } else { tracing::warn!("voice frame mode: {text}"); }
+    }
     let shards = Shards { tx: (0..n).map(|i| spawn_shard(&format!("aw-shard-{i}"), stop.clone()).tx).collect(), next: AtomicUsize::new(0) };
     let hifi_max: usize = std::env::var("AW_HIFI_MAX").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
     let app = Arc::new(App {
@@ -188,7 +192,7 @@ fn stats_json(app: &App) -> Value {
     json!({"players":players,"playingPlayers":playing,"uptime":app.started.elapsed().as_millis() as u64,
         "memory":{"free":0,"used":0,"allocated":0,"reservable":0},
         "cpu":{"cores":cores,"systemLoad":0.0,"lavalinkLoad":0.0},
-        "frameStats":{"sent":sent,"nulled":nulled,"deficit":deficit},
+        "frameStats":{"sent":sent,"nulled":nulled,"deficit":deficit,"frameMs":aw_engine::framemode::frame_ms()},
         "hifi":{"active":app.hifi_max.saturating_sub(app.hifi_slots.available_permits()),"max":app.hifi_max}})   // deficit = underruns = stutter KPI
 }
 async fn stats(State(app): State<Arc<App>>) -> Json<Value> { Json(stats_json(&app)) }
