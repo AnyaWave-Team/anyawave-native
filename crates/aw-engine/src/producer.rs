@@ -411,6 +411,86 @@ fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint), String> {
     }
 }
 
+// ---------------------------------------------------------------- source sniffing (clear errors for "probe reach EOF")
+/// how many leading bytes of a source are remembered for diagnostics
+const HEAD_KEEP: usize = 512;
+
+#[derive(Default)]
+struct Head {
+    buf: Vec<u8>,   // first bytes of the stream (only filled while reads are sequential from byte 0)
+    pos: u64,       // current read position
+    max_pos: u64,   // furthest position reached = how many bytes the source really delivered
+}
+
+/// Wraps any byte source and remembers its first bytes. When symphonia cannot recognise the format
+/// ("probe reach EOF at N bytes") the remembered bytes tell WHY (HTML/JSON error page, MP4 it cannot read, cut-off file...).
+struct SniffSource { inner: Box<dyn MediaSource>, head: Arc<Mutex<Head>> }
+
+impl std::io::Read for SniffSource {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if let Ok(mut h) = self.head.lock() {
+            if h.buf.len() < HEAD_KEEP && h.pos == h.buf.len() as u64 {
+                let take = (HEAD_KEEP - h.buf.len()).min(n);
+                h.buf.extend_from_slice(&out[..take]);
+            }
+            h.pos += n as u64;
+            if h.pos > h.max_pos { h.max_pos = h.pos; }
+        }
+        Ok(n)
+    }
+}
+impl std::io::Seek for SniffSource {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let p = self.inner.seek(to)?;
+        if let Ok(mut h) = self.head.lock() { h.pos = p; }
+        Ok(p)
+    }
+}
+impl MediaSource for SniffSource {
+    fn is_seekable(&self) -> bool { self.inner.is_seekable() }
+    fn byte_len(&self) -> Option<u64> { self.inner.byte_len() }
+}
+
+/// printable start of a text body, for the error message
+fn text_peek(h: &[u8]) -> String {
+    let s: String = String::from_utf8_lossy(&h[..h.len().min(80)]).chars()
+        .map(|c| if c.is_control() { ' ' } else { c }).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// (what the bytes look like, is it worth opening the source once more)
+/// Retrying makes sense when the data looks like real audio that was cut short or when nothing arrived;
+/// an HTML / JSON page or an unsupported container will be exactly the same the second time.
+fn classify_head(h: &[u8]) -> (String, bool) {
+    if h.is_empty() { return ("the server sent no data at all".to_string(), true); }
+    let start = h.iter().position(|b| !b.is_ascii_whitespace() && *b != 0xEF && *b != 0xBB && *b != 0xBF).unwrap_or(0);
+    let t = &h[start..];
+    if t.starts_with(b"#EXTM3U") { return ("this is an HLS playlist (.m3u8), not an audio file".to_string(), false); }
+    if t.starts_with(b"<") { return (format!("this is a web page / XML, not audio: \"{}\" (blocked, expired or wrong link?)", text_peek(t)), false); }
+    if t.starts_with(b"{") || t.starts_with(b"[") { return (format!("this is JSON, not audio: \"{}\" (usually an API error)", text_peek(t)), false); }
+    if h.len() >= 12 && &h[4..8] == b"ftyp" {
+        return (format!("MP4/M4A container (brand \"{}\") that symphonia cannot read (fragmented MP4 or damaged)", String::from_utf8_lossy(&h[8..12])), false);
+    }
+    if h.starts_with(b"ID3") || (h.len() >= 2 && h[0] == 0xFF && (h[1] & 0xE0) == 0xE0) {
+        let adts = h.len() >= 2 && h[0] == 0xFF && (h[1] & 0xF6) == 0xF0;
+        return (format!("{} data was found but it is unreadable (cut off or corrupt)", if adts { "AAC (ADTS)" } else { "MP3" }), true);
+    }
+    if h.starts_with(b"OggS") { return ("Ogg data was found but it is unreadable (cut off or corrupt)".to_string(), true); }
+    if h.starts_with(b"fLaC") { return ("FLAC data was found but it is unreadable (cut off or corrupt)".to_string(), true); }
+    if h.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) { return ("WebM/Matroska data was found but it is unreadable (cut off or corrupt)".to_string(), true); }
+    if h.len() >= 12 && h.starts_with(b"RIFF") && &h[8..12] == b"WAVE" { return ("WAV data was found but it is unreadable (cut off or corrupt)".to_string(), true); }
+    let hex: Vec<String> = h.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    (format!("unknown data, first bytes: {}", hex.join(" ")), false)
+}
+
+/// one-line summary of a failed probe, built from what the source delivered
+fn probe_failure(e: &SymError, head: &Arc<Mutex<Head>>) -> (String, bool) {
+    let (bytes, buf) = head.lock().map(|h| (h.max_pos, h.buf.clone())).unwrap_or((0, Vec::new()));
+    let (what, retry) = classify_head(&buf);
+    (format!("probe: {e} - the source delivered {bytes} bytes and {what}"), retry)
+}
+
 fn to_stereo(inter: &[f32], ch: usize, out: &mut Vec<f32>) {
     match ch {
         0 => {}
@@ -457,22 +537,40 @@ struct Track {
 }
 
 impl Track {
+    /// Opens a track. A source that delivers audio-looking bytes which cannot be read (cut-off download, expired
+    /// link answered half-way) or nothing at all is tried once more; web pages / JSON / unsupported containers are not
+    /// (they would be the same again) and fail at once with a message that says what the source really sent.
     fn open(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, String> {
-        let (src, hint) = open(input)?;
+        match Track::open_once(input, start_ms, len_hint) {
+            Ok(t) => Ok(t),
+            Err((e, true)) => {
+                tracing::warn!("track open failed ({e}); trying once more");
+                std::thread::sleep(Duration::from_millis(400));
+                Track::open_once(input, start_ms, len_hint).map_err(|(e2, _)| e2)
+            }
+            Err((e, false)) => Err(e),
+        }
+    }
+
+    /// Err((message, worth_retrying))
+    fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, (String, bool)> {
+        let (src, hint) = open(input).map_err(|e| (e, false))?;
+        let head = Arc::new(Mutex::new(Head::default()));
+        let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone() });
         let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
         let probed = symphonia::default::get_probe()
             .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-            .map_err(|e| format!("probe: {e}"))?;
+            .map_err(|e| probe_failure(&e, &head))?;
         let format = probed.format;
         let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-            .ok_or("no audio track")?.clone();
+            .ok_or_else(|| ("no audio track".to_string(), false))?.clone();
         let is_opus = track.codec_params.codec == CODEC_TYPE_OPUS;
         let mut opus_dec: Option<OpusDec> = None;
         let mut sym_dec: Option<Box<dyn Decoder>> = None;
-        if is_opus { opus_dec = Some(OpusDec::new()?); }
+        if is_opus { opus_dec = Some(OpusDec::new().map_err(|e| (e, false))?); }
         else {
             sym_dec = Some(symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
-                .map_err(|e| format!("decoder: {e}"))?);
+                .map_err(|e| (format!("decoder: {e}"), false))?);
         }
         let len_ms = match (track.codec_params.n_frames, track.codec_params.sample_rate) {
             (Some(n), Some(sr)) if sr > 0 => Some(n * 1000 / sr as u64),
