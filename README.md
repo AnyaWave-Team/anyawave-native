@@ -1,4 +1,4 @@
-# AnyaWave Update 1.3 Beta
+# AnyaWave Update 1.3 Beta 1
 
 Overview
 
