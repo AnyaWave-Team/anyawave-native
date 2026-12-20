@@ -1,17 +1,23 @@
-//! One tick thread drives MANY players (sharded). 20 ms absolute-deadline clock (no drift).
+//! One tick thread drives MANY players (sharded). Absolute-deadline clock (no drift): one tick every 20 ms in the
+//! basic mode, one tick every 10 ms when AW_FRAME_MS=10 (see framemode.rs).
 //! Tuned for starved CPUs (e.g. a 0.1 vCPU free host):
 //!   AW_SPIN_US        busy-wait before each deadline, default 0 (spinning burns ~1.5% of a core all the time;
 //!                     on a 0.1 vCPU quota that is 15% of everything you own). Set 300 on a real VPS.
 //!   AW_CATCHUP_FRAMES if a stall (CPU throttling / VM pause) makes us late, send the missed frames back-to-back
-//!                     up to this many (default 10 = 200 ms); beyond that, resync instead of bursting.
+//!                     up to this many 20 ms units (default 10 = 200 ms, in 10 ms mode that is 20 ticks);
+//!                     beyond that, resync instead of bursting.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
 
+/// basic frame (kept for compatibility); the real tick of the shards is `tick_period()`
 pub const FRAME: Duration = Duration::from_millis(20);
 
-/// Implemented by a voice connection. Called once per 20 ms.
+/// 20 ms (basic) or 10 ms (AW_FRAME_MS=10)
+pub fn tick_period() -> Duration { Duration::from_millis(crate::framemode::frame_ms() as u64) }
+
+/// Implemented by a voice connection. Called once per tick (20 ms basic, 10 ms low-latency mode).
 pub trait Tickable: Send {
     /// Return false to be removed from the shard.
     fn tick(&mut self, now: Instant) -> bool;
@@ -35,11 +41,14 @@ fn env_u(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().
 pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
     let (tx, rx) = channel::<Box<dyn Tickable>>();
     let spin = Duration::from_micros(env_u("AW_SPIN_US", 0));
-    let catchup = env_u("AW_CATCHUP_FRAMES", 10) as u32;
+    let period = tick_period();
+    let period_ms = period.as_millis().max(1) as u64;
+    // AW_CATCHUP_FRAMES is counted in 20 ms units; convert to ticks so the allowed burst is the same length of time
+    let catchup = ((env_u("AW_CATCHUP_FRAMES", 10) * 20) / period_ms).clamp(1, 1000) as u32;
     std::thread::Builder::new().name(name.into()).spawn(move || {
         set_realtime_priority();
         let mut players: Vec<Box<dyn Tickable>> = Vec::new();
-        let mut next = Instant::now() + FRAME;
+        let mut next = Instant::now() + period;
         while !stop.load(Ordering::Relaxed) {
             while let Ok(p) = rx.try_recv() { players.push(p); }
             let now = Instant::now();
@@ -47,9 +56,9 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
             if !spin.is_zero() { while Instant::now() < next { std::hint::spin_loop(); } }
             let t = Instant::now();
             players.retain_mut(|p| tick_guarded(p, t));
-            next += FRAME;
+            next += period;
             // missed deadlines are caught up by looping without sleeping (bounded burst)
-            if Instant::now() > next + FRAME * catchup { next = Instant::now() + FRAME; }
+            if Instant::now() > next + period * catchup { next = Instant::now() + period; }
         }
     }).unwrap();
     Shard { tx }

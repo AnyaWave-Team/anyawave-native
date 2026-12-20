@@ -463,7 +463,7 @@ mod tests {
         let mut room = RoomPipe::new(&c, chain, &spec).unwrap();
         let mut sc = Scratch::new();
         let mut out = [0u8; MAX_PACKET];
-        for _ in 0..600 {   // 12 s at 20 ms: several crossfades
+        for _ in 0..(12_000 / crate::framemode::frame_ms()) {   // 12 s of audio: several crossfades
             let (len, samples) = room.next_packet(&mut sc, &mut out).unwrap();
             assert!(len > 0);
             assert_eq!(opus_packet_samples(&out[..len]), samples as i32);

@@ -16,9 +16,9 @@
 //! The values are read once, when first needed, and never change while the server runs.
 use std::sync::OnceLock;
 
-/// packets the producer -> sender ring can hold (about 2.5 s at 20 ms, about 1.9 s at 10 ms)
-pub const RING_20: usize = 128;
-pub const RING_10: usize = 192;
+/// packets the producer -> sender ring can hold: about 1.3 s in both modes (the fill target AW_BUFFER_MS is 1 s)
+pub const RING_20: usize = 64;
+pub const RING_10: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
