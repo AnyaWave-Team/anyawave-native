@@ -68,17 +68,21 @@ async function commitFiles(repo, c) {
 }
 
 const ICON = { added: '🟢', modified: '🟡', changed: '🟡', removed: '🔴', renamed: '🔵', copied: '🔵' };
-function fileLines(d, limit) {
+function fileLines(d, limit, maxChars = 980) {
   const order = { added: 0, modified: 1, changed: 1, renamed: 2, copied: 2, removed: 3 };
   const sorted = [...d.files].sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9));
-  const lines = sorted.slice(0, limit).map((f) => {
+  const out = [];
+  let used = 0;
+  for (const f of sorted.slice(0, limit)) {
     const nums = f.add != null ? ` +${f.add} −${f.del}` : '';
     const name = f.status === 'renamed' && f.from ? `${f.from} → ${f.name}` : f.name;
-    return `${ICON[f.status] || '⚪'} ${code(clip(name, 90))}${nums}`;
-  });
-  const more = sorted.length - lines.length;
-  if (more > 0) lines.push(`…and ${plural(more, 'more file')}`);
-  return lines.join('\n');
+    const l = `${ICON[f.status] || '⚪'} ${code(clip(name, 90))}${nums}`;
+    if (used + l.length + 1 > maxChars - 30) break;   // never cut a line in half: keep room for the "and N more" line
+    out.push(l); used += l.length + 1;
+  }
+  const more = sorted.length - out.length;
+  if (more > 0) out.push(`…and ${plural(more, 'more file')}`);
+  return out.join('\n');
 }
 function fileSummary(d) {
   const n = { added: 0, modified: 0, removed: 0, renamed: 0 };

@@ -1,6 +1,7 @@
 name: Discord Notification
 
 # Posts GitHub activity to a Discord channel through a webhook.
+# (New releases and release updates are handled by discord-release.yml.)
 # Setup: Settings -> Secrets and variables -> Actions -> New repository secret
 #        name: DISCORD_WEBHOOK_URL   value: the webhook URL of your Discord channel
 on:
@@ -10,8 +11,6 @@ on:
   delete:              # branch / tag deleted (new branches and tags are reported by `push`)
   pull_request:
     types: [opened, reopened, closed, ready_for_review]
-  release:
-    types: [published]
   workflow_dispatch:   # "Run workflow" button: sends a test message
 
 permissions:
