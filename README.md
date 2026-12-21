@@ -1,3 +1,95 @@
+# AnyaWave 1.3 Beta 3 – Detailed Logging Improvements
+
+The detailed logging implementation for AnyaWave 1.3 Beta 3 is now complete.
+
+Verbose logging can be enabled or disabled using a single environment variable:
+
+AW_LOG_VERBOSE=1
+
+Set it to 0 or remove the variable to return to normal logging.
+
+All tests passed successfully using cargo test --locked across the entire workspace.
+
+I also tested the actual producer with both a regular audio track and a fake MP3 file containing HTML content, with AW_LOG_VERBOSE=1 enabled.
+
+The logs were generated completely as intended. In the fake file test, the system returned the same probe reach EOF error you encountered previously, but now it also identifies the actual cause:
+
+this is a web page / XML, not audio
+
+Additional Configuration Options
+
+* AW_LOG_VERBOSE=2 – Enables all logging, including Tokio and Hyper logs. (Very noisy.)
+* AW_LOG_FILTER="aw_engine::producer=trace,aw_voice=debug" – Allows you to specify logging levels for individual modules.
+* AW_LOG_FILE=/path/aw.log – Writes logs to a file as well.
+* AW_LOG_STATS_SECS=5 – Changes the frequency of statistics log entries. The default is 10 seconds when verbose logging is enabled.
+
+New Logging Details
+
+1. Audio Sources
+
+* Time taken to receive the first byte.
+* Data transfer speed.
+* Slow reads (≥1 second), which always trigger a warning even when verbose logging is disabled.
+* A summary when the source is closed.
+
+2. Producer
+
+* Probe results.
+* Detected codec.
+* Reasons for using Opus passthrough or re-decoding.
+* Seeking operations.
+* Crossfade operations.
+* Next-track prefetching.
+* Panic messages when a decoder crashes (these were previously discarded).
+
+3. Scheduler
+
+* Execution time for every tick.
+* How late each tick starts.
+* Processing duration.
+* Shard join and leave events.
+* Warnings when the scheduler experiences unusually long delays.
+
+4. Audio Sender
+
+* Buffer underruns (≥250 ms), which always trigger a warning.
+* Pause and resume events.
+* Packets discarded after seeking.
+
+5. Gateway and DAVE
+
+* All opcodes in both directions, including their names.
+* Timing information for each handshake stage.
+* Heartbeat events.
+* Detailed explanations of connection close codes.
+
+Logging Improvements
+
+The initial transition executed message, which previously appeared twice, now includes a [via ...] suffix to identify the opcode responsible for each transition.
+
+Security and Privacy
+
+Sensitive information is protected across all logging levels:
+
+* Tokens, session IDs, and secret keys are never written to logs.
+* URL query strings are hidden by default because signed URLs may contain authentication tokens.
+
+If you need to display complete URLs for debugging purposes, you can enable:
+
+AW_LOG_URLS=full
+
+For more information about the additional environment variables and logging configuration, see LOGGING.md.
+
+Known Issues – SoundCloud
+
+Some SoundCloud tracks, particularly those returning not found errors or using encrypted HLS, are still unsupported or experiencing issues in Beta 3.
+
+Currently, if a track cannot be played, the system will automatically skip it and continue through the playlist until the queue is empty.
+
+This behavior will be improved in a future beta release.
+# Note: This version is still in beta, so bugs and unexpected behavior may occur.
+
+
 # AnyaWave V.1.3 Beta 2 – Probe Error Handling Improvements
 
 Understanding the probe reach EOF at 190787 bytes error
