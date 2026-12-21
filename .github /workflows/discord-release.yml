@@ -40,7 +40,7 @@ jobs:
 
       - name: Send Discord notification
         env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TEST_TAG: ${{ inputs.tag }}
           # ASSET_WAIT_SECONDS: 60   # uncomment if a CI job uploads the files AFTER the release is published
