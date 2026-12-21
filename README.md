@@ -387,3 +387,4 @@ git push -u origin mi-cambio          # subir a GitHub y abrir un Pull Request
 ```
 
 > 🔐 **Nunca subas contraseñas** (`AW_PASSWORD`, hashes, pepper ni archivos `.env`) al repositorio. Defínelas solo en las variables de entorno de tu host.
+>anyawave
