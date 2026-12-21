@@ -6,6 +6,9 @@
 //!   AW_CATCHUP_FRAMES if a stall (CPU throttling / VM pause) makes us late, send the missed frames back-to-back
 //!                     up to this many 20 ms units (default 10 = 200 ms, in 10 ms mode that is 20 ticks);
 //!                     beyond that, resync instead of bursting.
+//! Logging (see vlog.rs): a shard that wakes up very late or needs longer than one tick for its players warns at once
+//! (at most every 10 s); with AW_LOG_VERBOSE a stats line per shard is logged every AW_LOG_STATS_SECS seconds
+//! (players, how late the ticks started, how long the work took) and every player joining / leaving is logged.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
@@ -36,6 +39,27 @@ fn tick_guarded(p: &mut Box<dyn Tickable>, now: Instant) -> bool {
 
 pub struct Shard { pub tx: Sender<Box<dyn Tickable>> }
 
+/// numbers of one stats period of a shard
+struct Window { since: Instant, ticks: u64, late_sum: Duration, late_max: Duration, late_5ms: u64, work_sum: Duration, work_max: Duration, players_max: usize }
+impl Window {
+    fn new() -> Self { Window { since: Instant::now(), ticks: 0, late_sum: Duration::ZERO, late_max: Duration::ZERO, late_5ms: 0, work_sum: Duration::ZERO, work_max: Duration::ZERO, players_max: 0 } }
+    fn add(&mut self, late: Duration, work: Duration, players: usize) {
+        self.ticks += 1;
+        self.late_sum += late;
+        if late > self.late_max { self.late_max = late; }
+        if late >= Duration::from_millis(5) { self.late_5ms += 1; }
+        self.work_sum += work;
+        if work > self.work_max { self.work_max = work; }
+        if players > self.players_max { self.players_max = players; }
+    }
+    fn line(&self, name: &str, players: usize, period: Duration) -> String {
+        let n = self.ticks.max(1) as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        format!("shard {name}: {players} player(s) (max {}), {} ticks of {} ms in {:.1} s; tick start lateness avg {:.2} ms / max {:.1} ms, {} tick(s) 5 ms or more late; work per tick avg {:.3} ms / max {:.2} ms",
+            self.players_max, self.ticks, period.as_millis(), self.since.elapsed().as_secs_f64(), ms(self.late_sum) / n, ms(self.late_max), self.late_5ms, ms(self.work_sum) / n, ms(self.work_max))
+    }
+}
+
 fn env_u(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
 pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
@@ -45,35 +69,65 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
     let period_ms = period.as_millis().max(1) as u64;
     // AW_CATCHUP_FRAMES is counted in 20 ms units; convert to ticks so the allowed burst is the same length of time
     let catchup = ((env_u("AW_CATCHUP_FRAMES", 10) * 20) / period_ms).clamp(1, 1000) as u32;
+    let nm = name.to_string();
     std::thread::Builder::new().name(name.into()).spawn(move || {
-        set_realtime_priority();
+        let rt = set_realtime_priority();
+        tracing::debug!("shard {nm}: started, tick {} ms, spin {} us, catch-up {catchup} ticks, realtime priority {}", period_ms, spin.as_micros(), if rt { "granted" } else { "not granted (needs CAP_SYS_NICE, fine)" });
         let mut players: Vec<Box<dyn Tickable>> = Vec::new();
         let mut next = Instant::now() + period;
+        let stat_every = crate::vlog::stats_interval();
+        let mut win = Window::new();
+        let (mut warn_late, mut warn_work, mut warn_sync) = (crate::vlog::Throttle::new(), crate::vlog::Throttle::new(), crate::vlog::Throttle::new());
         while !stop.load(Ordering::Relaxed) {
-            while let Ok(p) = rx.try_recv() { players.push(p); }
+            while let Ok(p) = rx.try_recv() { players.push(p); tracing::debug!("shard {nm}: player added, {} on this shard", players.len()); }
             let now = Instant::now();
             if now + spin < next { std::thread::sleep(next - now - spin); }
             if !spin.is_zero() { while Instant::now() < next { std::hint::spin_loop(); } }
             let t = Instant::now();
+            let late = t.saturating_duration_since(next);
+            let before = players.len();
             players.retain_mut(|p| tick_guarded(p, t));
+            if players.len() != before { tracing::debug!("shard {nm}: {} player(s) removed (ended, closed or crashed), {} left", before - players.len(), players.len()); }
+            let work = t.elapsed();
+            win.add(late, work, players.len());
+            if late >= period * 3 && !players.is_empty() && warn_late.ready(Duration::from_secs(10)) {
+                tracing::warn!("shard {nm}: a tick started {} ms late (limit for one tick: {period_ms} ms): CPU throttling or a paused VM? Audio may stutter. (AW_SPIN_US / AW_CATCHUP_FRAMES tune this)", late.as_millis());
+            }
+            if work > period && warn_work.ready(Duration::from_secs(10)) {
+                tracing::warn!("shard {nm}: one tick of {} player(s) took {} ms, longer than the {period_ms} ms tick: this host is too slow for that many rooms on one shard", players.len(), work.as_millis());
+            }
             next += period;
             // missed deadlines are caught up by looping without sleeping (bounded burst)
-            if Instant::now() > next + period * catchup { next = Instant::now() + period; }
+            let end = Instant::now();
+            if end > next + period * catchup {
+                if warn_sync.ready(Duration::from_secs(10)) {
+                    tracing::warn!("shard {nm}: fell {} ms behind (more than {catchup} ticks): resynchronising, the audio of that time is skipped", end.saturating_duration_since(next).as_millis());
+                }
+                next = Instant::now() + period;
+            }
+            if let Some(iv) = stat_every {
+                if win.since.elapsed() >= iv {
+                    tracing::debug!("{}", win.line(&nm, players.len(), period));
+                    win = Window::new();
+                }
+            }
         }
+        tracing::debug!("shard {nm}: stopped");
     }).unwrap();
     Shard { tx }
 }
 
+/// true when the scheduler priority was raised
 #[cfg(target_os = "linux")]
-fn set_realtime_priority() {
+fn set_realtime_priority() -> bool {
     // best effort: SCHED_FIFO needs CAP_SYS_NICE; ignore failure.
     unsafe {
         let p = libc::sched_param { sched_priority: 20 };
-        libc::sched_setscheduler(0, libc::SCHED_FIFO, &p);
+        libc::sched_setscheduler(0, libc::SCHED_FIFO, &p) == 0
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn set_realtime_priority() {}
+fn set_realtime_priority() -> bool { false }
 
 #[cfg(test)]
 mod tests {
@@ -82,6 +136,18 @@ mod tests {
     struct Boom;
     impl Tickable for Boom {
         fn tick(&mut self, _: Instant) -> bool { panic!("test panic") }
+    }
+
+    #[test]
+    fn stats_line_reports_lateness_and_work() {
+        let mut w = Window::new();
+        w.add(Duration::from_millis(1), Duration::from_micros(200), 3);
+        w.add(Duration::from_millis(9), Duration::from_micros(400), 4);
+        let l = w.line("aw-shard-0", 4, Duration::from_millis(20));
+        assert!(l.contains("shard aw-shard-0: 4 player(s) (max 4)"), "{l}");
+        assert!(l.contains("2 ticks of 20 ms") && l.contains("1 tick(s) 5 ms or more late"), "{l}");
+        assert!(l.contains("max 9.0 ms") && l.contains("avg 5.00 ms"), "{l}");
+        assert!(l.contains("avg 0.300 ms / max 0.40 ms"), "{l}");
     }
 
     #[test]

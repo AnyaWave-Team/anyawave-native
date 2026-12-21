@@ -21,6 +21,7 @@
 //! * `Control::request_skip` = manual skip: quick fade (<= 2.5 s) into the queued track.
 //! * Hand-offs are reported through `Control::on_handoff`, and `Control::track_seq` counts them.
 use crate::framemode;
+use crate::vlog;
 use crate::crossfade::{self, apply_fade_in, leading_silence_frames, mix_block, plan, rms_db, Level, PlanIn, Silence};
 use audiopus_sys as opus;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -29,7 +30,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
 use symphonia::core::errors::Error as SymError;
@@ -294,6 +295,7 @@ struct Pipe {
     healthy: u32,   // consecutive frames with a full buffer
     primed: bool,   // buffer has been full since the last start/seek
     idle: bool,     // buffer was full: refill only after `burst` frames have drained
+    cx_log: vlog::Throttle,   // complexity changes can come in bursts: log at most one per second
 }
 
 impl Pipe {
@@ -345,11 +347,17 @@ impl Pipe {
         if occ + cfg().burst + 1 >= t { self.primed = true; }
         if occ * 3 < t && self.primed {
             self.healthy = 0;
-            if self.cx > 1 { self.cx -= 1; self.enc.set_complexity(self.cx); }
+            if self.cx > 1 {
+                self.cx -= 1; self.enc.set_complexity(self.cx);
+                if self.cx_log.ready(Duration::from_secs(1)) { tracing::debug!("adaptive quality: buffer low ({occ}/{t} frames), Opus complexity lowered to {} (CPU too busy?)", self.cx); }
+            }
         } else if occ + cfg().burst + 1 >= t {
             self.healthy += 1;
             // 3 seconds of a full buffer (150 packets at 20 ms, 300 at 10 ms)
-            if self.healthy >= 3000 / framemode::frame_ms() && self.cx < cfg().complexity { self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0; }
+            if self.healthy >= 3000 / framemode::frame_ms() && self.cx < cfg().complexity {
+                self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0;
+                tracing::debug!("adaptive quality: buffer healthy again, Opus complexity raised to {} (max {})", self.cx, cfg().complexity);
+            }
         }
     }
 
@@ -396,60 +404,140 @@ fn ext_of(s: &str) -> Option<String> {
 }
 
 fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint), String> {
+    let t0 = Instant::now();
     let mut hint = Hint::new();
-    match input {
-        Input::Url(u) => {
-            let (src, ext) = crate::sources::open_url(u)?;
+    let (shown, ext) = match input {
+        Input::Url(u) => (vlog::url(u), None::<String>),
+        Input::File(p) => (p.display().to_string(), p.to_str().and_then(ext_of)),
+    };
+    tracing::debug!("open: opening {shown}");
+    let res: Result<(Box<dyn MediaSource>, Option<String>), String> = match input {
+        Input::Url(u) => crate::sources::open_url(u),
+        Input::File(p) => std::fs::File::open(p).map(|f| (Box::new(f) as Box<dyn MediaSource>, ext.clone())).map_err(|e| format!("file: {e}")),
+    };
+    match res {
+        Ok((src, ext)) => {
+            tracing::debug!("open: source ready in {} ms (format hint {:?}, seekable={}, size {})", t0.elapsed().as_millis(), ext, src.is_seekable(),
+                src.byte_len().map(vlog::bytes).unwrap_or_else(|| "unknown".into()));
             if let Some(e) = ext { hint.with_extension(&e); }
             Ok((src, hint))
         }
-        Input::File(p) => {
-            if let Some(e) = p.to_str().and_then(ext_of) { hint.with_extension(&e); }
-            let f = std::fs::File::open(p).map_err(|e| format!("file: {e}"))?;
-            Ok((Box::new(f), hint))
-        }
+        Err(e) => { tracing::debug!("open: {shown} failed after {} ms: {e}", t0.elapsed().as_millis()); Err(e) }
     }
+}
+
+/// "mp3", "aac", "flac", ... instead of CodecType(4097), for the log
+fn codec_name(c: symphonia::core::codecs::CodecType) -> String {
+    if c == CODEC_TYPE_OPUS { return "opus".into(); }
+    symphonia::default::get_codecs().get_codec(c).map(|d| d.short_name.to_string()).unwrap_or_else(|| format!("{c:?}"))
 }
 
 // ---------------------------------------------------------------- source sniffing (clear errors for "probe reach EOF")
 /// how many leading bytes of a source are remembered for diagnostics
 const HEAD_KEEP: usize = 512;
 
-#[derive(Default)]
 struct Head {
     buf: Vec<u8>,   // first bytes of the stream (only filled while reads are sequential from byte 0)
     pos: u64,       // current read position
     max_pos: u64,   // furthest position reached = how many bytes the source really delivered
+    born: Instant,
+    first_byte_ms: Option<u64>,
+    reads: u64,
+    read_ms_total: u64,
+    slowest_ms: u64,
+    slow_reads: u32,        // reads that took 250 ms or more
+    seeks: u32,
+    eof_at: Option<u64>,
+    read_error: Option<String>,
+    report_at: Instant,
+    report_bytes: u64,
+}
+impl Head {
+    fn new() -> Self {
+        let now = Instant::now();
+        Head { buf: Vec::new(), pos: 0, max_pos: 0, born: now, first_byte_ms: None, reads: 0, read_ms_total: 0, slowest_ms: 0, slow_reads: 0,
+               seeks: 0, eof_at: None, read_error: None, report_at: now, report_bytes: 0 }
+    }
 }
 
-/// Wraps any byte source and remembers its first bytes. When symphonia cannot recognise the format
-/// ("probe reach EOF at N bytes") the remembered bytes tell WHY (HTML/JSON error page, MP4 it cannot read, cut-off file...).
-struct SniffSource { inner: Box<dyn MediaSource>, head: Arc<Mutex<Head>> }
+/// Wraps any byte source. It remembers the first bytes and times every read:
+///  * when symphonia cannot recognise the format ("probe reach EOF at N bytes") the first bytes tell WHY
+///    (HTML/JSON error page, MP4 it cannot read, cut-off file...)
+///  * slow reads (a stalling server) are reported, and with AW_LOG_VERBOSE a summary of the whole transfer is logged when the source is closed.
+struct SniffSource { inner: Box<dyn MediaSource>, head: Arc<Mutex<Head>>, label: String, slow: vlog::Throttle }
 
 impl std::io::Read for SniffSource {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(out)?;
+        let t = Instant::now();
+        let r = self.inner.read(out);
+        let dt = t.elapsed().as_millis() as u64;
+        let mut progress: Option<String> = None;
+        let n = match r {
+            Ok(n) => n,
+            Err(e) => {
+                if let Ok(mut h) = self.head.lock() { h.read_error = Some(e.to_string()); }
+                tracing::debug!("source {}: read failed after {} ms at byte {}: {e}", self.label, dt, self.head.lock().map(|h| h.pos).unwrap_or(0));
+                return Err(e);
+            }
+        };
         if let Ok(mut h) = self.head.lock() {
             if h.buf.len() < HEAD_KEEP && h.pos == h.buf.len() as u64 {
                 let take = (HEAD_KEEP - h.buf.len()).min(n);
                 h.buf.extend_from_slice(&out[..take]);
             }
+            h.reads += 1;
+            h.read_ms_total += dt;
+            if dt > h.slowest_ms { h.slowest_ms = dt; }
+            if dt >= 250 { h.slow_reads += 1; }
+            if n > 0 && h.first_byte_ms.is_none() { h.first_byte_ms = Some(h.born.elapsed().as_millis() as u64); }
+            if n == 0 && !out.is_empty() && h.eof_at.is_none() { h.eof_at = Some(h.pos); }
             h.pos += n as u64;
             if h.pos > h.max_pos { h.max_pos = h.pos; }
+            let since = h.report_at.elapsed();
+            if since >= Duration::from_secs(5) {
+                let got = h.max_pos - h.report_bytes;
+                progress = Some(format!("source {}: {} so far, {} KB/s over the last {} s, slowest read {} ms",
+                    self.label, vlog::bytes(h.max_pos), (got as f64 / 1024.0 / since.as_secs_f64()) as u64, since.as_secs(), h.slowest_ms));
+                h.report_at = Instant::now();
+                h.report_bytes = h.max_pos;
+            }
+        }
+        if let Some(m) = progress { tracing::trace!("{m}"); }
+        if dt >= 1000 {
+            if self.slow.ready(Duration::from_secs(5)) { tracing::warn!("source {}: one read took {dt} ms (slow network or server?)", self.label); }
+        } else if dt >= 250 && self.slow.ready(Duration::from_secs(1)) {
+            tracing::debug!("source {}: a read took {dt} ms", self.label);
         }
         Ok(n)
     }
 }
 impl std::io::Seek for SniffSource {
     fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        let p = self.inner.seek(to)?;
-        if let Ok(mut h) = self.head.lock() { h.pos = p; }
-        Ok(p)
+        let r = self.inner.seek(to);
+        match &r {
+            Ok(p) => {
+                if let Ok(mut h) = self.head.lock() { h.pos = *p; h.seeks += 1; }
+                tracing::trace!("source {}: seek {:?} -> byte {p}", self.label, to);
+            }
+            Err(e) => tracing::debug!("source {}: seek {:?} failed: {e}", self.label, to),
+        }
+        r
     }
 }
 impl MediaSource for SniffSource {
     fn is_seekable(&self) -> bool { self.inner.is_seekable() }
     fn byte_len(&self) -> Option<u64> { self.inner.byte_len() }
+}
+impl Drop for SniffSource {
+    fn drop(&mut self) {
+        let Ok(h) = self.head.lock() else { return };
+        let secs = h.born.elapsed().as_secs_f64().max(0.001);
+        tracing::debug!("source {}: closed after {:.1} s: {} read in {} reads (avg {} ms, slowest {} ms, {} slow), first byte after {} ms, {} seeks{}{}",
+            self.label, secs, vlog::bytes(h.max_pos), h.reads, h.read_ms_total / h.reads.max(1), h.slowest_ms, h.slow_reads,
+            h.first_byte_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".into()), h.seeks,
+            h.eof_at.map(|p| format!(", source ended at byte {p}")).unwrap_or_default(),
+            h.read_error.as_deref().map(|e| format!(", last read error: {e}")).unwrap_or_default());
+    }
 }
 
 /// printable start of a text body, for the error message
@@ -534,6 +622,9 @@ struct Track {
     rms_in_db: f32,       // level of the first seconds (incoming tracks)
     warm_frames: usize,   // set by next(Mode::Warm): frames available in pcm_opus
     force_decode: bool,   // AW_XF_HANDBACK=0 after a fade
+    label: String,        // redacted source name, for log lines
+    decode_errors: u32,   // packets the decoder refused (skipped)
+    inelig_logged: bool,  // 'opus packet not eligible for passthrough' is logged once per track
 }
 
 impl Track {
@@ -546,22 +637,40 @@ impl Track {
             Err((e, true)) => {
                 tracing::warn!("track open failed ({e}); trying once more");
                 std::thread::sleep(Duration::from_millis(400));
-                Track::open_once(input, start_ms, len_hint).map_err(|(e2, _)| e2)
+                Track::open_once(input, start_ms, len_hint).map_err(|(e2, _)| {
+                    tracing::warn!("track open failed again for {}: {e2}", Track::shown(input));
+                    e2
+                })
             }
-            Err((e, false)) => Err(e),
+            Err((e, false)) => { tracing::warn!("track open failed for {}: {e}", Track::shown(input)); Err(e) }
         }
     }
 
+    fn shown(input: &Input) -> String { match input { Input::Url(u) => vlog::url(u), Input::File(p) => p.display().to_string() } }
+
     /// Err((message, worth_retrying))
     fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, (String, bool)> {
+        let t_open = Instant::now();
+        let label = Track::shown(input);
         let (src, hint) = open(input).map_err(|e| (e, false))?;
-        let head = Arc::new(Mutex::new(Head::default()));
-        let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone() });
+        let head = Arc::new(Mutex::new(Head::new()));
+        let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone(), label: label.clone(), slow: vlog::Throttle::new() });
         let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
+        let t_probe = Instant::now();
         let probed = symphonia::default::get_probe()
             .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-            .map_err(|e| probe_failure(&e, &head))?;
+            .map_err(|e| {
+                let r = probe_failure(&e, &head);
+                tracing::debug!("probe of {label} failed after {} ms: {}", t_probe.elapsed().as_millis(), r.0);
+                r
+            })?;
         let format = probed.format;
+        tracing::debug!("probe of {label} ok in {} ms: {} stream(s) in the container", t_probe.elapsed().as_millis(), format.tracks().len());
+        for t in format.tracks() {
+            let cp = &t.codec_params;
+            tracing::debug!("  container stream #{}: codec={} rate={:?} channels={:?} frames={:?} delay={:?} padding={:?}", t.id, codec_name(cp.codec), cp.sample_rate,
+                cp.channels.map(|c| c.count()), cp.n_frames, cp.delay, cp.padding);
+        }
         let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
             .ok_or_else(|| ("no audio track".to_string(), false))?.clone();
         let is_opus = track.codec_params.codec == CODEC_TYPE_OPUS;
@@ -583,11 +692,17 @@ impl Track {
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
             len_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false,
+            label: label.clone(), decode_errors: 0, inelig_logged: false,
         };
+        tracing::debug!("track ready: {label}: codec={} source_rate={} Hz length={:?} ms, opened in {} ms", codec_name(track.codec_params.codec), t.source_rate, t.len_ms, t_open.elapsed().as_millis());
         if start_ms > 0 {
-            if let Err(e) = t.seek_to(start_ms) {
-                tracing::warn!("cannot start at {start_ms} ms, playing from the beginning: {e}");
-                t.start_ms = 0;
+            let t_seek = Instant::now();
+            match t.seek_to(start_ms) {
+                Ok(()) => tracing::debug!("track {label}: start offset {start_ms} ms reached in {} ms", t_seek.elapsed().as_millis()),
+                Err(e) => {
+                    tracing::warn!("cannot start at {start_ms} ms, playing from the beginning: {e}");
+                    t.start_ms = 0;
+                }
             }
             if let Some(d) = t.sym_dec.as_mut() { d.reset(); }
         }
@@ -625,7 +740,7 @@ impl Track {
                 Ok(p) => p,
                 Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Item::Eof),
                 Err(SymError::ResetRequired) => return Ok(Item::Eof),
-                Err(e) => return Err(format!("demux: {e}")),
+                Err(e) => { tracing::debug!("track {}: demux error at {} ms ({} frames): {e}", self.label, self.pos_ms(), self.frames); return Err(format!("demux: {e}")) }
             };
             if packet.track_id() != self.track_id { continue; }
 
@@ -635,6 +750,11 @@ impl Track {
                 let nb = unsafe { opus::opus_packet_get_nb_samples(buf.as_ptr(), buf.len() as i32, 48000) };
                 let st = unsafe { opus::opus_packet_get_nb_channels(buf.as_ptr()) };
                 let eligible = nb == FRAME_SAMPLES as i32 && st == 2 && buf.len() <= MAX_PACKET;
+                if !eligible && !self.inelig_logged {
+                    self.inelig_logged = true;
+                    tracing::debug!("track {}: opus packet not eligible for passthrough (samples={nb}, channels={st}, {} bytes; needs {} samples, 2 channels, <= {MAX_PACKET} bytes): this track is decoded and re-encoded",
+                        self.label, buf.len(), FRAME_SAMPLES);
+                }
                 if eligible && mode != Mode::Decode {
                     if mode == Mode::Warm {
                         let n = od.decode(buf, &mut self.pcm_opus);
@@ -644,7 +764,7 @@ impl Track {
                     return Ok(Item::Opus(buf.to_vec()));
                 }
                 let n = od.decode(buf, &mut self.pcm_opus);
-                if n <= 0 { continue; }
+                if n <= 0 { tracing::trace!("track {}: opus decoder returned {n} for a {} byte packet", self.label, buf.len()); continue; }
                 self.frames += n as u64;
                 return Ok(Item::Pcm(self.pcm_opus[..(n as usize) * 2].to_vec()));
             } else if let Some(d) = self.sym_dec.as_mut() {
@@ -673,7 +793,13 @@ impl Track {
                             return Ok(Item::Pcm(self.tmp.clone()));
                         }
                     }
-                    Err(SymError::DecodeError(_)) => continue,
+                    Err(SymError::DecodeError(e)) => {
+                        self.decode_errors += 1;
+                        if self.decode_errors <= 3 || self.decode_errors % 100 == 0 {
+                            tracing::debug!("track {}: skipped an undecodable packet (#{} in this track, at {} ms): {e}", self.label, self.decode_errors, self.pos_ms());
+                        }
+                        continue;
+                    }
                     Err(e) => return Err(format!("decode: {e}")),
                 }
             } else {
@@ -716,6 +842,7 @@ impl Track {
             }
         }
         let skip = leading_silence_frames(&self.pre, crossfade::SILENCE_DB, MAX_TRIM_MS * 48);
+        tracing::debug!("track {}: lead-in analysed: {} ms decoded, {} ms of leading silence {}", self.label, self.pre.len() / 96, skip / 48, if skip > 0 { "trimmed" } else { "(nothing to trim)" });
         if skip > 0 {
             self.pre.drain(..skip * 2);
             apply_fade_in(&mut self.pre, 96);   // 2 ms, hides the cut
@@ -779,10 +906,11 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
             ctl.cur_len_ms.store(inc.len_ms.unwrap_or(0), Relaxed);
             pipe.pos_frac = 0.0;
             ctl.track_seq.fetch_add(1, SeqCst);
+            tracing::debug!("crossfade: halfway, the player now reports the new track (position {} ms)", ctl.position_ms.load(Relaxed));
             if let Some(cb) = ctl.handoff_cb() { cb(if manual { Handoff::Manual } else { Handoff::Natural }); }
         }
         // the incoming track is shorter than the fade: nothing left to fade into
-        if i_eof && qi.is_empty() { break; }
+        if i_eof && qi.is_empty() { tracing::debug!("crossfade: the new track ended before the fade did ({done}/{total} frames)"); break; }
     }
     if !qi.is_empty() {
         let rest: Vec<f32> = qi.drain(..).collect();
@@ -795,11 +923,21 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
 /// Blocking. Run on a dedicated thread (see `spawn`). `throttle=false` decodes as fast as possible (benchmarks).
 pub fn run(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Producer<Packet>, ctl: Arc<Control>, start_ms: i64, throttle: bool) -> Result<Stats, String> {
     let (c2, c3) = (chain.clone(), ctl.clone());
+    let shown = Track::shown(&input);
+    let t0 = Instant::now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run_inner(input, c2, tx, c3, start_ms, throttle)))
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|p| {
+            // the reason used to be thrown away: it is the first thing needed to find a crash
+            let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".into());
+            tracing::error!("producer panicked while playing {shown}: {why}");
             chain.clear_poison();
             Err("decoder crashed on this track".to_string())
         });
+    match &res {
+        Ok(st) => tracing::debug!("producer: {shown} finished after {:.1} s: {} frames ({} passthrough), {} crossfades, {} gapless hand-offs, source {} Hz",
+            t0.elapsed().as_secs_f64(), st.frames, st.passthrough_frames, st.crossfades, st.handoffs, st.source_rate),
+        Err(e) => tracing::warn!("producer: {shown} ended with an error after {:.1} s: {e}", t0.elapsed().as_secs_f64()),
+    }
     if let Err(e) = &res { if let Ok(mut g) = ctl.error.lock() { *g = Some(e.clone()); } }
     ctl.finished.store(true, SeqCst);
     res
@@ -812,10 +950,12 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
 
     let mut pipe = Pipe {
         chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fs: framemode::frame_samples(), fbuf: [0.0; FRAME_SAMPLES * 2],
-        tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, primed: false,
+        tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, primed: false, cx_log: vlog::Throttle::new(),
     };
     pipe.stats.codec = cur.codec.clone();
     pipe.stats.source_rate = cur.source_rate;
+    tracing::debug!("producer: playing {} from {} ms: frame {} ms, ring {} frames (keeps {} ahead, refill burst {}), Opus complexity {}, adaptive={}, throttle={}, passthrough allowed={}",
+        cur.label, start_ms.max(0), framemode::frame_ms(), framemode::ring_frames(), cfg().target_ahead, cfg().burst, cfg().complexity, cfg().adaptive, throttle, framemode::allow_passthrough());
     if start_ms > 0 { ctl.position_ms.store(start_ms as u64, Relaxed); }
 
     let hand_back = env_i("AW_XF_HANDBACK", 1) != 0;
@@ -825,13 +965,29 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
     let mut ready: Option<Track> = None;
     let mut level = Level::new(2 * 48_000);              // ~2 s of the current track, only kept while a next track is queued
     let mut quiet = Silence::new(crossfade::SILENCE_DB);
+    let stat_every = vlog::stats_interval();
+    let mut stat_at = Instant::now();
+    let mut last_mode: Option<Mode> = None;
 
     loop {
         if ctl.stop.load(Relaxed) { break; }
+        if let Some(iv) = stat_every {
+            if stat_at.elapsed() >= iv {
+                stat_at = Instant::now();
+                let occ = framemode::ring_frames().saturating_sub(pipe.tx.slots());
+                let (f, pf) = (pipe.stats.frames, pipe.stats.passthrough_frames);
+                tracing::debug!("producer stats: {} at {} / {:?} ms, buffer {occ}/{} frames, sent {f} frames ({}% passthrough), Opus complexity {}, tempo {:.3}, next queued={}, loading={}, loaded={}",
+                    cur.label, ctl.position_ms.load(Relaxed), cur.len_ms, framemode::ring_frames(), if f > 0 { pf * 100 / f } else { 0 }, pipe.cx, pipe.tempo,
+                    cached_next.is_some(), pref.is_some(), ready.is_some());
+            }
+        }
         let s = ctl.seek_ms.swap(-1, SeqCst);
         if s >= 0 {
+            let t_seek = Instant::now();
+            tracing::debug!("seek requested: {} ms -> {s} ms", ctl.position_ms.load(Relaxed));
             match cur.seek(s) {
                 Ok(()) => {
+                    tracing::debug!("seek to {s} ms done in {} ms", t_seek.elapsed().as_millis());
                     ctl.epoch.fetch_add(1, SeqCst);
                     ctl.position_ms.store(s as u64, Relaxed);
                     pipe.acc.clear();
@@ -848,6 +1004,11 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         if nid != cached_id {
             cached_id = nid;
             cached_next = ctl.next.lock().ok().and_then(|g| g.clone());
+            match &cached_next {
+                Some(n) => tracing::debug!("next track queued (id {nid}): {} start {} ms, length {:?} ms", Track::shown(&n.input), n.start_ms, n.len_ms),
+                None if nid == 0 => {}   // nothing has ever been queued: not worth a line
+                None => tracing::debug!("next track cleared (id {nid})"),
+            }
             pref = None; ready = None;
         }
         let xf = ctl.xfade_ms.load(Relaxed);
@@ -860,18 +1021,25 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         if let Some(nt) = cached_next.as_ref() {
             if pref.is_none() && ready.is_none() {
                 let soon = manual || remaining_ms.map(|r| r <= xf as u64 + PREFETCH_LEAD_MS).unwrap_or(false);
-                if soon { pref = Some(spawn_prefetch(nt.clone(), smart)); }
+                if soon {
+                    tracing::debug!("prefetch: loading the next track {} now (remaining {:?} ms, fade {} ms, manual skip={manual})", Track::shown(&nt.input), remaining_ms, xf);
+                    pref = Some(spawn_prefetch(nt.clone(), smart));
+                }
             }
         }
         let polled = pref.as_ref().map(|r| r.try_recv());
         let mut failed: Option<String> = None;
         match polled {
-            Some(Ok(Ok(t))) => { ready = Some(t); pref = None; }
+            Some(Ok(Ok(t))) => {
+                tracing::debug!("prefetch: next track {} is ready (lead-in level {:.1} dB, length {:?} ms)", t.label, t.rms_in_db, t.len_ms);
+                ready = Some(t); pref = None;
+            }
             Some(Ok(Err(e))) => { failed = Some(e); }
             Some(Err(mpsc::TryRecvError::Disconnected)) => { failed = Some("next-track loader stopped".into()); }
             _ => {}
         }
         if let Some(e) = failed {
+            tracing::warn!("next track could not be loaded: {e}");
             pref = None;
             ctl.take_next_if(cached_id);
             cached_next = None;
@@ -901,16 +1069,21 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                 let pl = plan(&PlanIn { requested_ms: xf_eff, smart, manual: man, silence_cut: sil, len_out_ms: cur.len_ms, len_in_ms: inc.len_ms,
                                         rms_out_db: level.db(), rms_in_db: inc.rms_in_db });
                 ctl.skip_fade.store(false, SeqCst);
+                tracing::debug!("crossfade: {} -> {}: {} ms (manual={man}, silence cut={sil}), {:?} ms of the old track left, levels old {:.1} dB / new {:.1} dB, new track gain {:.2}",
+                    cur.label, inc.label, pl.frames / 48, remaining_ms, level.db(), inc.rms_in_db, pl.in_gain);
+                let t_fade = Instant::now();
                 match run_fade(&mut cur, inc, pl, man, &mut pipe, &ctl)? {
                     FadeEnd::Done(mut t) => {
+                        tracing::debug!("crossfade finished in {} ms, now playing {}", t_fade.elapsed().as_millis(), t.label);
+                        last_mode = None;
                         pipe.stats.crossfades += 1;
                         t.force_decode = !hand_back;
                         cur = t;
                         ctl.take_next_if(cached_id);
                         level.reset(); quiet.reset(); pref = None;
                     }
-                    FadeEnd::Stopped => break,
-                    FadeEnd::Aborted => {}   // seek pending: handled at the top of the loop, the next track is loaded again later
+                    FadeEnd::Stopped => { tracing::debug!("crossfade: stopped after {} ms", t_fade.elapsed().as_millis()); break }
+                    FadeEnd::Aborted => { tracing::debug!("crossfade: aborted after {} ms by a seek", t_fade.elapsed().as_millis()); }   // seek pending: handled at the top of the loop, the next track is loaded again later
                 }
                 continue;
             }
@@ -919,6 +1092,18 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         // ---- normal playback of the current track
         let mode = if cur.force_decode || !framemode::allow_passthrough() || !(pipe.acc.is_empty() && pipe.identity()) { Mode::Decode }
                    else if warm { Mode::Warm } else { Mode::Pass };
+        if cur.opus_dec.is_some() && last_mode != Some(mode) {
+            last_mode = Some(mode);
+            let why = match mode {
+                Mode::Pass => "source packets are forwarded untouched",
+                Mode::Warm => "forwarding untouched, decoder kept warm for the coming crossfade",
+                Mode::Decode if cur.force_decode => "decoding after a crossfade (AW_XF_HANDBACK=0)",
+                Mode::Decode if !framemode::allow_passthrough() => "passthrough is off in this frame mode",
+                Mode::Decode if !pipe.acc.is_empty() => "the encoder still holds samples",
+                Mode::Decode => "filters / effects are active",
+            };
+            tracing::debug!("track {}: opus {}: {why}", cur.label, match mode { Mode::Pass => "PASSTHROUGH", Mode::Warm => "WARM passthrough", Mode::Decode => "DECODE + re-encode" });
+        }
         match cur.next(mode)? {
             Item::Pcm(v) => {
                 if tracking { level.push(&v); quiet.push(&v); }
@@ -934,6 +1119,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
             }
             Item::Eof => {
                 // end of this track: gapless hand-off if something is queued, otherwise we are done
+                tracing::debug!("end of {} at {} ms ({} frames decoded), next queued={}, next ready={}", cur.label, cur.pos_ms(), cur.frames, cached_next.is_some(), ready.is_some());
                 let Some(nt) = cached_next.clone() else { break };
                 let loaded = match ready.take() {
                     Some(t) => Ok(t),
@@ -944,6 +1130,8 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                 };
                 match loaded {
                     Ok(t) => {
+                        tracing::debug!("gapless hand-off to {}", t.label);
+                        last_mode = None;
                         cur = t;
                         pipe.stats.handoffs += 1;
                         pipe.pos_frac = 0.0;
@@ -955,6 +1143,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                         level.reset(); quiet.reset(); pref = None;
                     }
                     Err(e) => {
+                        tracing::warn!("hand-off to the next track failed: {e}");
                         ctl.take_next_if(cached_id);
                         if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); }
                         break;
@@ -976,5 +1165,122 @@ pub fn spawn(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         // out of threads: fail this track only
         *c.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("cannot start decoder: {e}"));
         c.finished.store(true, SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod sniff_tests {
+    use super::*;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use symphonia::core::io::ReadOnlySource;
+
+    fn wrap(data: Vec<u8>, seekable: bool) -> (SniffSource, Arc<Mutex<Head>>) {
+        let head = Arc::new(Mutex::new(Head::new()));
+        let inner: Box<dyn MediaSource> = if seekable { Box::new(Cursor::new(data)) } else { Box::new(ReadOnlySource::new(Cursor::new(data))) };
+        (SniffSource { inner, head: head.clone(), label: "test".into(), slow: vlog::Throttle::new() }, head)
+    }
+
+    fn probe_bytes(data: Vec<u8>, seekable: bool) -> (String, bool) {
+        let (src, head) = wrap(data, seekable);
+        let mss = MediaSourceStream::new(Box::new(src), MediaSourceStreamOptions::default());
+        let mut hint = Hint::new();
+        hint.with_extension("mp3");
+        match symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()) {
+            Ok(_) => ("OK".to_string(), false),
+            Err(e) => probe_failure(&e, &head),
+        }
+    }
+
+    #[test]
+    fn html_error_page_is_named() {
+        let mut page = b"<!DOCTYPE html><html><head><title>Access Denied</title></head>".to_vec();
+        page.extend(std::iter::repeat(b'x').take(190_000));
+        for seekable in [true, false] {
+            let (m, retry) = probe_bytes(page.clone(), seekable);
+            assert!(m.contains("web page") && m.contains("bytes") && m.contains("Access Denied"), "{m}");
+            assert!(!retry);
+        }
+    }
+
+    #[test]
+    fn json_error_is_named() {
+        let (m, retry) = probe_bytes(br#"{"error":"forbidden","message":"token expired"}"#.to_vec(), true);
+        assert!(m.contains("JSON") && m.contains("token expired")); assert!(!retry);
+    }
+
+    #[test]
+    fn mp4_is_named() {
+        let mut d = vec![0, 0, 0, 24];
+        d.extend_from_slice(b"ftypiso5");
+        d.extend(std::iter::repeat(0u8).take(2000));
+        let (m, retry) = probe_bytes(d, true);
+        assert!(m.contains("MP4/M4A") && m.contains("iso5")); assert!(!retry);
+    }
+
+    #[test]
+    fn empty_and_cut_audio_are_retried() {
+        let (m, r) = probe_bytes(Vec::new(), true);
+        assert!(m.contains("no data") && r);
+        let (m, r) = probe_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x05abcde".to_vec(), true);
+        assert!(m.contains("MP3") && r);
+    }
+
+    #[test]
+    fn unknown_shows_hex() {
+        let (m, r) = probe_bytes(vec![0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 2, 3, 4, 5, 6, 7, 8], true);
+        assert!(m.contains("12 34 56") && !r);
+    }
+
+    #[test]
+    fn head_is_only_taken_from_the_start() {
+        let (mut s, head) = wrap((0u8..=255).collect(), true);
+        let mut b = [0u8; 4];
+        s.seek(SeekFrom::Start(100)).unwrap();
+        s.read_exact(&mut b).unwrap();
+        assert!(head.lock().unwrap().buf.is_empty());          // a read from the middle is not the head
+        s.seek(SeekFrom::Start(0)).unwrap();
+        s.read_exact(&mut b).unwrap();
+        let h = head.lock().unwrap();
+        assert_eq!(h.buf, vec![0, 1, 2, 3]);
+        assert_eq!(h.max_pos, 104);
+        assert_eq!(h.seeks, 2);
+    }
+
+    #[test]
+    fn transfer_statistics_are_kept_for_the_verbose_log() {
+        let (mut s, head) = wrap(vec![7u8; 5000], true);
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let h = head.lock().unwrap();
+        assert_eq!(h.max_pos, 5000);
+        assert!(h.reads >= 2, "a read that returns 0 bytes marks the end: {}", h.reads);
+        assert!(h.first_byte_ms.is_some());
+        assert_eq!(h.eof_at, Some(5000));
+        assert!(h.read_error.is_none());
+    }
+
+    #[test]
+    fn a_failing_source_is_remembered() {
+        struct Broken;
+        impl Read for Broken { fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer")) } }
+        impl Seek for Broken { fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> { Ok(0) } }
+        impl MediaSource for Broken { fn is_seekable(&self) -> bool { false } fn byte_len(&self) -> Option<u64> { None } }
+        let head = Arc::new(Mutex::new(Head::new()));
+        let mut s = SniffSource { inner: Box::new(Broken), head: head.clone(), label: "broken".into(), slow: vlog::Throttle::new() };
+        assert!(s.read(&mut [0u8; 8]).is_err());
+        assert!(head.lock().unwrap().read_error.as_deref().unwrap().contains("reset by peer"));
+        drop(s);   // the closing summary must not panic
+    }
+
+    #[test]
+    fn valid_wav_still_probes() {
+        let n = 8000u32;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF"); w.extend_from_slice(&(36 + n).to_le_bytes()); w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes()); w.extend_from_slice(&1u16.to_le_bytes()); w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&8000u32.to_le_bytes()); w.extend_from_slice(&8000u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes()); w.extend_from_slice(&8u16.to_le_bytes());
+        w.extend_from_slice(b"data"); w.extend_from_slice(&n.to_le_bytes()); w.extend(std::iter::repeat(128u8).take(n as usize));
+        for seekable in [true, false] { assert_eq!(probe_bytes(w.clone(), seekable).0, "OK"); }
     }
 }

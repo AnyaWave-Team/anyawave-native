@@ -8,3 +8,4 @@ pub mod player;
 pub mod producer;
 pub mod scheduler;
 pub mod sources;
+pub mod vlog;
