@@ -1,5 +1,9 @@
 //! Voice gateway v8 connection (async, one tokio task per voice connection) + DAVE handshake.
 //! Audio itself is NOT sent from here: after SESSION_DESCRIPTION a `VoiceSender` is handed to a scheduler shard.
+//!
+//! Logging: connection milestones are `info`. With AW_LOG_VERBOSE every gateway message in both directions is logged
+//! (`debug`: opcode and name; `trace`: the JSON payload), plus handshake timings, UDP discovery, heartbeat round trips and
+//! every DAVE step with sizes. The voice token, the session id and the secret key are NEVER written to the log.
 use crate::dave::DaveCtx;
 use crate::gateway::*;
 use crate::{crypto::Transport, rtp::Rtp, sender::*, udp};
@@ -16,6 +20,57 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 type Tx = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type Fail = (u16, String);
+
+/// name of a voice gateway opcode, for the log
+fn op_name(op: u64) -> &'static str {
+    match op {
+        0 => "IDENTIFY", 1 => "SELECT_PROTOCOL", 2 => "READY", 3 => "HEARTBEAT", 4 => "SESSION_DESCRIPTION", 5 => "SPEAKING", 6 => "HEARTBEAT_ACK",
+        7 => "RESUME", 8 => "HELLO", 9 => "RESUMED", 11 => "CLIENTS_CONNECT", 13 => "CLIENT_DISCONNECT",
+        21 => "DAVE_PREPARE_TRANSITION", 22 => "DAVE_EXECUTE_TRANSITION", 23 => "DAVE_TRANSITION_READY", 24 => "DAVE_PREPARE_EPOCH",
+        25 => "MLS_EXTERNAL_SENDER", 26 => "MLS_KEY_PACKAGE", 27 => "MLS_PROPOSALS", 28 => "MLS_COMMIT_WELCOME", 29 => "MLS_ANNOUNCE_COMMIT",
+        30 => "MLS_WELCOME", 31 => "MLS_INVALID_COMMIT",
+        _ => "unknown",
+    }
+}
+
+/// what a close code of the voice gateway usually means
+fn close_hint(code: u16) -> &'static str {
+    match code {
+        1000 | 1001 => "normal close",
+        1005 => "closed without a code",
+        1006 => "connection dropped (network, or Discord closed it abruptly)",
+        1011 => "internal error on our side",
+        4001 => "unknown opcode sent",
+        4002 => "payload could not be decoded",
+        4003 => "sent something before identifying",
+        4004 => "authentication failed (voice token wrong or expired)",
+        4005 => "identified twice",
+        4006 => "session is no longer valid (new voice server or session id)",
+        4009 => "session timed out",
+        4011 => "voice server not found",
+        4012 => "unknown protocol",
+        4014 => "disconnected: kicked, channel deleted, or the voice server moved",
+        4015 => "voice server crashed",
+        4016 => "unknown encryption mode",
+        4017 => "DAVE end-to-end encryption is required",
+        4020 => "bad request",
+        4021 => "rate limited",
+        4022 => "call terminated",
+        _ => "",
+    }
+}
+
+/// copy of a gateway payload that is safe to log: credentials are replaced
+fn scrub(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| {
+            let secret = matches!(k.as_str(), "token" | "secret_key" | "session_id");
+            (k.clone(), if secret { Value::String("<hidden>".into()) } else { scrub(x) })
+        }).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(scrub).collect()),
+        other => other.clone(),
+    }
+}
 
 #[derive(Clone)]
 pub struct VoiceParams {
@@ -54,12 +109,16 @@ pub fn connect(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<Playe
         notify: Arc::new(Notify::new()),
     };
     let hh = h.clone();
+    let gid = p.guild_id;
+    tracing::debug!("voice[{gid}] connecting: channel {}, endpoint {}", p.channel_id, p.endpoint);
     tokio::spawn(async move {
         let r = run(p, shard, slot, events.clone(), hh.clone()).await;
         hh.closed.store(true, Relaxed);
         hh.connected.store(false, Relaxed);
+        if r.is_ok() { tracing::debug!("voice[{gid}] connection closed by the player"); }
         if let Err((code, reason)) = r {
-            tracing::warn!("voice closed: code={code} reason={reason}");
+            let hint = close_hint(code);
+            tracing::warn!("voice[{gid}] closed: code={code}{} reason={reason}", if hint.is_empty() { String::new() } else { format!(" ({hint})") });
             let _ = events.send(VoiceEvent::Closed { code, reason });
         }
     });
@@ -161,6 +220,7 @@ struct Conn {
     ready: bool,
     resumes: u32,
     dave: Arc<Mutex<DaveCtx>>,
+    t0: Instant,   // when the websocket was opened (log timings)
 }
 
 enum Ev { Stop, Timeout, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
@@ -168,12 +228,15 @@ enum Ev { Stop, Timeout, Beat, Msg(Option<Result<Message, tokio_tungstenite::tun
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
     // Reuse the exact same normalized URL for the initial connection and Resume.
     let urls = voice_ws_urls(&p.endpoint)?;
+    tracing::debug!("voice[{}] endpoint {:?} gives {} websocket address(es): {}", p.guild_id, p.endpoint, urls.len(), urls.join(", "));
+    let t_ws = Instant::now();
     let (ws, ws_url) = open_voice_ws(&urls, p.guild_id).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
     tracing::info!("voice[{}] websocket connected", p.guild_id);
+    tracing::debug!("voice[{}] websocket to {ws_url} opened in {} ms", p.guild_id, t_ws.elapsed().as_millis());
     let (tx, mut rx) = ws.split();
     let dave = Arc::new(Mutex::new(DaveCtx::new(p.user_id, p.channel_id)));
     let mut conn = Conn { tx, p: p.clone(), shard, slot, events, h, seq: -1, ssrc: 0, sock: None, hb_sent: None, hb_ms: None,
-                          missed_acks: 0, ready: false, resumes: 0, dave };
+                          missed_acks: 0, ready: false, resumes: 0, dave, t0: Instant::now() };
     conn.send_json(identify(p.guild_id, p.user_id, &p.session_id, &p.token)).await?;
 
     loop {
@@ -184,10 +247,12 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
             if !resumable(code) || !conn.h.connected.load(Relaxed) || conn.resumes >= MAX_RESUMES { return Err((code, reason)); }
             conn.resumes += 1;
             let wait = Duration::from_millis(500 * (1u64 << (conn.resumes - 1).min(4)));
-            tracing::warn!("voice[{}] connection lost ({code} {reason}), resume {}/{MAX_RESUMES} in {wait:?}", p.guild_id, conn.resumes);
+            tracing::warn!("voice[{}] connection lost ({code} {reason}; {}), resume {}/{MAX_RESUMES} in {wait:?}", p.guild_id, close_hint(code), conn.resumes);
             tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = conn.h.notify.notified() => return Ok(()) }
+            let t_re = Instant::now();
             match open_ws(&ws_url).await {
                 Ok(ws) => {
+                    tracing::debug!("voice[{}] websocket re-opened in {} ms, sending RESUME (seq_ack {})", p.guild_id, t_re.elapsed().as_millis(), conn.seq);
                     let (tx, new_rx) = ws.split();
                     conn.tx = tx;
                     rx = new_rx;
@@ -225,10 +290,15 @@ impl Conn {
                     if self.ssrc != 0 { let _ = self.send_json(silent(self.ssrc)).await; }
                     return Ok(());
                 }
-                Ev::Timeout => return Err((1006, "voice handshake timed out".into())),
+                Ev::Timeout => {
+                    let stage = if self.hb_ms.is_none() && self.ssrc == 0 { "no HELLO/READY received" } else if self.ssrc == 0 { "waiting for READY" } else { "waiting for SESSION_DESCRIPTION" };
+                    tracing::warn!("voice[{}] handshake timed out after {} ms: {stage}", self.p.guild_id, self.t0.elapsed().as_millis());
+                    return Err((1006, "voice handshake timed out".into()));
+                }
                 Ev::Beat => {
                     if self.hb_sent.is_some() {
                         self.missed_acks += 1;
+                        tracing::warn!("voice[{}] heartbeat not acknowledged ({} of {MAX_MISSED_ACKS} missed)", self.p.guild_id, self.missed_acks);
                         if self.missed_acks >= MAX_MISSED_ACKS { return Err((1006, "heartbeat not answered".into())); }
                     }
                     self.heartbeat().await?;
@@ -240,6 +310,7 @@ impl Conn {
                     Message::Binary(b) => self.on_binary(&b).await?,
                     Message::Close(cf) => {
                         let (c, r) = cf.map(|c| (u16::from(c.code), c.reason.to_string())).unwrap_or((1005, String::new()));
+                        tracing::debug!("voice[{}] gateway sent a close frame after {} ms: code {c} ({}), reason {r:?}", self.p.guild_id, self.t0.elapsed().as_millis(), close_hint(c));
                         return Err((c, r));
                     }
                     _ => {}
@@ -253,9 +324,16 @@ impl Conn {
         }
     }
     async fn send_json(&mut self, v: Value) -> Result<(), Fail> {
-        self.tx.send(Message::Text(v.to_string())).await.map_err(|e| (1006u16, e.to_string()))
+        let op = v["op"].as_u64().unwrap_or(999);
+        if op == 3 { tracing::trace!("voice[{}] -> HEARTBEAT {}", self.p.guild_id, scrub(&v)); }
+        else {
+            tracing::debug!("voice[{}] -> op {op} {} (+{} ms)", self.p.guild_id, op_name(op), self.t0.elapsed().as_millis());
+            tracing::trace!("voice[{}] -> payload {}", self.p.guild_id, scrub(&v));
+        }
+        self.tx.send(Message::Text(v.to_string())).await.map_err(|e| { tracing::debug!("voice[{}] send of op {op} failed: {e}", self.p.guild_id); (1006u16, e.to_string()) })
     }
     async fn send_bin(&mut self, op: u8, payload: &[u8]) -> Result<(), Fail> {
+        tracing::debug!("voice[{}] -> binary op {op} {} ({} bytes, +{} ms)", self.p.guild_id, op_name(op as u64), payload.len(), self.t0.elapsed().as_millis());
         let mut m = Vec::with_capacity(1 + payload.len());
         m.push(op);
         m.extend_from_slice(payload);
@@ -270,19 +348,21 @@ impl Conn {
     /// Prepare transition `id` -> `ver` (after a commit/welcome, or op 21).
     /// id 0 = execute immediately and send no ready; otherwise tell the gateway we are ready (op 23)
     /// and wait for op 22 to actually switch keys.
-    async fn begin_transition(&mut self, id: u16, ver: u16) -> Result<(), Fail> {
+    /// `via` only says what triggered it, for the log
+    async fn begin_transition(&mut self, id: u16, ver: u16, via: &str) -> Result<(), Fail> {
         let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.prepare_transition(id, ver) };
         if let Err(e) = r {
-            tracing::warn!("voice[{}] dave: prepare_transition({id}, v{ver}) failed: {e}", self.p.guild_id);
+            tracing::warn!("voice[{}] dave: prepare_transition({id}, v{ver}) failed [via {via}]: {e}", self.p.guild_id);
             return self.recover(Some(id)).await;
         }
         if id == 0 {
             let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.execute_transition(0) };
             match r {
-                Ok(_) => tracing::info!("voice[{}] dave: initial transition executed (v{ver})", self.p.guild_id),
-                Err(e) => tracing::debug!("voice[{}] dave: execute_transition(0): {e}", self.p.guild_id),
+                Ok(_) => tracing::info!("voice[{}] dave: initial transition executed (v{ver}) [via {via}]", self.p.guild_id),
+                Err(e) => tracing::debug!("voice[{}] dave: execute_transition(0) [via {via}]: {e}", self.p.guild_id),
             }
         } else {
+            tracing::debug!("voice[{}] dave: transition {id} (v{ver}) prepared [via {via}], telling the gateway we are ready", self.p.guild_id);
             self.send_json(transition_ready(id)).await?;
         }
         Ok(())
@@ -300,11 +380,24 @@ impl Conn {
         let v: Value = serde_json::from_str(t).map_err(|e| (1007u16, e.to_string()))?;
         if let Some(s) = v["seq"].as_i64() { self.seq = s; }
         let d = &v["d"];
-        match v["op"].as_u64().unwrap_or(999) as u8 {
-            OP_HELLO => { self.hb_ms = d["heartbeat_interval"].as_f64().map(|x| x as u64); }
+        let op_raw = v["op"].as_u64().unwrap_or(999);
+        if op_raw == 6 { tracing::trace!("voice[{}] <- HEARTBEAT_ACK", self.p.guild_id); }
+        else {
+            tracing::debug!("voice[{}] <- op {op_raw} {} (seq {}, +{} ms)", self.p.guild_id, op_name(op_raw), self.seq, self.t0.elapsed().as_millis());
+            tracing::trace!("voice[{}] <- payload {}", self.p.guild_id, scrub(&v));
+        }
+        match op_raw as u8 {
+            OP_HELLO => {
+                self.hb_ms = d["heartbeat_interval"].as_f64().map(|x| x as u64);
+                tracing::debug!("voice[{}] hello: heartbeat every {:?} ms", self.p.guild_id, self.hb_ms);
+            }
             OP_HEARTBEAT_ACK => {
                 self.missed_acks = 0;
-                if let Some(t0) = self.hb_sent.take() { self.h.ping_ms.store(t0.elapsed().as_millis() as i64, Relaxed); }
+                if let Some(t0) = self.hb_sent.take() {
+                    let ms = t0.elapsed().as_millis() as i64;
+                    self.h.ping_ms.store(ms, Relaxed);
+                    tracing::trace!("voice[{}] heartbeat round trip {ms} ms", self.p.guild_id);
+                }
             }
             OP_READY => {
                 self.ssrc = d["ssrc"].as_u64().unwrap_or(0) as u32;
@@ -315,6 +408,8 @@ impl Conn {
                 let mode = if modes.iter().any(|m| m == "aead_aes256_gcm_rtpsize") { "aead_aes256_gcm_rtpsize" } else { "aead_xchacha20_poly1305_rtpsize" };
                 let addr: SocketAddr = format!("{ip}:{port}").parse().map_err(|e| (1011u16, format!("addr: {e}")))?;
                 let ssrc = self.ssrc;
+                tracing::debug!("voice[{}] ready: media server {addr}, ssrc {ssrc}, server offers {modes:?}, chosen {mode}", self.p.guild_id);
+                let t_udp = Instant::now();
                 let (sock, my_ip, my_port) = tokio::task::spawn_blocking(move || -> std::io::Result<(UdpSocket, String, u16)> {
                     let s = udp::bind()?;
                     s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -324,6 +419,7 @@ impl Conn {
                     Ok((s, ip, port))
                 }).await.map_err(|e| (1011u16, e.to_string()))?.map_err(|e| (1011u16, format!("udp: {e}")))?;
                 tracing::info!("voice[{}] ready: ssrc={} mode={mode} external={my_ip}:{my_port}", self.p.guild_id, self.ssrc);
+                tracing::debug!("voice[{}] UDP bound and IP discovery answered in {} ms (local {:?})", self.p.guild_id, t_udp.elapsed().as_millis(), sock.local_addr().ok());
                 self.sock = Some(sock);
                 self.send_json(select_protocol(&my_ip, my_port, mode)).await?;
             }
@@ -343,9 +439,11 @@ impl Conn {
                 let sock = self.sock.take().ok_or_else(|| (1011u16, "udp not ready".to_string()))?;
                 let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1);
                 let rtp = Rtp { seq: (seed & 0xffff) as u16, ts: seed, ssrc: self.ssrc };
-                let sender = VoiceSender::new(sock, transport, rtp, self.dave.clone(), self.slot.clone(),
-                                              self.events.clone(), self.h.stats.clone(), self.h.closed.clone());
+                let mut sender = VoiceSender::new(sock, transport, rtp, self.dave.clone(), self.slot.clone(),
+                                                  self.events.clone(), self.h.stats.clone(), self.h.closed.clone());
+                sender.set_label(self.p.guild_id.to_string());
                 self.shard.send(Box::new(sender)).map_err(|_| (1011u16, "scheduler down".to_string()))?;
+                tracing::debug!("voice[{}] audio path ready {} ms after the websocket opened (sender handed to the scheduler, rtp ssrc {})", self.p.guild_id, self.t0.elapsed().as_millis(), self.ssrc);
                 self.ready = true;
                 self.h.connected.store(true, Relaxed);
                 let _ = self.events.send(VoiceEvent::Connected);
@@ -354,21 +452,24 @@ impl Conn {
                 self.ready = true;
                 self.resumes = 0;
                 tracing::info!("voice[{}] session resumed", self.p.guild_id);
+                tracing::debug!("voice[{}] resume answered {} ms after the websocket was first opened", self.p.guild_id, self.t0.elapsed().as_millis());
             }
             OP_CLIENTS_CONNECT => {
                 let ids: Vec<u64> = d["user_ids"].as_array()
                     .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default();
+                tracing::debug!("voice[{}] {} user(s) joined the call: {ids:?}", self.p.guild_id, ids.len());
                 if let Ok(mut g) = self.dave.lock() { g.add_users(&ids); }
             }
             OP_CLIENT_DISCONNECT => {
                 if let Some(u) = d["user_id"].as_str().and_then(|s| s.parse::<u64>().ok()) {
+                    tracing::debug!("voice[{}] user {u} left the call", self.p.guild_id);
                     if let Ok(mut g) = self.dave.lock() { g.remove_user(u); }
                 }
             }
             OP_DAVE_PREPARE_TRANSITION => {
                 let id = d["transition_id"].as_u64().unwrap_or(0) as u16;
                 let ver = d["protocol_version"].as_u64().unwrap_or(0) as u16;
-                self.begin_transition(id, ver).await?;
+                self.begin_transition(id, ver, "op21 prepare_transition from the gateway").await?;
             }
             OP_DAVE_EXECUTE_TRANSITION => {
                 let id = d["transition_id"].as_u64().unwrap_or(0) as u16;
@@ -384,12 +485,13 @@ impl Conn {
                 // Other epochs are informational; the commit/welcome that follows carries the transition id.
                 let ver = d["protocol_version"].as_u64().unwrap_or(0) as u16;
                 let epoch = d["epoch"].as_u64().unwrap_or(0);
+                tracing::debug!("voice[{}] dave: prepare_epoch {epoch} (v{ver}){}", self.p.guild_id, if epoch == 1 && ver > 0 { ": new group, sending a fresh key package" } else { "" });
                 if epoch == 1 && ver > 0 {
                     let kp = { let mut g = self.dave.lock().unwrap_or_else(|e| e.into_inner()); g.init(ver) };
                     if let Some(kp) = kp.map_err(|e| (1011u16, e))? { self.send_bin(OP_MLS_KEY_PACKAGE, &kp).await?; }
                 }
             }
-            _ => {}
+            other => tracing::debug!("voice[{}] ignoring gateway op {other}", self.p.guild_id),
         }
         Ok(())
     }
@@ -399,23 +501,29 @@ impl Conn {
         self.seq = u16::from_be_bytes([b[0], b[1]]) as i64;
         let op = b[2];
         let pl = &b[3..];
+        tracing::debug!("voice[{}] <- binary op {op} {} ({} bytes, seq {}, +{} ms)", self.p.guild_id, op_name(op as u64), pl.len(), self.seq, self.t0.elapsed().as_millis());
         match op {
             OP_MLS_EXTERNAL_SENDER => {
                 let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.set_external_sender(pl) };
-                if let Err(e) = r { tracing::warn!("dave external sender: {e}"); }
+                match r {
+                    Ok(_) => tracing::debug!("voice[{}] dave: external sender accepted ({} bytes)", self.p.guild_id, pl.len()),
+                    Err(e) => tracing::warn!("voice[{}] dave external sender: {e}", self.p.guild_id),
+                }
             }
             OP_MLS_PROPOSALS => {
                 if pl.is_empty() { return Ok(()); }
+                tracing::debug!("voice[{}] dave: proposals, operation type {}, {} bytes", self.p.guild_id, pl[0], pl.len() - 1);
                 let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.process_proposals(pl[0], &pl[1..]) };
                 match r {
                     Ok(Some(cw)) => {
                         tracing::info!("voice[{}] dave: sending commit{}", self.p.guild_id, if cw.welcome.is_some() { "+welcome" } else { "" });
+                        tracing::debug!("voice[{}] dave: commit {} bytes, welcome {} bytes", self.p.guild_id, cw.commit.len(), cw.welcome.as_ref().map(|w| w.len()).unwrap_or(0));
                         let mut out = cw.commit;
                         if let Some(w) = cw.welcome { out.extend_from_slice(&w); }
                         self.send_bin(OP_MLS_COMMIT_WELCOME, &out).await?;
                     }
-                    Ok(None) => {}
-                    Err(e) => { tracing::warn!("dave proposals: {e}"); self.recover(None).await?; }
+                    Ok(None) => tracing::debug!("voice[{}] dave: proposals processed, nothing to commit", self.p.guild_id),
+                    Err(e) => { tracing::warn!("voice[{}] dave proposals: {e}", self.p.guild_id); self.recover(None).await?; }
                 }
             }
             OP_MLS_ANNOUNCE_COMMIT | OP_MLS_WELCOME => {
@@ -429,10 +537,11 @@ impl Conn {
                 match r {
                     Ok(true) => {
                         tracing::info!("voice[{}] dave: op{op} processed, preparing transition {id} (v{ver})", self.p.guild_id);
-                        self.begin_transition(id, ver).await?;
+                        let via = if op == OP_MLS_ANNOUNCE_COMMIT { "op29 announced commit" } else { "op30 welcome" };
+                        self.begin_transition(id, ver, via).await?;
                     }
                     Ok(false) => tracing::debug!("voice[{}] dave: commit for transition {id} ignored", self.p.guild_id),
-                    Err(e) => { tracing::warn!("dave commit/welcome: {e}"); self.recover(Some(id)).await?; }
+                    Err(e) => { tracing::warn!("voice[{}] dave commit/welcome (op{op}, transition {id}): {e}", self.p.guild_id); self.recover(Some(id)).await?; }
                 }
             }
             _ => {}
@@ -443,7 +552,8 @@ impl Conn {
 
 #[cfg(test)]
 mod tests {
-    use super::{resumable, voice_ws_urls};
+    use super::{close_hint, op_name, resumable, scrub, voice_ws_urls};
+    use serde_json::json;
 
     #[test]
     fn endpoint_variants_keep_host_port_and_path() {
@@ -462,6 +572,27 @@ mod tests {
             let err = voice_ws_urls(e).unwrap_err();
             assert!(err.1.contains("invalid voice endpoint"), "{e:?}");
         }
+    }
+
+    #[test]
+    fn credentials_never_reach_the_log() {
+        let v = json!({"op":0,"d":{"server_id":"1","user_id":"2","session_id":"SESSION","token":"TOKEN","nested":[{"secret_key":[1,2,3]}]}});
+        let shown = scrub(&v).to_string();
+        for secret in ["SESSION", "TOKEN", "[1,2,3]"] { assert!(!shown.contains(secret), "{shown}"); }
+        assert!(shown.contains("server_id") && shown.contains("<hidden>"));
+        let sd = json!({"op":4,"d":{"mode":"aead_aes256_gcm_rtpsize","secret_key":[9,9,9],"dave_protocol_version":1}});
+        let shown = scrub(&sd).to_string();
+        assert!(!shown.contains("[9,9,9]") && shown.contains("dave_protocol_version"));
+    }
+
+    #[test]
+    fn opcodes_and_close_codes_have_names() {
+        assert_eq!(op_name(29), "MLS_ANNOUNCE_COMMIT");
+        assert_eq!(op_name(21), "DAVE_PREPARE_TRANSITION");
+        assert_eq!(op_name(77), "unknown");
+        assert!(close_hint(4004).contains("authentication"));
+        assert!(close_hint(4014).contains("kicked"));
+        assert_eq!(close_hint(4242), "");
     }
 
     #[test]
