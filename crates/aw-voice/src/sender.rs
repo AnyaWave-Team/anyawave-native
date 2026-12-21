@@ -9,6 +9,10 @@
 //! playing (network hang, crashed decoder thread, ...), the track is ended with an error instead of leaving the
 //! player frozen forever. The client then gets TrackExceptionEvent + TrackEndEvent and can move on.
 //! AW_STALL_SECS default 30, 0 = off (counted in real seconds, whatever the tick length).
+//!
+//! Logging (see aw_engine::vlog): an empty buffer of 250 ms or more (audible stutter) always warns, with how long it lasted;
+//! with AW_LOG_VERBOSE every underrun, pause/resume, seek-drop, first packet of a track and the end of a track is logged,
+//! plus a stats line every AW_LOG_STATS_SECS seconds (packets sent, buffer fill, stutter ticks, position).
 use crate::{crypto::Transport, dave::DaveCtx, rtp::Rtp};
 use aw_engine::player::OPUS_SILENCE;
 use aw_engine::producer::{Control, Packet};
@@ -17,7 +21,7 @@ use rtrb::Consumer;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 const SAMPLES_20MS: u32 = 960;
@@ -66,6 +70,15 @@ pub struct VoiceSender {
     silence_left: u8,
     stall: u32,   // consecutive ticks with an empty buffer mid-track
     enc_fail: u64, // consecutive frames dropped because DAVE encryption failed
+    // ---- logging only
+    label: String,          // e.g. the guild id, set by the connection
+    ticks: u64,
+    stat_ticks: u64,        // ticks between two stats lines (0 = off)
+    under_ticks: u32,       // length of the underrun that is going on, in ticks
+    was_paused: bool,
+    last_fill: usize,       // packets waiting in the buffer at the last real tick
+    last_pos: u64,
+    long_under: aw_engine::vlog::Throttle,
 }
 
 impl VoiceSender {
@@ -82,8 +95,15 @@ impl VoiceSender {
         let tick_ms = tick_ms.clamp(1, 20);
         Self { sock, transport, rtp, dave, slot, events, stats, closed,
                buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
-               playing: false, silence_left: 0, stall: 0, enc_fail: 0 }
+               playing: false, silence_left: 0, stall: 0, enc_fail: 0,
+               label: String::new(), ticks: 0,
+               stat_ticks: aw_engine::vlog::stats_interval().map(|d| (d.as_millis() as u64 / tick_ms as u64).max(1)).unwrap_or(0),
+               under_ticks: 0, was_paused: false, last_fill: 0, last_pos: 0, long_under: aw_engine::vlog::Throttle::new() }
     }
+
+    /// name used in the log lines of this sender (the connection passes the guild id)
+    pub fn set_label(&mut self, label: impl Into<String>) { self.label = label.into(); }
+    fn who(&self) -> &str { if self.label.is_empty() { "?" } else { &self.label } }
 
     /// `samples` = length of this packet per channel (960 = 20 ms, 480 = 10 ms): the RTP timestamp moves by that much
     fn send_opus(&mut self, opus: &[u8], samples: u32) {
@@ -116,6 +136,12 @@ impl Tickable for VoiceSender {
 
     fn tick(&mut self, _now: Instant) -> bool {
         if self.closed.load(Relaxed) { return false; }
+        self.ticks += 1;
+        if self.stat_ticks > 0 && self.ticks % self.stat_ticks == 0 {
+            tracing::debug!("voice[{}] stats: {} packets sent ({} silence), {} stutter tick(s), {} encrypt failure(s); buffer {} packets (~{} ms), position {} ms, playing={}",
+                self.who(), self.stats.sent.load(Relaxed), self.stats.nulled.load(Relaxed), self.stats.deficit.load(Relaxed), self.stats.encrypt_failed.load(Relaxed),
+                self.last_fill, self.last_fill as u32 * self.tick_ms, self.last_pos, self.playing);
+        }
         // the packet sent a moment ago still covers this tick (a 20 ms packet in a 10 ms shard)
         if self.wait > 0 { self.wait -= 1; return true; }
 
@@ -124,10 +150,16 @@ impl Tickable for VoiceSender {
         let mut frame: Option<Packet> = None;
         let mut ended: Option<Option<String>> = None;
         let mut underrun = false;
+        let mut stale = 0u32;
+        let mut paused_now: Option<bool> = None;
+        let mut fill_now: Option<usize> = None;
         {
             let mut g = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(a) = g.as_mut() {
-                if !a.ctl.paused.load(Relaxed) {
+                let paused = a.ctl.paused.load(Relaxed);
+                paused_now = Some(paused);
+                fill_now = Some(a.cons.slots());
+                if !paused {
                     let ep = a.ctl.epoch.load(Relaxed);
                     while let Ok(p) = a.cons.pop() {
                         if p.epoch == ep {
@@ -135,6 +167,7 @@ impl Tickable for VoiceSender {
                             frame = Some(p);
                             break;
                         } // else: stale packet from before a seek -> drop
+                        stale += 1;
                     }
                     if frame.is_none() {
                         if a.ctl.finished.load(Acquire) && a.cons.is_empty() {
@@ -154,11 +187,42 @@ impl Tickable for VoiceSender {
             if ended.is_some() { *g = None; }
         }
         self.stall = if underrun && ended.is_none() { stall } else { 0 };
+
+        // ---- logging only: state changes the operator wants to see
+        if let Some(f) = fill_now { self.last_fill = f; }
+        if let Some(p) = frame.as_ref() { self.last_pos = p.pos_ms; }
+        if stale > 0 { tracing::debug!("voice[{}] dropped {stale} packet(s) from before a seek", self.who()); }
+        if let Some(pz) = paused_now {
+            if pz != self.was_paused {
+                self.was_paused = pz;
+                tracing::debug!("voice[{}] {} at {} ms", self.who(), if pz { "paused" } else { "resumed" }, self.last_pos);
+            }
+        }
+        if underrun && ended.is_none() {
+            if self.under_ticks == 0 {
+                tracing::debug!("voice[{}] buffer ran empty at {} ms: the producer is not keeping up (network, CPU?)", self.who(), self.last_pos);
+            }
+            self.under_ticks += 1;
+        } else if self.under_ticks > 0 {
+            let ms = self.under_ticks * self.tick_ms;
+            self.under_ticks = 0;
+            if frame.is_some() {
+                if ms >= 250 && self.long_under.ready(Duration::from_secs(2)) {
+                    tracing::warn!("voice[{}] audio stuttered: the buffer was empty for {ms} ms at {} ms (network or CPU too slow? AW_LOG_VERBOSE=1 shows the source and shard timings)", self.who(), self.last_pos);
+                } else {
+                    tracing::debug!("voice[{}] buffer filled again after {ms} ms", self.who());
+                }
+            }
+        }
         if limit > 0 && underrun && stall >= limit {
             tracing::warn!("voice sender: no audio for {} s, ending the track (AW_STALL_SECS changes this, 0 = off)", limit * self.tick_ms / 1000);
         }
 
         if let Some(p) = frame {
+            if !self.playing {
+                tracing::debug!("voice[{}] first audio packet of this track: position {} ms, epoch {}, {} bytes, {} ms, passthrough={}, buffer holds {} packets",
+                    self.who(), p.pos_ms, p.epoch, p.len, if p.samples == 0 { 20 } else { p.samples as u32 / 48 }, p.passthrough, self.last_fill);
+            }
             self.playing = true;
             self.silence_left = 0;
             let n = p.len as usize;
@@ -183,7 +247,13 @@ impl Tickable for VoiceSender {
             }
         }
 
-        if let Some(err) = ended { let _ = self.events.send(VoiceEvent::TrackEnded { error: err }); }
+        if let Some(err) = ended {
+            match &err {
+                Some(e) => tracing::debug!("voice[{}] track ended with an error at {} ms: {e}", self.who(), self.last_pos),
+                None => tracing::debug!("voice[{}] track ended normally at {} ms ({} packets sent in total)", self.who(), self.last_pos, self.stats.sent.load(Relaxed)),
+            }
+            let _ = self.events.send(VoiceEvent::TrackEnded { error: err });
+        }
         true
     }
 }
