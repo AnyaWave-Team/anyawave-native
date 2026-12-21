@@ -1,0 +1,47 @@
+name: Discord Release Notification
+
+# Posts new releases and release updates to a Discord channel through a webhook:
+# tag, target, title, notes, pictures from the notes, attached files and what changed in an update.
+# Setup: Settings -> Secrets and variables -> Actions -> New repository secret
+#        name: DISCORD_WEBHOOK_URL   value: the webhook URL of your Discord channel
+on:
+  release:
+    types: [published, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Preview an existing release: tag name, or "latest" (leave empty for a plain test message)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      # The script is taken from the default branch; if it is not there yet (for example it only exists on the
+      # branch you are testing), the commit that triggered the run is used instead.
+      - name: Get the notifier script (default branch)
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Get the notifier script (this commit)
+        if: ${{ hashFiles('.github/scripts/discord-release.mjs') == '' }}
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Send Discord notification
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEST_TAG: ${{ inputs.tag }}
+          # ASSET_WAIT_SECONDS: 60   # uncomment if a CI job uploads the files AFTER the release is published
+        run: node .github/scripts/discord-release.mjs
