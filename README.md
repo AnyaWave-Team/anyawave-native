@@ -16,14 +16,14 @@ The logs were generated completely as intended. In the fake file test, the syste
 
 this is a web page / XML, not audio
 
-Additional Configuration Options
+# Additional Configuration Options
 
 * AW_LOG_VERBOSE=2 – Enables all logging, including Tokio and Hyper logs. (Very noisy.)
 * AW_LOG_FILTER="aw_engine::producer=trace,aw_voice=debug" – Allows you to specify logging levels for individual modules.
 * AW_LOG_FILE=/path/aw.log – Writes logs to a file as well.
 * AW_LOG_STATS_SECS=5 – Changes the frequency of statistics log entries. The default is 10 seconds when verbose logging is enabled.
 
-New Logging Details
+# New Logging Details
 
 1. Audio Sources
 
@@ -63,11 +63,11 @@ New Logging Details
 * Heartbeat events.
 * Detailed explanations of connection close codes.
 
-Logging Improvements
+# Logging Improvements
 
 The initial transition executed message, which previously appeared twice, now includes a [via ...] suffix to identify the opcode responsible for each transition.
 
-Security and Privacy
+# Security and Privacy
 
 Sensitive information is protected across all logging levels:
 
