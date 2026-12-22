@@ -1,6 +1,8 @@
 //! SoundCloud via the public web API (api-v2) with a client_id scraped from the site's own scripts.
 //! Unofficial: it can break whenever SoundCloud changes its site. Streams are resolved at play time (URLs expire).
 //! Short links (on.soundcloud.com, m.soundcloud.com) are followed to the canonical page first.
+//! Playable streams: MP3 (progressive or HLS) and, since most tracks only offer it, AAC in fragmented MP4 over HLS.
+//! DRM streams (`*-encrypted-hls`) are never played.
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -125,8 +127,24 @@ fn client_id(a: &ureq::Agent, force: bool) -> Result<String, String> {
     Ok(id)
 }
 
+/// Short, secret-free name of a request for error messages: the API path without host or query string
+/// (so neither client_id nor track_authorization can end up in a log or in an answer to a client).
+/// Examples: "/resolve", "/search/tracks", "media .../stream/hls".
+fn endpoint_label(url: &str) -> String {
+    let no_query = url.split(|c| c == '?' || c == '#').next().unwrap_or(url);
+    let s = no_query.strip_prefix("https://").or_else(|| no_query.strip_prefix("http://")).unwrap_or(no_query);
+    let path = match s.find('/') { Some(i) => &s[i..], None => "/" };
+    if path.starts_with("/media/") {
+        let segs: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
+        let n = segs.len();
+        if n >= 2 { return format!("media .../{}/{}", segs[n - 2], segs[n - 1]); }
+    }
+    path.to_string()
+}
+
 /// GET an api-v2 URL with client_id appended; refreshes the client_id once on 401/403
 fn api(a: &ureq::Agent, base: &str) -> Result<Value, String> {
+    let label = endpoint_label(base);
     for attempt in 0..2 {
         let cid = client_id(a, attempt == 1)?;
         let sep = if base.contains('?') { '&' } else { '?' };
@@ -136,11 +154,12 @@ fn api(a: &ureq::Agent, base: &str) -> Result<Value, String> {
                 return serde_json::from_str(&t).map_err(|e| format!("json: {e}"));
             }
             Err(ureq::Error::Status(c, _)) if (c == 401 || c == 403) && attempt == 0 => continue,
-            Err(ureq::Error::Status(404, _)) => return Err("soundcloud: not found".into()),
-            Err(e) => return Err(format!("soundcloud: {e}")),
+            Err(ureq::Error::Status(404, _)) => return Err(format!("soundcloud: not found (404 from {label})")),
+            Err(ureq::Error::Status(c, _)) => return Err(format!("soundcloud: HTTP {c} from {label}")),
+            Err(ureq::Error::Transport(t)) => return Err(format!("soundcloud: request to {label} failed: {}", t.kind())),
         }
     }
-    Err("soundcloud: request failed".into())
+    Err(format!("soundcloud: request to {label} failed"))
 }
 
 #[derive(Clone, Debug)]
@@ -169,10 +188,48 @@ fn parse_track(v: &Value) -> Option<ScTrack> {
     })
 }
 
+fn proto_of(t: &Value) -> String { t["format"]["protocol"].as_str().unwrap_or("").to_string() }
+
+/// mime type without parameters, lowercase ("audio/mp4; codecs=..." -> "audio/mp4")
+fn mime_of(t: &Value) -> String {
+    t["format"]["mime_type"].as_str().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// plain MP3 only. `audio/mpegurl` is an HLS playlist type (SoundCloud's `abr_sq` transcoding): it contains
+/// "mpeg" but its stream endpoint answers 404, so it must not be taken for an MP3 stream.
+fn is_mpeg(t: &Value) -> bool { mime_of(t) == "audio/mpeg" }
+
+/// AAC-LC in fragmented MP4 over plain (unencrypted) HLS: SoundCloud's `aac_160k` / `aac_96k` presets
+fn is_aac_hls(t: &Value) -> bool {
+    if proto_of(t) != "hls" || mime_of(t) != "audio/mp4" { return false; }
+    let mime = t["format"]["mime_type"].as_str().unwrap_or("");
+    mime.contains("mp4a.40.2") || t["preset"].as_str().unwrap_or("").starts_with("aac")
+}
+
+/// true when a track object offers a stream we can actually play: MP3 (progressive or HLS) or AAC over HLS.
+/// Tracks that only offer `*-encrypted-hls` (DRM) or `audio/mpegurl` return false. If the object carries no
+/// `media.transcodings` at all (playlist stubs) we cannot tell, so it is treated as playable.
+pub fn has_stream(v: &Value) -> bool {
+    match v["media"]["transcodings"].as_array() {
+        Some(tr) => tr.iter().any(|t| (is_mpeg(t) && matches!(proto_of(t).as_str(), "progressive" | "hls")) || is_aac_hls(t)),
+        None => true,
+    }
+}
+
 pub fn search(q: &str, limit: usize) -> Result<Vec<ScTrack>, String> {
     let a = agent();
     let v = api(&a, &format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={}", enc(q), limit))?;
     Ok(v["collection"].as_array().map(|c| c.iter().filter_map(parse_track).collect()).unwrap_or_default())
+}
+
+/// Like `search`, but drops results that have no playable stream (DRM-only uploads), so matching and
+/// `scsearch:` never pick a track that will fail at playback.
+pub fn search_streamable(q: &str, limit: usize) -> Result<Vec<ScTrack>, String> {
+    let a = agent();
+    let v = api(&a, &format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={}", enc(q), limit))?;
+    Ok(v["collection"].as_array()
+        .map(|c| c.iter().filter(|t| has_stream(t)).filter_map(parse_track).collect())
+        .unwrap_or_default())
 }
 
 pub enum Resolved { Track(ScTrack), Playlist { name: String, tracks: Vec<ScTrack> } }
@@ -206,30 +263,42 @@ pub fn resolve(url: &str) -> Result<Resolved, String> {
 
 pub enum Stream { Progressive(String), Hls { url: String, ext: &'static str } }
 
-/// pick an MP3 transcoding: progressive first, then HLS. Returns (transcoding, is_hls)
-fn choose(v: &Value) -> Result<(Value, bool), String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind { Progressive, HlsMp3, HlsAac }
+
+/// pick a transcoding: MP3 progressive, then MP3 HLS, then AAC HLS (160k preferred over 96k)
+fn choose(v: &Value) -> Result<(Value, Kind), String> {
     let tr = v["media"]["transcodings"].as_array()
         .ok_or_else(|| "soundcloud: no transcodings (track not streamable?)".to_string())?;
-    let mpeg = |t: &Value| t["format"]["mime_type"].as_str().unwrap_or("").contains("mpeg");
-    let proto = |t: &Value| t["format"]["protocol"].as_str().unwrap_or("").to_string();
-    if let Some(t) = tr.iter().find(|t| proto(t) == "progressive" && mpeg(t)) { return Ok((t.clone(), false)); }
-    if let Some(t) = tr.iter().find(|t| proto(t) == "hls" && mpeg(t)) { return Ok((t.clone(), true)); }
+    if let Some(t) = tr.iter().find(|t| proto_of(t) == "progressive" && is_mpeg(t)) { return Ok((t.clone(), Kind::Progressive)); }
+    if let Some(t) = tr.iter().find(|t| proto_of(t) == "hls" && is_mpeg(t)) { return Ok((t.clone(), Kind::HlsMp3)); }
+    let aac: Vec<&Value> = tr.iter().filter(|t| is_aac_hls(t)).collect();
+    let best = aac.iter().find(|t| t["preset"].as_str().unwrap_or("").contains("160")).or_else(|| aac.first());
+    if let Some(t) = best { return Ok(((**t).clone(), Kind::HlsAac)); }
     let avail: Vec<String> = tr.iter()
-        .map(|t| format!("{}/{}", proto(t), t["format"]["mime_type"].as_str().unwrap_or("?")))
+        .map(|t| format!("{}/{}", proto_of(t), t["format"]["mime_type"].as_str().unwrap_or("?")))
         .collect();
-    Err(format!("soundcloud: no MP3 stream (available: {})", avail.join(", ")))
+    // every offered stream is cbc-/ctr-encrypted-hls = DRM-protected; there is nothing we can play
+    if !tr.is_empty() && tr.iter().all(|t| proto_of(t).contains("encrypted")) {
+        return Err(format!("soundcloud: this track only has DRM-encrypted streams (not playable) (available: {})", avail.join(", ")));
+    }
+    Err(format!("soundcloud: no playable stream, only MP3 and AAC-over-HLS are supported (available: {})", avail.join(", ")))
 }
 
 /// Resolve a permalink to a playable media URL (done on the producer thread right before playback).
 pub fn stream_for_permalink(a: &ureq::Agent, permalink: &str) -> Result<Stream, String> {
     let canon = canonical(a, permalink)?;
     let v = api(a, &format!("https://api-v2.soundcloud.com/resolve?url={}", enc(&canon)))?;
-    let (t, is_hls) = choose(&v)?;
+    let (t, kind) = choose(&v)?;
     let tu = t["url"].as_str().ok_or("soundcloud: transcoding without url")?;
     let auth = v["track_authorization"].as_str().unwrap_or("");
     let j = api(a, &format!("{tu}?track_authorization={}", enc(auth)))?;
     let u = j["url"].as_str().ok_or("soundcloud: no stream url")?.to_string();
-    Ok(if is_hls { Stream::Hls { url: u, ext: "mp3" } } else { Stream::Progressive(u) })
+    Ok(match kind {
+        Kind::Progressive => Stream::Progressive(u),
+        Kind::HlsMp3 => Stream::Hls { url: u, ext: "mp3" },
+        Kind::HlsAac => Stream::Hls { url: u, ext: "aac" },
+    })
 }
 
 /// Step-by-step check of one link. Never returns secrets (client_id is reported by length only).
@@ -251,20 +320,78 @@ pub fn diagnose(url: &str) -> Value {
         Err(e) => return fail(log, "resolve", e),
     };
     let trs: Vec<Value> = v["media"]["transcodings"].as_array().cloned().unwrap_or_default();
-    let kinds: Vec<Value> = trs.iter().map(|t| json!({"protocol": t["format"]["protocol"], "mime": t["format"]["mime_type"]})).collect();
+    let kinds: Vec<Value> = trs.iter().map(|t| json!({"protocol": t["format"]["protocol"], "mime": t["format"]["mime_type"], "preset": t["preset"]})).collect();
     log.push(json!({"step": "resolve", "kind": v["kind"], "title": v["title"], "policy": v["policy"], "transcodings": kinds}));
 
     match choose(&v) {
-        Ok((t, hls)) => {
-            let proto = if hls { "hls" } else { "progressive" };
+        Ok((t, kind)) => {
+            let proto = match kind { Kind::Progressive => "progressive", Kind::HlsMp3 => "hls-mp3", Kind::HlsAac => "hls-aac" };
             log.push(json!({"step": "choose", "protocol": proto, "mime": t["format"]["mime_type"]}));
         }
         Err(e) => return fail(log, "choose", e),
     }
     match stream_for_permalink(&a, &canon) {
         Ok(Stream::Progressive(_)) => log.push(json!({"step": "stream", "type": "progressive", "ok": true})),
-        Ok(Stream::Hls { .. }) => log.push(json!({"step": "stream", "type": "hls", "ok": true})),
+        Ok(Stream::Hls { ext, .. }) => log.push(json!({"step": "stream", "type": "hls", "codec": ext, "ok": true})),
         Err(e) => return fail(log, "stream", e),
     }
     json!({"ok": true, "steps": log})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tc(protocol: &str, mime: &str) -> Value { json!({"format": {"protocol": protocol, "mime_type": mime}, "url": "https://example.invalid/x"}) }
+    fn aac(preset: &str) -> Value {
+        json!({"preset": preset, "format": {"protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\""}, "url": "https://example.invalid/x"})
+    }
+    fn track(parts: Vec<Value>) -> Value { json!({"media": {"transcodings": parts}}) }
+
+    #[test]
+    fn mpegurl_is_not_an_mp3_stream() {
+        assert!(!is_mpeg(&tc("hls", "audio/mpegurl")));
+        assert!(is_mpeg(&tc("progressive", "audio/mpeg")));
+    }
+
+    #[test]
+    fn mpegurl_only_track_is_not_streamable_and_gives_a_clear_error() {
+        let v = track(vec![tc("hls", "audio/mpegurl")]);
+        assert!(!has_stream(&v));
+        let e = choose(&v).err().expect("must not pick mpegurl");
+        assert!(e.contains("no playable stream"), "{e}");
+    }
+
+    #[test]
+    fn aac_hls_is_playable_and_160k_wins() {
+        let v = track(vec![aac("aac_96k"), aac("aac_160k"), tc("hls", "audio/mpegurl")]);
+        assert!(has_stream(&v));
+        let (t, kind) = choose(&v).unwrap();
+        assert_eq!(kind, Kind::HlsAac);
+        assert_eq!(t["preset"], "aac_160k");
+    }
+
+    #[test]
+    fn mp3_track_still_prefers_progressive() {
+        let v = track(vec![tc("hls", "audio/mpeg"), tc("progressive", "audio/mpeg"), aac("aac_160k")]);
+        assert!(has_stream(&v));
+        let (t, kind) = choose(&v).unwrap();
+        assert_eq!(kind, Kind::Progressive);
+        assert_eq!(t["format"]["protocol"], "progressive");
+    }
+
+    #[test]
+    fn drm_only_track_is_refused() {
+        let v = track(vec![tc("cbc-encrypted-hls", "audio/mp4; codecs=\"mp4a.40.2\""), tc("ctr-encrypted-hls", "audio/mp4; codecs=\"mp4a.40.2\"")]);
+        assert!(!has_stream(&v));
+        let e = choose(&v).err().expect("drm must not be chosen");
+        assert!(e.contains("DRM"), "{e}");
+    }
+
+    #[test]
+    fn error_labels_carry_no_secrets() {
+        assert_eq!(endpoint_label("https://api-v2.soundcloud.com/resolve?url=x&client_id=SECRET"), "/resolve");
+        let l = endpoint_label("https://api-v2.soundcloud.com/media/soundcloud:tracks:1/abc/stream/hls?track_authorization=SECRET");
+        assert_eq!(l, "media .../stream/hls");
+    }
 }
