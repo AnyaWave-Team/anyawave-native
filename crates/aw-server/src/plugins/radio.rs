@@ -196,7 +196,7 @@ fn build_track(s: &Value) -> Option<Value> {
 // ------------------------------------------------------------------ Radio Browser servers
 fn agent() -> ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();
-    A.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(15)).user_agent(UA).build()).clone()
+    A.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(15)).user_agent(UA).redirects(5).resolver(aw_engine::sources::net::resolve).build()).clone()
 }
 
 fn json_of(r: ureq::Response) -> Result<Value, String> {
