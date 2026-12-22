@@ -3,13 +3,14 @@
 //!   PATCH  /v4/sessions/{sid}/players/{gid}   {track{encoded|identifier}, position, volume, paused, filters, voice{...},
 //!                                              crossfade{durationMs, mode}, nextTrack{encoded}|null}   (last two are AnyaWave extras)
 //!   GET    /v4/sessions/{sid}/players[/{gid}] DELETE /v4/sessions/{sid}/players/{gid}
-//!   GET    /v4/loadtracks?identifier=<http(s) audio url>   GET /v4/decodetrack?encodedTrack=
-//!   GET    /v4/info  /v4/stats  /version      GET /debug/probe?url=&secs=
+//!   PATCH  /v4/sessions/{sid}                                  {resuming, timeout}  (reconnect with header Session-Id)
+//!   GET    /v4/loadtracks?identifier=                          POST /v4/loadtracks ["id",...] (AnyaWave extra)
+//!   GET    /v4/decodetrack?encodedTrack=                       POST /v4/decodetracks ["enc",...]
+//!   GET    /v4/routeplanner/status   POST /v4/routeplanner/free/{address,all}
+//!   GET    /v4/info  /v4/stats  /version      GET /debug/probe?url=&secs=&key=
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    extract::{ConnectInfo, Request},
-    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch},
     Json, Router,
@@ -26,8 +27,6 @@ use aw_voice::{
     sender::{Active, PlayerSlot, VoiceEvent},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use aw_engine::sources::net::is_public;
-use std::net::{IpAddr, SocketAddr};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -36,12 +35,23 @@ use std::{
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+mod antutu;
+mod api;
 mod auth;
+mod authguard;
+mod bootlog;
 mod filters;
+mod plugins;
 mod xfade;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Lavalink protocol level this server speaks (REST + WebSocket v4, voice with DAVE).
+/// Shown by /version and /v4/info so clients do not warn about "older than 4.2.0".
+const API_VERSION: &str = "4.2.2";
+/// Lavalink default: a playing track that does not advance for this long is "stuck"
+const STUCK_MS: u64 = 10_000;
 
 // ------------------------------------------------------------------ state
 struct Shards { tx: Vec<Sender<Box<dyn Tickable>>>, next: AtomicUsize }
@@ -53,11 +63,10 @@ struct App {
     auth: auth::Auth,
     hifi_max: usize,                            // AW_HIFI_MAX (default 2): concurrent /hifi/stream encodes
     hifi_slots: Arc<tokio::sync::Semaphore>,
+    max_players: usize,                         // AW_MAX_PLAYERS (0 = no limit)
     shards: Shards,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     started: Instant,
-    throttle: auth::Throttle,
-    probe_slots: tokio::sync::Semaphore,
 }
 
 struct Session {
@@ -65,6 +74,12 @@ struct Session {
     id: String,
     user_id: u64,
     events: UnboundedSender<String>,
+    /// taken by the connected socket; put back on disconnect so events queue up for a resume
+    inbox: Mutex<Option<UnboundedReceiver<String>>>,
+    resume: Mutex<(bool, u64)>,   // (resuming, timeout seconds)
+    generation: AtomicUsize,      // bumps on every (re)connect; cancels a pending expiry
+    /// gid -> (sent, nulled, deficit) at the previous stats message
+    frames: Mutex<HashMap<String, (u64, u64, u64)>>,
     players: Mutex<HashMap<String, Player>>,
 }
 
@@ -85,94 +100,175 @@ struct Player {
     next_manual: bool,           // the queued track comes from a "replace" request (skip), not from nextTrack
     xfade_ms: u32,               // 0 = off
     xfade_smart: bool,
+    end_time: Option<u64>,        // Lavalink endTime (ms)
+    // TrackStuckEvent detection
+    last_pos: u64,
+    last_move: Instant,
+    stuck_sent: bool,
 }
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
-fn emit(s: &Session, v: Value) { let _ = s.events.send(v.to_string()); }
-
-/// Address used for throttling. Behind a reverse proxy the socket peer is the proxy, so take the last
-/// public entry of X-Forwarded-For - but only when the peer really is on a private network.
-fn client_ip(peer: IpAddr, h: &HeaderMap) -> IpAddr {
-    if is_public(peer) { return peer; }
-    h.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').filter_map(|x| x.trim().parse::<IpAddr>().ok()).find(|ip| is_public(*ip)))
-        .unwrap_or(peer)
+fn emit(s: &Session, v: Value) {
+    plugins::publish_event(&v);   // remote plugins that asked for this event (never blocks)
+    let _ = s.events.send(v.to_string());
 }
-
-/// Password in the Authorization header, for every route behind this layer.
-async fn guard(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
-    let ip = client_ip(peer.ip(), req.headers());
-    if app.throttle.blocked(ip) { return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", "60")], "too many failed logins").into_response(); }
-    let ok = app.auth.check(req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or(""));
-    if !ok {
-        app.throttle.fail(ip);
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"Unauthorized"}))).into_response();
-    }
-    next.run(req).await
+fn authed(app: &App, h: &HeaderMap) -> bool {
+    let presented = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+    app.auth.check(presented)
 }
-
-fn new_session_id() -> String {
-    let mut b = [0u8; 16];
-    getrandom::getrandom(&mut b).expect("the OS random generator failed");
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+fn unauthorized() -> (StatusCode, Json<Value>) { (StatusCode::UNAUTHORIZED, Json(json!({"error":"Unauthorized"}))) }
 
 #[tokio::main]
 async fn main() {
-    // `aw-server --make-digest` (password on stdin) prints the value for AW_PASSWORD_DIGEST and exits.
-    if std::env::args().any(|a| a == "--make-digest") {
-        match auth::make_digest_from_stdin() {
+    // `aw-server --make-hash` (password on stdin) prints the value for AW_PASSWORD_HASH and exits.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--make-hash") {
+        match auth::make_hash_from_stdin() {
             Ok(h) => println!("{h}"),
             Err(e) => { eprintln!("{e}"); std::process::exit(1); }
         }
         return;
     }
+    if args.iter().any(|a| a == "--make-digest") {
+        eprintln!("--make-digest was replaced by --make-hash (Argon2id). Use: printf '%s' 'PASSWORD' | aw-server --make-hash   (optional: AW_PEPPER=... in front)");
+        std::process::exit(1);
+    }
     tracing_subscriber::fmt::init();
+    bootlog::banner();
+
+    // Setup helper for hosts without a shell (e.g. a phone + Render free plan):
+    // set AW_SETUP_PASSWORD (and AW_PEPPER if you use one), deploy, copy the printed hash into
+    // AW_PASSWORD_HASH, then DELETE AW_SETUP_PASSWORD. The server does not start in this mode.
+    // (Even easier: set nothing, and the server makes a password for you on start - see auth.rs.)
+    if let Ok(pw) = std::env::var("AW_SETUP_PASSWORD") {
+        match auth::make_hash_for(&pw) {
+            Ok(h) => {
+                println!(" [ OK ] Setup mode: hash created. Put the line below in AW_PASSWORD_HASH (the whole line, starting with $argon2id$):");
+                println!();
+                println!("{h}");
+                println!();
+                println!(" NEXT: 1) set AW_PASSWORD_HASH to the line above  2) DELETE AW_SETUP_PASSWORD  3) redeploy.");
+                println!(" The server does not start while AW_SETUP_PASSWORD is set.");
+            }
+            Err(e) => bootlog::fatal("Setup (AW_SETUP_PASSWORD)", &e, "use a password of at least 20 characters (and AW_PEPPER of 16+ characters, or unset)."),
+        }
+        std::process::exit(0);
+    }
+
+    // 1) AW_PASSWORD_HASH (AW_PEPPER is optional). Not set = a password is made and printed once.
+    //    Every problem is printed before giving up.
+    let auth = auth::from_env_checked();
+
+    // 2) Optional settings
+    let hifi_max: usize = match std::env::var("AW_HIFI_MAX") {
+        Err(_) => { bootlog::ok("Hi-fi stream limit (AW_HIFI_MAX)", "not set, using default: 2 at once"); 2 }
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => { bootlog::ok("Hi-fi stream limit (AW_HIFI_MAX)", &format!("{n} at once")); n }
+            _ => { bootlog::warn("Hi-fi stream limit (AW_HIFI_MAX)", &format!("invalid value '{v}', using default: 2 at once")); 2 }
+        },
+    };
+    let max_players: usize = match std::env::var("AW_MAX_PLAYERS") {
+        Err(_) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", "not set, no limit"); 0 }
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(0) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", "0 = no limit"); 0 }
+            Ok(n) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", &format!("{n} players at most")); n }
+            Err(_) => { bootlog::warn("Player limit (AW_MAX_PLAYERS)", &format!("invalid value '{v}', using no limit")); 0 }
+        },
+    };
+    let port = std::env::var("PORT").unwrap_or("2333".into());
+    let addr = format!("0.0.0.0:{port}");
+    bootlog::ok("Wrong-password lock", &authguard::describe());
+
+    // 3) Missing/invalid secret => stop here. No audio threads and no network port are opened.
+    bootlog::abort_if_failed();
+    let Some(auth) = auth else { std::process::exit(1) };
+
     let stop = Arc::new(AtomicBool::new(false));
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
+    bootlog::ok("Audio shards", &format!("{n} thread(s)"));
     {
         let (fine, text) = aw_engine::framemode::describe();
-        if fine { tracing::info!("voice frame mode: {text}"); } else { tracing::warn!("voice frame mode: {text}"); }
+        if fine { bootlog::ok("Voice frame mode (AW_FRAME_MS)", &text); } else { bootlog::warn("Voice frame mode (AW_FRAME_MS)", &text); }
     }
     let shards = Shards { tx: (0..n).map(|i| spawn_shard(&format!("aw-shard-{i}"), stop.clone()).tx).collect(), next: AtomicUsize::new(0) };
-    let hifi_max: usize = std::env::var("AW_HIFI_MAX").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
+    plugins::init();
     let app = Arc::new(App {
-        auth: match auth::Auth::from_env() {
-            Ok(a) => a,
-            Err(e) => { eprintln!("refusing to start: {e}"); std::process::exit(1); }
-        },
+        auth,
         hifi_max,
         hifi_slots: Arc::new(tokio::sync::Semaphore::new(hifi_max)),
-        shards, sessions: Mutex::new(HashMap::new()), started: Instant::now(), throttle: auth::Throttle::default(), probe_slots: tokio::sync::Semaphore::new(2),
+        max_players,
+        shards, sessions: Mutex::new(HashMap::new()), started: Instant::now(),
     });
+    let app_for_shutdown = app.clone();
     let r = Router::new()
+        .route("/version", get(|| async { format!("{API_VERSION}-anyawave") }))
+        .route("/health", get(|| async { "ok" }))   // no login, no details: for Render health checks / uptime monitors
         .route("/v4/info", get(info))
         .route("/v4/stats", get(stats))
-        .route("/v4/loadtracks", get(load_tracks))
+        .route("/v4/loadtracks", get(load_tracks).post(api::load_batch).route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
         .route("/v4/decodetrack", get(decode_track))
-        .route("/v4/filters", get(|| async { Json(filters::schema()) }))
+        .merge(Router::new()
+            .route("/v4/decodetracks", axum::routing::post(api::decode_tracks))
+            .route("/v4/routeplanner/status", get(api::routeplanner_status))
+            .route("/v4/routeplanner/free/address", axum::routing::post(api::routeplanner_free))
+            .route("/v4/routeplanner/free/all", axum::routing::post(api::routeplanner_free))
+            .route("/v4/filters", get(|| async { Json(filters::schema()) }))
+            .route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
         .route("/v4/websocket", get(ws))
+        .route("/v4/plugins/:name/*rest", axum::routing::any(plugin_proxy))   // custom REST of remote plugins (docs/plugin-protocol.md)
         .route("/v4/sessions/:sid", patch(patch_session))
         .route("/v4/sessions/:sid/players", get(list_players))
         .route("/v4/sessions/:sid/players/:gid", get(get_player).patch(update_player).delete(delete_player))
         .route("/hifi/tiers", get(hifi_tiers))
         .route("/hifi/stream", get(hifi_stream))
+        .route("/antutu/start", axum::routing::post(antutu_start))
+        .route("/antutu/status", get(antutu_status))
+        .route("/antutu/stop", axum::routing::post(antutu_stop))
+        .route("/antutu/report", get(antutu_report))
         .route("/debug/probe", get(debug_probe))
         .route("/debug/sc", get(debug_sc))
-        .route_layer(middleware::from_fn_with_state(app.clone(), guard))
-        .route("/version", get(|| async { "4.0.0-anyawave" }))
-        .with_state(app);
-    let port = std::env::var("PORT").unwrap_or("2333".into());
-    let l = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
-    axum::serve(l, r.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        .with_state(app.clone())
+        // wrong passwords (any 401) are counted per address; too many -> 429 for a while
+        .layer(axum::middleware::from_fn(authguard::login_guard))
+        .layer(axum::middleware::from_fn(api::error_format));
+    let l = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => bootlog::fatal("Network port", &format!("cannot listen on {addr}: {e}"), "make sure PORT is a free, valid port number."),
+    };
+    bootlog::ready(&addr);
+    // Render stops the old instance with SIGTERM on every deploy: close voice connections and stop the audio
+    // threads first, otherwise Discord keeps the bot "in the channel" for a while.
+    {
+        let app = app_for_shutdown;
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tracing::info!("shutdown signal received: closing voice connections");
+            shutdown_all(&app);
+            stop.store(true, Relaxed);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::process::exit(0);
+        });
+    }
+    if let Err(e) = axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
+        bootlog::fatal("HTTP server", &format!("stopped with an error: {e}"), "check the log lines above this one.");
+    }
+}
+
+async fn require_auth(State(app): State<Arc<App>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if !authed(&app, req.headers()) { return unauthorized().into_response(); }
+    next.run(req).await
 }
 
 // ------------------------------------------------------------------ simple endpoints
-async fn info() -> Json<Value> {
-    Json(json!({"version":{"semver":"4.0.0","major":4,"minor":0,"patch":0},
-        "buildTime":0,"git":{"branch":"main","commit":"dev","commitTime":0},"jvm":"n/a","lavaplayer":"n/a",
-        "sourceManagers":["http","soundcloud"],"filters":["volume","equalizer","karaoke","timescale","tremolo","vibrato","distortion","rotation","channelMix","lowPass","preamp","parametricEq","stereo","echo","reverb","compressor","limiter","preset"],"plugins":[],
-        "features":{"crossfade":true,"gapless":true}}))
+async fn info(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    let mut parts = API_VERSION.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    let (major, minor, patch_n) = (parts.next().unwrap_or(4), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    (StatusCode::OK, Json(json!({"version":{"semver":API_VERSION,"major":major,"minor":minor,"patch":patch_n},
+        "buildTime":0,"git":{"branch":"New-Update","commit":option_env!("AW_COMMIT").unwrap_or("unknown"),"commitTime":0},"jvm":"n/a","lavaplayer":"n/a",
+        "sourceManagers":plugins::source_managers(),"filters":["volume","equalizer","karaoke","timescale","tremolo","vibrato","distortion","rotation","channelMix","lowPass","preamp","parametricEq","stereo","echo","reverb","compressor","limiter","preset"],"plugins":plugins::describe(),
+        "features":{"crossfade":true,"gapless":true,"batchLoad":true,"hifi":true}})))
 }
 
 fn stats_json(app: &App) -> Value {
@@ -188,14 +284,17 @@ fn stats_json(app: &App) -> Value {
             }
         }
     }
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     json!({"players":players,"playingPlayers":playing,"uptime":app.started.elapsed().as_millis() as u64,
-        "memory":{"free":0,"used":0,"allocated":0,"reservable":0},
-        "cpu":{"cores":cores,"systemLoad":0.0,"lavalinkLoad":0.0},
-        "frameStats":{"sent":sent,"nulled":nulled,"deficit":deficit,"frameMs":aw_engine::framemode::frame_ms()},
+        "memory":api::memory(),
+        "cpu":api::cpu(),
+        "frameStats":null,   // per-minute values are only sent over the WebSocket, like Lavalink
+        "anyawave":{"frames":{"sent":sent,"nulled":nulled,"deficit":deficit,"frameMs":aw_engine::framemode::frame_ms()}},
         "hifi":{"active":app.hifi_max.saturating_sub(app.hifi_slots.available_permits()),"max":app.hifi_max}})   // deficit = underruns = stutter KPI
 }
-async fn stats(State(app): State<Arc<App>>) -> Json<Value> { Json(stats_json(&app)) }
+async fn stats(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    (StatusCode::OK, Json(stats_json(&app)))
+}
 
 fn make_info(url: &str) -> Value {
     let title = url.split('?').next().and_then(|u| u.rsplit('/').next()).filter(|s| !s.is_empty()).unwrap_or("Unknown title");
@@ -203,7 +302,11 @@ fn make_info(url: &str) -> Value {
            "title":title,"uri":url,"artworkUrl":null,"isrc":null,"sourceName":"http"})
 }
 fn make_track(info: Value, user_data: Value) -> Value {
-    json!({"encoded": B64.encode(info.to_string()), "info": info, "pluginInfo": {}, "userData": user_data})
+    // plugin tracks carry a hidden `aw` object (real playable URL); it stays inside `encoded` only
+    let mut shown = info.clone();
+    let aw = shown.as_object_mut().and_then(|o| o.remove("aw"));
+    let plugin_info = match &aw { Some(a) => json!({"source": a["src"], "audioFrom": a["via"]}), None => json!({}) };
+    json!({"encoded": B64.encode(info.to_string()), "info": shown, "pluginInfo": plugin_info, "userData": user_data})
 }
 
 fn sc_info(t: &aw_engine::sources::soundcloud::ScTrack) -> Value {
@@ -217,6 +320,7 @@ fn load_error(msg: String) -> Value { json!({"loadType":"error","data":{"message
 
 /// blocking (network): runs on the blocking pool
 fn load_identifier(id: &str) -> Value {
+    if let Some(v) = plugins::load(id) { return v; }   // plugins first (soundcloud, youtube, spotify, applemusic)
     use aw_engine::sources::soundcloud as sc;
     if let Some(q) = id.strip_prefix("scsearch:") {
         return match sc::search(q.trim(), 15) {
@@ -246,16 +350,22 @@ async fn load_tracks(Query(q): Query<HashMap<String, String>>) -> (StatusCode, J
     (StatusCode::OK, Json(v))
 }
 
-async fn decode_track(Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+async fn decode_track(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
     let enc = q.get("encodedTrack").cloned().unwrap_or_default();
-    match B64.decode(enc.as_bytes()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+    match api::decode_info(&enc) {
         Some(info) => (StatusCode::OK, Json(make_track(info, json!({})))),
         None => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid encodedTrack"}))),
     }
 }
 
-async fn patch_session() -> (StatusCode, Json<Value>) {
-    (StatusCode::OK, Json(json!({"resuming":false,"timeout":60})))
+async fn patch_session(State(app): State<Arc<App>>, h: HeaderMap, Path(sid): Path<String>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    let Some(s) = get_session(&app, &sid) else { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))) };
+    let mut r = s.resume.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(b) = body["resuming"].as_bool() { r.0 = b; }
+    if let Some(t) = body["timeout"].as_u64() { r.1 = t.min(3600); }
+    (StatusCode::OK, Json(json!({"resuming":r.0,"timeout":r.1})))
 }
 
 // ------------------------------------------------------------------ players
@@ -265,7 +375,7 @@ fn player_json(p: &Player) -> Value {
     let vi = p.voice_info.clone().unwrap_or(json!({}));
     json!({"guildId":p.gid.to_string(),"track":p.track,"volume":p.volume,"paused":p.paused,
         "state":{"time":now_ms(),"position":pos,"connected":connected,"ping":ping},
-        "voice":{"token":"","endpoint":vi["endpoint"],"sessionId":vi["sessionId"]},"filters":p.filters,
+        "voice":{"token":"","endpoint":vi["endpoint"],"sessionId":vi["sessionId"],"channelId":vi["channelId"]},"filters":p.filters,
         "crossfade":{"durationMs":p.xfade_ms,"mode":xfade::mode_name(p)},"nextTrack":p.next_track})
 }
 
@@ -275,7 +385,8 @@ fn new_player(sess: &Arc<Session>, gid: u64) -> Player {
     Player { gid, voice: None, voice_info: None, slot: Arc::new(PlayerSlot::default()),
         chain: Arc::new(Mutex::new(FilterChain::new(48000))), ctl: None, track: None, volume: 100, paused: false,
         filters: json!({}), vtx,
-        next_track: None, next_manual: false, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart() }
+        next_track: None, next_manual: false, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart(),
+        end_time: None, last_pos: 0, last_move: Instant::now(), stuck_sent: false }
 }
 
 /// voice-thread events -> Lavalink WebSocket events
@@ -289,6 +400,8 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
                     if let Some(t) = track {
                         let reason = if error.is_some() { "loadFailed" } else { "finished" };
                         if let Some(e) = &error {
+                            // without this line nothing in the server log explains why a track failed
+                            tracing::warn!("guild {gid}: track failed: \"{}\": {e}", t["info"]["title"].as_str().unwrap_or("?"));
                             emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
                                 "exception":{"message":e,"severity":"common","cause":e}}));
                         }
@@ -308,6 +421,7 @@ fn stop_track(p: &mut Player, sess: &Session, reason: &str) {
     *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
     p.next_track = None;
     p.next_manual = false;
+    p.end_time = None;
     if let Some(t) = p.track.take() {
         emit(sess, json!({"op":"event","type":"TrackEndEvent","guildId":p.gid.to_string(),"track":t,"reason":reason}));
     }
@@ -323,6 +437,7 @@ fn start_track(p: &mut Player, sess: &Arc<Session>, url: String, track: Value, s
     *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active { cons: rx, ctl: ctl.clone() });
     p.ctl = Some(ctl);
     p.track = Some(track.clone());
+    (p.last_pos, p.last_move, p.stuck_sent) = (0, Instant::now(), false);
     emit(sess, json!({"op":"event","type":"TrackStartEvent","guildId":p.gid.to_string(),"track":track}));
 }
 
@@ -332,19 +447,22 @@ fn refresh_chain(p: &Player) {
 
 fn get_session(app: &App, sid: &str) -> Option<Arc<Session>> { app.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(sid).cloned() }
 
-async fn list_players(State(app): State<Arc<App>>, Path(sid): Path<String>) -> (StatusCode, Json<Value>) {
+async fn list_players(State(app): State<Arc<App>>, h: HeaderMap, Path(sid): Path<String>) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
     let Some(s) = get_session(&app, &sid) else { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))) };
     let ps = s.players.lock().unwrap_or_else(|e| e.into_inner());
     (StatusCode::OK, Json(Value::Array(ps.values().map(player_json).collect())))
 }
 
-async fn get_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(String, String)>) -> (StatusCode, Json<Value>) {
+async fn get_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Path<(String, String)>) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
     let Some(s) = get_session(&app, &sid) else { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))) };
     let ps = s.players.lock().unwrap_or_else(|e| e.into_inner());
     match ps.get(&gid) { Some(p) => (StatusCode::OK, Json(player_json(p))), None => (StatusCode::NOT_FOUND, Json(json!({"error":"player not found"}))) }
 }
 
-async fn delete_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(String, String)>) -> StatusCode {
+async fn delete_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Path<(String, String)>) -> StatusCode {
+    if !authed(&app, &h) { return StatusCode::UNAUTHORIZED; }
     let Some(s) = get_session(&app, &sid) else { return StatusCode::NOT_FOUND };
     let removed = s.players.lock().unwrap_or_else(|e| e.into_inner()).remove(&gid);
     if let Some(mut p) = removed {
@@ -354,11 +472,37 @@ async fn delete_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(Stri
     StatusCode::NO_CONTENT
 }
 
-async fn update_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(String, String)>,
+async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Path<(String, String)>,
                        Query(q): Query<HashMap<String, String>>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
     let Some(sess) = get_session(&app, &sid) else { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))) };
     let Ok(gid_n) = gid.parse::<u64>() else { return (StatusCode::BAD_REQUEST, Json(json!({"error":"bad guildId"}))) };
     let no_replace = q.get("noReplace").map(|v| v == "true").unwrap_or(false);
+
+    // deprecated top-level `encodedTrack` / `identifier` -> `track`
+    let mut body = body;
+    if body.get("track").is_none() {
+        if let Some(e) = body.get("encodedTrack").cloned() { body["track"] = json!({"encoded": e}); }
+        else if let Some(i) = body.get("identifier").cloned() { body["track"] = json!({"identifier": i}); }
+    }
+    // reject bad requests before touching the player
+    let bad = |m: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": m})));
+    if let Some(t) = body.get("track") {
+        if t.get("encoded").is_some() && t.get("identifier").is_some() { return bad("cannot specify both encoded and identifier"); }
+        if let Some(Value::String(e)) = t.get("encoded") { if api::decode_info(e).is_none() { return bad("invalid track.encoded"); } }
+    }
+    if body["volume"].as_u64().is_some_and(|v| v > 1000) || body["volume"].as_i64().is_some_and(|v| v < 0) { return bad("volume must be 0 to 1000"); }
+    if body["position"].as_i64().is_some_and(|v| v < 0) { return bad("position must not be negative"); }
+    if body["endTime"].as_i64().is_some_and(|v| v <= 0) { return bad("endTime must be positive"); }
+    let body = body;
+
+    // optional cap (AW_MAX_PLAYERS): a full node refuses NEW players, existing ones keep working
+    if app.max_players > 0 {
+        let exists = sess.players.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&gid);
+        if !exists && count_players(&app) >= app.max_players {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": format!("node is full (AW_MAX_PLAYERS={})", app.max_players)})));
+        }
+    }
 
     let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
     let p = ps.entry(gid.clone()).or_insert_with(|| new_player(&sess, gid_n));
@@ -391,6 +535,10 @@ async fn update_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(Stri
     let mut started = false;
     if let Some(t) = body.get("track") {
         let user_data = t.get("userData").cloned().unwrap_or(json!({}));
+        // userData without a new track updates the current one
+        if t.get("encoded").is_none() && t.get("identifier").is_none() && t.get("userData").is_some() {
+            if let Some(cur) = p.track.as_mut() { cur["userData"] = user_data.clone(); }
+        }
         let start_ms = body["position"].as_i64().unwrap_or(0);
         match t.get("encoded") {
             Some(Value::Null) => stop_track(p, &sess, "stopped"),
@@ -398,7 +546,7 @@ async fn update_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(Stri
                 if !(no_replace && p.track.is_some()) {
                     match B64.decode(enc.as_bytes()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
                         Some(info) => {
-                            let url = info["uri"].as_str().unwrap_or("").to_string();
+                            let url = plugins::play_url(&info);
                             let tv = make_track(info, user_data);
                             // playing + crossfade on => fade into it; otherwise hard replace as before
                             if !xfade::try_crossfade(p, &tv, start_ms) { start_track(p, &sess, url, tv, start_ms); }
@@ -421,6 +569,13 @@ async fn update_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(Stri
     }
     // 3b) queue / clear the track that follows the current one (after `track`, which clears the queue)
     if body.get("nextTrack").is_some() { xfade::queue_next(p, &sess, &body["nextTrack"]); }
+    // 3c) endTime (null clears it)
+    if let Some(e) = body.get("endTime") {
+        p.end_time = e.as_u64();
+        if let (Some(end), Some(c), Some(t)) = (p.end_time, p.ctl.clone(), p.track.as_ref()) {
+            watch_end(sess.clone(), gid.clone(), c, t["encoded"].clone(), end);
+        }
+    }
     // 4) seek (only if no new track was started in this request)
     if !started {
         if let (Some(pos), Some(c)) = (body["position"].as_i64(), &p.ctl) { c.seek_ms.store(pos.max(0), Relaxed); }
@@ -428,49 +583,117 @@ async fn update_player(State(app): State<Arc<App>>, Path((sid, gid)): Path<(Stri
     (StatusCode::OK, Json(player_json(p)))
 }
 
+/// stops the track when it reaches `end`; exits as soon as the track or the endTime changes
+fn watch_end(sess: Arc<Session>, gid: String, ctl: Arc<Control>, encoded: Value, end: u64) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = ps.get_mut(&gid) else { return };
+            let same = p.ctl.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctl)) && p.end_time == Some(end)
+                && p.track.as_ref().is_some_and(|t| t["encoded"] == encoded);
+            if !same { return; }
+            if ctl.played_ms.load(Relaxed) >= end {
+                p.end_time = None;
+                if p.next_track.is_some() { ctl.request_skip(); } else { stop_track(p, &sess, "finished"); }
+                return;
+            }
+        }
+    });
+}
+
+/// TrackStuckEvent: connected, not paused, but the position stopped moving
+fn check_stuck(sess: &Session, p: &mut Player) {
+    let pos = p.ctl.as_ref().map(|c| c.played_ms.load(Relaxed)).unwrap_or(0);
+    let listening = !p.paused && p.voice.as_ref().is_some_and(|v| v.connected.load(Relaxed));
+    let Some(track) = p.track.clone() else { return };
+    if !listening || pos != p.last_pos {
+        (p.last_pos, p.last_move, p.stuck_sent) = (pos, Instant::now(), false);
+    } else if !p.stuck_sent && p.last_move.elapsed() >= Duration::from_millis(STUCK_MS) {
+        p.stuck_sent = true;
+        emit(sess, json!({"op":"event","type":"TrackStuckEvent","guildId":p.gid.to_string(),"track":track,"thresholdMs":STUCK_MS}));
+    }
+}
+
+/// Lavalink frameStats: per-player average over the last minute, expressed in 20 ms frames
+fn minute_frames(sess: &Session) -> Value {
+    let k = aw_engine::framemode::frame_ms() as f64 / 20.0;
+    let ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = sess.frames.lock().unwrap_or_else(|e| e.into_inner());
+    last.retain(|g, _| ps.contains_key(g));
+    let (mut n, mut sum) = (0u64, [0u64; 3]);
+    for (gid, p) in ps.iter() {
+        let Some(v) = &p.voice else { continue };
+        let now = (v.stats.sent.load(Relaxed), v.stats.nulled.load(Relaxed), v.stats.deficit.load(Relaxed));
+        if let Some(old) = last.insert(gid.clone(), now) {
+            n += 1;
+            sum[0] += now.0.saturating_sub(old.0);
+            sum[1] += now.1.saturating_sub(old.1);
+            sum[2] += now.2.saturating_sub(old.2);
+        }
+    }
+    if n == 0 { return Value::Null; }
+    let avg = |x: u64| (x as f64 * k / n as f64).round() as u64;
+    json!({"sent": avg(sum[0]), "nulled": avg(sum[1]), "deficit": avg(sum[2])})
+}
+
+// ------------------------------------------------------------------ remote plugins (aw-plugin/1)
+/// /v4/plugins/{name}/{path}: needs the server password (like every /v4 endpoint); the request goes to the plugin
+/// with the PLUGIN's token, the server password is never passed on.
+async fn plugin_proxy(State(app): State<Arc<App>>, h: HeaderMap, method: axum::http::Method,
+                      Path((name, rest)): Path<(String, String)>, axum::extract::RawQuery(query): axum::extract::RawQuery,
+                      body: Bytes) -> Response {
+    if !authed(&app, &h) { return unauthorized().into_response(); }
+    let content_type = h.get("content-type").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let method = method.as_str().to_string();
+    let done = tokio::task::spawn_blocking(move || plugins::proxy(&name, &method, &rest, query.as_deref(), &body, content_type.as_deref())).await;
+    match done {
+        Ok(Ok(r)) => Response::builder()
+            .status(r.status)
+            .header("Content-Type", r.content_type)
+            .body(Body::from(r.body))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
+        Ok(Err((code, msg))) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), Json(json!({"error": msg}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 // ------------------------------------------------------------------ websocket
-async fn ws(State(app): State<Arc<App>>, up: WebSocketUpgrade, h: HeaderMap) -> impl IntoResponse {
+async fn ws(State(app): State<Arc<App>>, up: WebSocketUpgrade, h: HeaderMap) -> Response {
+    if !authed(&app, &h) { return unauthorized().into_response(); }
     let Some(uid) = h.get("user-id").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) else {
         return (StatusCode::BAD_REQUEST, "User-Id header required").into_response();
     };
-    up.on_upgrade(move |sock| ws_loop(app, uid, sock)).into_response()
+    let resume = h.get("session-id").and_then(|v| v.to_str().ok()).map(str::to_string);
+    up.on_upgrade(move |sock| ws_loop(app, uid, resume, sock)).into_response()
 }
 
-async fn ws_loop(app: Arc<App>, uid: u64, mut s: WebSocket) {
-    let id = new_session_id();
-    let (etx, mut erx) = unbounded_channel::<String>();
-    let sess = Arc::new(Session { id: id.clone(), user_id: uid, events: etx, players: Mutex::new(HashMap::new()) });
-    app.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), sess.clone());
-    let _ = s.send(Message::Text(json!({"op":"ready","resumed":false,"sessionId":id}).to_string())).await;
+fn new_session_id() -> String {
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).expect("the OS random generator failed");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
-    let mut pu = tokio::time::interval(Duration::from_secs(5));
-    let mut st = tokio::time::interval(Duration::from_secs(60));
-    let mut heard = Instant::now();
-    loop {
-        tokio::select! {
-            m = s.recv() => match m { Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, _ => heard = Instant::now() },
-            e = erx.recv() => match e { Some(t) => { if s.send(Message::Text(t)).await.is_err() { break; } } None => break },
-            _ = pu.tick() => {
-                // a client that vanished without closing answers no ping: free its players
-                if heard.elapsed() > Duration::from_secs(60) || s.send(Message::Ping(Vec::new())).await.is_err() { break; }
-                let msgs: Vec<String> = {
-                    let ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
-                    ps.values().filter(|p| p.voice.is_some()).map(|p| {
-                        let pj = player_json(p);
-                        json!({"op":"playerUpdate","guildId":p.gid.to_string(),"state":pj["state"]}).to_string()
-                    }).collect()
-                };
-                for m in msgs { if s.send(Message::Text(m)).await.is_err() { break; } }
-            }
-            _ = st.tick() => {
-                let mut v = stats_json(&app);
-                v["op"] = json!("stats");
-                if s.send(Message::Text(v.to_string())).await.is_err() { break; }
-            }
+/// resume the requested session (same bot, currently disconnected) or create a new one
+fn attach_session(app: &App, uid: u64, wanted: Option<String>) -> (Arc<Session>, UnboundedReceiver<String>, bool) {
+    let mut all = app.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = wanted.and_then(|id| all.get(&id).cloned()).filter(|s| s.user_id == uid) {
+        let rx = s.inbox.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(rx) = rx {
+            s.generation.fetch_add(1, Relaxed);
+            return (s, rx, true);
         }
     }
-    // cleanup: no resume support yet
-    app.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let id = new_session_id();
+    let (etx, erx) = unbounded_channel::<String>();
+    let sess = Arc::new(Session { id: id.clone(), user_id: uid, events: etx, inbox: Mutex::new(None),
+        resume: Mutex::new((false, 60)), generation: AtomicUsize::new(0), frames: Mutex::new(HashMap::new()),
+        players: Mutex::new(HashMap::new()) });
+    all.insert(id, sess.clone());
+    (sess, erx, false)
+}
+
+fn destroy_players(sess: &Session) {
     let players: Vec<Player> = sess.players.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| p).collect();
     for mut p in players {
         if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
@@ -479,12 +702,140 @@ async fn ws_loop(app: Arc<App>, uid: u64, mut s: WebSocket) {
     }
 }
 
+/// socket gone: destroy now, or keep the players running until the resume timeout
+fn detach_session(app: Arc<App>, sess: Arc<Session>, rx: UnboundedReceiver<String>) {
+    let (resuming, timeout) = *sess.resume.lock().unwrap_or_else(|e| e.into_inner());
+    if !resuming {
+        app.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&sess.id);
+        destroy_players(&sess);
+        return;
+    }
+    let generation = sess.generation.load(Relaxed);
+    *sess.inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(timeout)).await;
+        {
+            // same lock as attach_session: a resume and an expiry cannot both win
+            let mut all = app.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if sess.generation.load(Relaxed) != generation { return; }
+            all.remove(&sess.id);
+        }
+        destroy_players(&sess);
+    });
+}
+
+async fn ws_loop(app: Arc<App>, uid: u64, wanted: Option<String>, mut s: WebSocket) {
+    let (sess, mut erx, resumed) = attach_session(&app, uid, wanted);
+    let ready = json!({"op":"ready","resumed":resumed,"sessionId":sess.id}).to_string();
+    let mut alive = s.send(Message::Text(ready)).await.is_ok();
+
+    let mut pu = tokio::time::interval(Duration::from_secs(5));
+    let mut st = tokio::time::interval(Duration::from_secs(60));
+    let mut heard = Instant::now();
+    while alive {
+        tokio::select! {
+            m = s.recv() => match m { Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, _ => heard = Instant::now() },
+            e = erx.recv() => match e { Some(t) => { if s.send(Message::Text(t)).await.is_err() { break; } } None => break },
+            _ = pu.tick() => {
+                // a client that vanished without closing answers no ping
+                if heard.elapsed() > Duration::from_secs(60) || s.send(Message::Ping(Vec::new())).await.is_err() { break; }
+                let msgs: Vec<String> = {
+                    let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
+                    ps.values_mut().filter(|p| p.voice.is_some()).map(|p| {
+                        check_stuck(&sess, p);
+                        let pj = player_json(p);
+                        json!({"op":"playerUpdate","guildId":p.gid.to_string(),"state":pj["state"]}).to_string()
+                    }).collect()
+                };
+                for m in msgs { if s.send(Message::Text(m)).await.is_err() { alive = false; break; } }
+            }
+            _ = st.tick() => {
+                let mut v = stats_json(&app);
+                v["op"] = json!("stats");
+                v["frameStats"] = minute_frames(&sess);
+                if s.send(Message::Text(v.to_string())).await.is_err() { break; }
+            }
+        }
+    }
+    detach_session(app, sess, erx);
+}
+
+// ------------------------------------------------------------------ shutdown, player limit, memory
+fn count_players(app: &App) -> usize {
+    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    sessions.iter().map(|s| s.players.lock().unwrap_or_else(|e| e.into_inner()).len()).sum()
+}
+
+/// resolves on Ctrl-C or (Linux/macOS) SIGTERM
+async fn shutdown_signal() {
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => { s.recv().await; }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// stop every track and close every voice connection of every session
+fn shutdown_all(app: &App) {
+    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    for s in sessions {
+        let players: Vec<Player> = s.players.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| p).collect();
+        for mut p in players {
+            if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
+            *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(v) = p.voice.take() { v.close(); }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ pipeline self-test
-async fn debug_probe(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    let Ok(_slot) = app.probe_slots.try_acquire() else { return Json(json!({"error":"two probes are already running, retry shortly"})) };
-    let Some(url) = q.get("url").cloned() else { return Json(json!({"error":"missing &url="})) };
+// A wrong key answers 401 (not 200) so the wrong-password lock in authguard.rs counts it.
+// ------------------------------------------------------------------ antutu benchmark (see antutu.rs)
+async fn antutu_start(State(app): State<Arc<App>>, h: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let req = antutu::StartReq {
+        max_rooms: v.get("maxRooms").and_then(|x| x.as_u64()).unwrap_or(antutu::HARD_MAX_ROOMS as u64).min(u32::MAX as u64) as u32,
+        duration_secs: v.get("durationSecs").and_then(|x| x.as_u64()).unwrap_or(antutu::DEFAULT_DURATION_SECS),
+        force: v.get("force").and_then(|x| x.as_bool()).unwrap_or(false),
+    };
+    let playing = stats_json(&app)["playingPlayers"].as_u64().unwrap_or(0);
+    match antutu::start(req, playing) {
+        Ok(j) => (StatusCode::OK, Json(j)),
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"error": msg}))),
+    }
+}
+async fn antutu_status(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    (StatusCode::OK, Json(antutu::status()))
+}
+async fn antutu_stop(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    (StatusCode::OK, Json(antutu::stop()))
+}
+async fn antutu_report(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    match antutu::report() {
+        Some(r) => (StatusCode::OK, Json(r)),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "no antutu report yet: run /antutu/start first"}))),
+    }
+}
+
+fn bad_key() -> (StatusCode, Json<Value>) {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized: add &key=<password>"})))
+}
+
+async fn debug_probe(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) { return bad_key(); }
+    let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error":"missing &url="}))) };
     let secs: u64 = q.get("secs").and_then(|s| s.parse().ok()).unwrap_or(10).clamp(1, 60);
-    Json(tokio::task::spawn_blocking(move || probe(url, secs)).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
+    (StatusCode::OK, Json(tokio::task::spawn_blocking(move || probe(url, secs)).await.unwrap_or_else(|e| json!({"error": e.to_string()}))))
 }
 
 fn probe(url: String, secs: u64) -> Value {
@@ -494,16 +845,16 @@ fn probe(url: String, secs: u64) -> Value {
     let c2 = ctl.clone();
     let t0 = Instant::now();
     let h = std::thread::spawn(move || run(Input::Url(url), chain, tx, c2, 0, false));
-    let want = secs * 50;
-    let (mut frames, mut pass, mut bytes) = (0u64, 0u64, 0u64);
+    let want_ms = secs * 1000;
+    let (mut frames, mut pass, mut bytes, mut audio_ms) = (0u64, 0u64, 0u64, 0u64);
     loop {
         match rx.pop() {
-            Ok(p) => { frames += 1; bytes += p.len as u64; if p.passthrough { pass += 1; } if frames >= want { ctl.stop.store(true, Relaxed); } }
+            Ok(p) => { frames += 1; bytes += p.len as u64; audio_ms += p.samples as u64 / 48; if p.passthrough { pass += 1; } if audio_ms >= want_ms { ctl.stop.store(true, Relaxed); } }
             Err(_) => { if h.is_finished() { break; } std::thread::sleep(Duration::from_millis(1)); }
         }
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.001);
-    let audio_s = frames as f64 * 0.02;
+    let audio_s = audio_ms as f64 / 1000.0;   // packets are 20 ms or 10 ms: add up what each one says
     match h.join() {
         Ok(Ok(st)) => json!({"ok":true,"codec":st.codec,"source_rate":st.source_rate,"frames":frames,"audio_seconds":audio_s,
             "passthrough_frames":pass,"avg_kbps": if audio_s > 0.0 { bytes as f64 * 8.0 / audio_s / 1000.0 } else { 0.0 },
@@ -528,9 +879,12 @@ async fn hifi_tiers() -> Json<Value> {
     Json(tokio::task::spawn_blocking(hifi::describe).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
 }
 
-/// GET /hifi/stream?url=<audio url>&tier=efficient|high|lossless|hires
+/// GET /hifi/stream?key=<password>&url=<audio url>&tier=efficient|high|lossless|hires
 ///                 [&format=flac|alac|wav] [&t=<start seconds>] [&filters=<url-encoded filters JSON>]
 async fn hifi_stream(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) {
+        return (StatusCode::UNAUTHORIZED, "add &key=<password>").into_response();
+    }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, "missing &url=").into_response() };
     let tier = match q.get("tier").map(|s| s.as_str()).unwrap_or("lossless") {
         "efficient" => Tier::Efficient, "high" => Tier::High, "lossless" => Tier::Lossless, "hires" => Tier::HiRes,
@@ -584,9 +938,10 @@ async fn hifi_stream(State(app): State<Arc<App>>, Query(q): Query<HashMap<String
 }
 
 // ------------------------------------------------------------------ SoundCloud diagnostics
-/// GET /debug/sc?url=<soundcloud link>  -> which step works / fails
-async fn debug_sc(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    let Some(url) = q.get("url").cloned() else { return Json(json!({"error": "missing &url="})) };
-    Json(tokio::task::spawn_blocking(move || aw_engine::sources::soundcloud::diagnose(&url)).await
-        .unwrap_or_else(|e| json!({"error": e.to_string()})))
+/// GET /debug/sc?key=<password>&url=<soundcloud link>  -> which step works / fails
+async fn debug_sc(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) { return bad_key(); }
+    let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing &url="}))) };
+    (StatusCode::OK, Json(tokio::task::spawn_blocking(move || aw_engine::sources::soundcloud::diagnose(&url)).await
+        .unwrap_or_else(|e| json!({"error": e.to_string()}))))
 }

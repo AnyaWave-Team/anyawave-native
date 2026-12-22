@@ -103,16 +103,17 @@ pub fn describe() -> String {
     format!("{} wrong passwords in 10 min -> HTTP 429 for {} s (doubles each time, max 1 h)", g.max_fails, g.base_lock.as_secs())
 }
 
+/// X-Forwarded-For is only trusted when the peer is on a private network (= a reverse proxy),
+/// otherwise a direct client could send a fake header and dodge the limit.
 fn client_ip(req: &Request) -> String {
-    if let Some(v) = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(last) = v.rsplit(',').next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    if !peer.is_some_and(aw_engine::sources::net::is_public) {
+        if let Some(last) = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next()).map(str::trim).filter(|s| !s.is_empty()) {
             return last.to_string();
         }
     }
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        return addr.ip().to_string();
-    }
-    "unknown".to_string()
+    peer.map(|p| p.to_string()).unwrap_or_else(|| "unknown".to_string())
 }
 
 fn too_many(wait: u64) -> Response {
