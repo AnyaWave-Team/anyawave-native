@@ -40,6 +40,29 @@ impl Transport {
     }
 }
 
+impl Transport {
+    /// Receiver side (used by the antutu benchmark to prove every datagram is a valid, authentic packet).
+    /// `datagram` = header(12) | ciphertext | tag(16) | counter(4). On success `out` holds the plain payload.
+    pub fn open(&self, datagram: &[u8], out: &mut Vec<u8>) -> bool {
+        if datagram.len() < 12 + 16 + 4 { return false; }
+        let header = &datagram[..12];
+        let ctr: [u8; 4] = match datagram[datagram.len() - 4..].try_into() { Ok(c) => c, Err(_) => return false };
+        let tag = &datagram[datagram.len() - 20..datagram.len() - 4];
+        out.clear();
+        out.extend_from_slice(&datagram[12..datagram.len() - 20]);
+        match &self.cipher {
+            Cipher::Aes(c) => {
+                let mut n = [0u8; 12]; n[..4].copy_from_slice(&ctr);
+                c.decrypt_in_place_detached(Nonce::from_slice(&n), header, out, tag.into()).is_ok()
+            }
+            Cipher::XChaCha(c) => {
+                let mut n = [0u8; 24]; n[..4].copy_from_slice(&ctr);
+                c.decrypt_in_place_detached(XNonce::from_slice(&n), header, out, tag.into()).is_ok()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
