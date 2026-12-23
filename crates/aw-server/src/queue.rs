@@ -166,6 +166,8 @@ pub async fn get(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Id
 
 pub async fn add(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids, Json(body): Json<Value>) -> Reply {
     if !authed(&app, &h) { return unauthorized(); }
+    // before any lookup: those can take seconds
+    if get_session(&app, &sid).is_none() { return fail(StatusCode::NOT_FOUND, "session not found"); }
     let mut tracks = Vec::new();
     for t in body["tracks"].as_array().into_iter().flatten() {
         let Some(info) = t["encoded"].as_str().and_then(crate::api::decode_info) else { return fail(StatusCode::BAD_REQUEST, "invalid encoded track") };
@@ -195,6 +197,7 @@ pub async fn add(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Id
 }
 
 pub async fn patch(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids, Json(body): Json<Value>) -> Reply {
+    if !authed(&app, &h) { return unauthorized(); }
     let Some(mode) = body["repeat"].as_str().and_then(Repeat::parse) else { return fail(StatusCode::BAD_REQUEST, "repeat must be off, track or queue") };
     with_player(&app, &h, &sid, &gid, false, |p, _| { p.queue.repeat = mode; Ok(()) })
 }

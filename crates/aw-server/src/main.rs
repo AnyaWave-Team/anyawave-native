@@ -362,6 +362,10 @@ async fn decode_track(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query
 async fn patch_session(State(app): State<Arc<App>>, h: HeaderMap, Path(sid): Path<String>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
     if !authed(&app, &h) { return unauthorized(); }
     let Some(s) = get_session(&app, &sid) else { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))) };
+    let bad = |m: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": m})));
+    if !body.is_object() { return bad("the body must be a JSON object"); }
+    if !body["resuming"].is_null() && !body["resuming"].is_boolean() { return bad("resuming must be true or false"); }
+    if !body["timeout"].is_null() && !body["timeout"].is_u64() { return bad("timeout must be a whole number of seconds"); }
     let mut r = s.resume.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(b) = body["resuming"].as_bool() { r.0 = b; }
     if let Some(t) = body["timeout"].as_u64() { r.1 = t.min(3600); }
@@ -369,6 +373,37 @@ async fn patch_session(State(app): State<Arc<App>>, h: HeaderMap, Path(sid): Pat
 }
 
 // ------------------------------------------------------------------ players
+/// A field of the wrong type is an error, not something to skip silently. `null` means "not sent", except where
+/// it has a meaning (`track.encoded`, `endTime`, `nextTrack`). Decimal numbers are rounded.
+fn check_update(body: &mut Value) -> Result<(), String> {
+    let Some(o) = body.as_object_mut() else { return Err("the body must be a JSON object".into()) };
+    for key in ["volume", "position", "endTime"] {
+        match o.get(key) {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                let Some(n) = v.as_f64() else { return Err(format!("{key} must be a number")) };
+                if v.is_f64() {
+                    if n < 0.0 { return Err(format!("{key} must not be negative")); }
+                    o.insert(key.into(), json!(n.round() as u64));
+                }
+            }
+        }
+    }
+    if o.get("paused").is_some_and(|v| !v.is_boolean() && !v.is_null()) { return Err("paused must be true or false".into()); }
+    for key in ["track", "filters", "voice", "crossfade"] {
+        if o.get(key).is_some_and(|v| !v.is_object() && !v.is_null()) { return Err(format!("{key} must be an object")); }
+    }
+    for key in ["paused", "track", "filters", "voice", "crossfade"] {
+        if o.get(key).is_some_and(Value::is_null) { o.remove(key); }
+    }
+    if let Some(v) = o.get("voice") {
+        if ["token", "endpoint", "sessionId"].iter().any(|k| v[*k].as_str().unwrap_or("").is_empty()) {
+            return Err("voice needs token, endpoint and sessionId".into());
+        }
+    }
+    Ok(())
+}
+
 /// the one track a load result stands for (a search: its first hit), as `encoded`
 fn playable(result: &Value) -> Result<Value, String> {
     let track = match result["loadType"].as_str() {
@@ -501,8 +536,9 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     let Ok(gid_n) = gid.parse::<u64>() else { return (StatusCode::BAD_REQUEST, Json(json!({"error":"bad guildId"}))) };
     let no_replace = q.get("noReplace").map(|v| v == "true").unwrap_or(false);
 
-    // deprecated top-level `encodedTrack` / `identifier` -> `track`
     let mut body = body;
+    if let Err(m) = check_update(&mut body) { return (StatusCode::BAD_REQUEST, Json(json!({"error": m}))); }
+    // deprecated top-level `encodedTrack` / `identifier` -> `track`
     if body.get("track").is_none() {
         if let Some(e) = body.get("encodedTrack").cloned() { body["track"] = json!({"encoded": e}); }
         else if let Some(i) = body.get("identifier").cloned() { body["track"] = json!({"identifier": i}); }
@@ -692,6 +728,7 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
 }
 
 async fn queue_remove(st: State<Arc<App>>, h: HeaderMap, Path((sid, gid, item)): Path<(String, String, String)>) -> (StatusCode, Json<Value>) {
+    if !authed(&st.0, &h) { return unauthorized(); }
     match item.parse::<usize>() {
         Ok(i) => queue::remove(st, h, Path((sid, gid, i))).await,
         Err(_) => (StatusCode::BAD_REQUEST, Json(json!({"error":"index must be a number"}))),

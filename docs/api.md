@@ -35,6 +35,9 @@ Every 4xx / 5xx answer (except answers passed through from remote plugins):
 `voice {token, endpoint, sessionId, channelId}`, and **extra**: `crossfade {durationMs, mode}`, `nextTrack {encoded}`.
 `?noReplace=true` leaves a playing track alone.
 
+A field of the wrong type answers `400` and nothing is changed. `null` means "not sent" (`track.encoded: null`
+stops, `endTime: null` clears). Decimal `volume`, `position` and `endTime` are rounded.
+
 `identifier` is looked up like `/v4/loadtracks`: a search plays its first hit; a playlist, nothing found or a
 failed lookup answers `400` and the player stays as it was.
 

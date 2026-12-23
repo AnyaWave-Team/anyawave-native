@@ -70,6 +70,15 @@ async def main():
     check('play by identifier is loaded first',s==200 and p['track']['userData']=={'b':1} and p['track']['encoded']==enc,p)
     s,p=call('PATCH',P,{'track':{'identifier':'nothing'}}); check('unknown identifier rejected',s==400,(s,p))
     check('unknown identifier keeps the track',call('GET',P)[1]['track']['encoded']==enc)
+    for name,bad in [('volume as text',{'volume':'50'}),('paused as text',{'paused':'yes'}),('position as text',{'position':'10'}),
+                     ('filters as list',{'filters':[1]}),('track as text',{'track':'abc'}),('body as list',[1]),('half a voice update',{'voice':{'token':'x'}})]:
+        s,x=call('PATCH',P,bad); check('rejects '+name,s==400,(s,x))
+    s,x=call('PATCH',P,{'volume':50.6,'paused':None,'position':None}); check('decimal volume is rounded, null means unchanged',s==200 and x['volume']==51,(s,x))
+    S=P.rsplit('/players',1)[0]
+    s,x=call('PATCH',S,{'resuming':'true'}); check('rejects resuming as text',s==400,(s,x))
+    check('queue mode needs the password first',call('PATCH',P+'/queue',{},auth=None)[0]==401)
+    check('queue item needs the password first',call('DELETE',P+'/queue/abc',auth=None)[0]==401)
+    s,x=call('POST','/v4/sessions/nope/players/1/queue',{'identifiers':['nothing']}); check('queue add: unknown session is 404',s==404,(s,x))
     await w.close()
     probe='/debug/probe?secs=1&url='+MP3
     check('debug endpoints are off by default',call('GET',probe)[0]==404)
