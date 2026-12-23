@@ -38,6 +38,7 @@ mod antutu;
 mod api;
 mod loader;
 mod queue;
+mod v5;
 mod auth;
 mod authguard;
 mod bootlog;
@@ -227,6 +228,7 @@ async fn main() {
         .route("/v4/sessions/:sid/players/:gid/queue/:item", axum::routing::delete(queue_remove).post(queue::action))
         .route("/hifi/tiers", get(hifi_tiers))
         .route("/hifi/stream", get(hifi_stream))
+        .merge(v5::router(app.clone()))
         .merge(diagnostics())
         .with_state(app.clone())
         // wrong passwords (any 401) are counted per address; too many -> 429 for a while

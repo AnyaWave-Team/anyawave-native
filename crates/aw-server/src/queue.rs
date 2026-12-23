@@ -14,13 +14,13 @@ use std::{collections::VecDeque, sync::Arc};
 
 pub const MAX_QUEUE: usize = 1000;
 const MAX_HISTORY: usize = 50;
-const MAX_ADD_IDENTIFIERS: usize = 50;
+pub const MAX_ADD_IDENTIFIERS: usize = 50;
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub enum Repeat { #[default] Off, Track, Queue }
 impl Repeat {
-    fn name(self) -> &'static str { match self { Repeat::Off => "off", Repeat::Track => "track", Repeat::Queue => "queue" } }
-    fn parse(s: &str) -> Option<Self> { match s { "off" => Some(Repeat::Off), "track" => Some(Repeat::Track), "queue" => Some(Repeat::Queue), _ => None } }
+    pub fn name(self) -> &'static str { match self { Repeat::Off => "off", Repeat::Track => "track", Repeat::Queue => "queue" } }
+    pub fn parse(s: &str) -> Option<Self> { match s { "off" => Some(Repeat::Off), "track" => Some(Repeat::Track), "queue" => Some(Repeat::Queue), _ => None } }
 }
 
 /// where the track prepared in the producer came from
@@ -51,7 +51,7 @@ impl Queue {
         if self.repeat == Repeat::Queue && next_from != Some(From_::Repeat) { self.items.push_back(old.clone()); }
         self.remember(old);
     }
-    fn shuffle(&mut self) {
+    pub fn shuffle(&mut self) {
         let v = self.items.make_contiguous();
         for i in (1..v.len()).rev() {
             let mut b = [0u8; 8];
@@ -127,7 +127,7 @@ pub fn advance(p: &mut Player, sess: &Arc<Session>, old: Value, failed: bool) {
     }
 }
 
-fn view(q: &Queue, next: Option<&Value>) -> Value {
+pub fn view(q: &Queue, next: Option<&Value>) -> Value {
     // the prepared track is still "queued" from the caller's point of view
     let head = next.filter(|_| q.armed == Some(From_::Items));
     let tracks: Vec<&Value> = head.into_iter().chain(q.items.iter()).collect();
@@ -138,7 +138,7 @@ type Reply = (StatusCode, Json<Value>);
 fn fail(code: StatusCode, m: &str) -> Reply { (code, Json(json!({"error": m}))) }
 
 /// lock the player, run `f` with the queue disarmed, re-arm, answer with the queue
-fn with_player(app: &App, h: &HeaderMap, sid: &str, gid: &str, create: bool,
+pub fn with_player(app: &App, h: &HeaderMap, sid: &str, gid: &str, create: bool,
                f: impl FnOnce(&mut Player, &Arc<Session>) -> Result<(), Reply>) -> Reply {
     if !authed(app, h) { return unauthorized(); }
     let Some(sess) = get_session(app, sid) else { return fail(StatusCode::NOT_FOUND, "session not found") };
@@ -186,14 +186,16 @@ pub async fn add(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Id
     }
     if tracks.is_empty() { return fail(StatusCode::BAD_REQUEST, "send \"tracks\" or \"identifiers\""); }
     let position = body["position"].as_u64();
-    with_player(&app, &h, &sid, &gid, true, |p, sess| {
-        if p.queue.items.len() + tracks.len() > MAX_QUEUE { return Err(fail(StatusCode::BAD_REQUEST, "queue is full (1000)")); }
-        let at = position.map_or(p.queue.items.len(), |i| (i as usize).min(p.queue.items.len()));
-        for (i, t) in tracks.into_iter().enumerate() { p.queue.items.insert(at + i, t); }
-        // idle player: start right away
-        if p.track.is_none() { if let Some(t) = p.queue.items.pop_front() { play_now(p, sess, t); } }
-        Ok(())
-    })
+    with_player(&app, &h, &sid, &gid, true, |p, sess| insert(p, sess, tracks, position))
+}
+
+/// add `tracks` at `position` (end of the queue when not given); an idle player starts right away
+pub fn insert(p: &mut Player, sess: &Arc<Session>, tracks: Vec<Value>, position: Option<u64>) -> Result<(), Reply> {
+    if p.queue.items.len() + tracks.len() > MAX_QUEUE { return Err(fail(StatusCode::BAD_REQUEST, "queue is full (1000)")); }
+    let at = position.map_or(p.queue.items.len(), |i| (i as usize).min(p.queue.items.len()));
+    for (i, t) in tracks.into_iter().enumerate() { p.queue.items.insert(at + i, t); }
+    if p.track.is_none() { if let Some(t) = p.queue.items.pop_front() { play_now(p, sess, t); } }
+    Ok(())
 }
 
 pub async fn patch(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids, Json(body): Json<Value>) -> Reply {

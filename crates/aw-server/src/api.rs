@@ -23,8 +23,12 @@ pub async fn error_format(req: Request, next: Next) -> Response {
         Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
     };
     let reason = status.canonical_reason().unwrap_or("Error");
-    let out = json!({"timestamp": crate::now_ms(), "status": status.as_u16(), "error": reason,
-        "message": if message.is_empty() { reason } else { &message }, "path": path});
+    let message = if message.is_empty() { reason } else { &message };
+    let out = if path == "/v5" || path.starts_with("/v5/") {
+        json!({"error": {"code": crate::v5::code(status, message), "message": message, "status": status.as_u16()}})
+    } else {
+        json!({"timestamp": crate::now_ms(), "status": status.as_u16(), "error": reason, "message": message, "path": path})
+    };
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
     Response::from_parts(parts, Body::from(out.to_string()))
