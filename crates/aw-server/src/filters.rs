@@ -62,6 +62,8 @@ fn preset(kv: &mut Kv, name: &str) -> usize {
     macro_rules! b { ($t:expr, $f:expr, $g:expr, $q:expr) => {{ band(kv, n, $t, $f, $g, $q); n += 1; }}; }
     match name {
         "flat" => {}
+        // clean bass, less mud, clear vocals; the preamp leaves room so the limiter rarely has to act
+        "anya" => { b!("lowshelf", 90.0, 3.0, 0.7); b!("peaking", 300.0, -2.0, 1.0); b!("peaking", 3000.0, 1.5, 1.0); b!("highshelf", 10000.0, 1.5, 0.7); put(kv, "gain.preamp", -3.0); }
         "bassboost" => { b!("lowshelf", 100.0, 6.0, 0.7); }
         "bassboost_extreme" => { b!("lowshelf", 100.0, 10.0, 0.7); b!("peaking", 50.0, 4.0, 1.0); }
         "treble" => { b!("highshelf", 6000.0, 5.0, 0.7); }
@@ -83,7 +85,7 @@ fn preset(kv: &mut Kv, name: &str) -> usize {
 }
 
 pub fn presets() -> &'static [&'static str] {
-    &["flat", "bassboost", "bassboost_extreme", "treble", "vocal", "loudness", "clarity", "warm", "telephone",
+    &["flat", "anya", "bassboost", "bassboost_extreme", "treble", "vocal", "loudness", "clarity", "warm", "telephone",
       "nightcore", "slowed", "vaporwave", "chipmunk", "deep", "8d", "karaoke"]
 }
 
