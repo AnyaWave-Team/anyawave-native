@@ -24,6 +24,7 @@ const MAX_BODY: usize = 256 * 1024;
 const MAX_QUERY: usize = 2048;
 const MAX_KEY: usize = 128;
 const MAX_KEYS: usize = 4096;
+const LOOKUPS: usize = 4;
 const KEY_TTL: Duration = Duration::from_secs(600);
 
 pub fn router(app: Arc<App>) -> Router<Arc<App>> {
@@ -163,6 +164,10 @@ fn begin(h: &HeaderMap, scope: &str, body: &[u8]) -> Result<Begin, Reply> {
     let body_hash: [u8; 32] = Sha256::digest(body).into();
     keys(|m| {
         m.retain(|_, s| matches!(s.state, Seen::Running) || s.at.elapsed() < KEY_TTL);
+        if m.len() >= MAX_KEYS && !m.contains_key(&id) {
+            let oldest = m.iter().filter(|(_, s)| matches!(s.state, Seen::Done)).min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone());
+            if let Some(k) = oldest { m.remove(&k); }
+        }
         match m.get(&id) {
             Some(s) if s.body_hash != body_hash => Err(fail(StatusCode::UNPROCESSABLE_ENTITY, "this Idempotency-Key was used with a different body")),
             Some(Stored { state: Seen::Running, .. }) => Err(fail(StatusCode::CONFLICT, "a request with this Idempotency-Key is still running")),
@@ -184,6 +189,47 @@ fn replayed(r: Result<Value, Reply>) -> Response {
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Reply> {
     serde_json::from_slice(body).map_err(|e| bad(&format!("invalid body: {e}")))
+}
+
+// ------------------------------------------------------------------ strict checks for the nested objects
+const FILTER_EXTENSIONS: [&str; 8] = ["preamp", "parametricEq", "stereo", "echo", "reverb", "compressor", "limiter", "preset"];
+
+fn check_filter(name: &str, v: &Value) -> Result<(), String> {
+    let (ok, want) = match name {
+        "volume" | "preamp" => (v.is_number(), "a number"),
+        "equalizer" | "parametricEq" => (v.as_array().is_some_and(|a| a.iter().all(Value::is_object)), "a list of objects"),
+        "preset" => {
+            let known = |x: &Value| x.as_str().is_some_and(|n| crate::filters::presets().contains(&n));
+            (known(v) || v.as_array().is_some_and(|a| a.iter().all(known)), "a known preset name or a list of them")
+        }
+        "karaoke" | "timescale" | "tremolo" | "vibrato" | "distortion" | "rotation" | "channelMix" | "lowPass"
+        | "stereo" | "echo" | "reverb" | "compressor" | "limiter" => (v.is_object(), "an object"),
+        _ => return Err(format!("unknown filter \"{name}\"")),
+    };
+    if ok { Ok(()) } else { Err(format!("filter \"{name}\" must be {want}")) }
+}
+
+fn check_filters(f: &Value) -> Result<(), String> {
+    for (name, v) in f.as_object().ok_or("filters must be an object")? {
+        if name != "pluginFilters" { check_filter(name, v)?; continue; }
+        for (name, v) in v.as_object().ok_or("pluginFilters must be an object")? {
+            if !FILTER_EXTENSIONS.contains(&name.as_str()) { return Err(format!("unknown plugin filter \"{name}\"")); }
+            check_filter(name, v)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Crossfade { duration_ms: Option<u64>, mode: Option<String> }
+
+fn check_crossfade(v: &Value) -> Result<(), String> {
+    let c = Crossfade::deserialize(v).map_err(|e| format!("invalid crossfade: {e}"))?;
+    if c.mode.as_deref().is_some_and(|m| !["smart", "fixed", "off"].contains(&m)) { return Err("crossfade mode must be smart, fixed or off".into()); }
+    if c.duration_ms.is_some_and(|d| d > 12_000) { return Err("crossfade durationMs must be 0 to 12000".into()); }
+    if c.duration_ms.is_none() && c.mode.is_none() { return Err("crossfade needs durationMs or mode".into()); }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ node and tracks
@@ -235,7 +281,7 @@ struct TrackRef { encoded: Option<String>, query: Option<String>, #[serde(rename
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Voice { token: String, endpoint: String, #[serde(rename = "sessionId")] session_id: String, #[serde(rename = "channelId")] channel_id: Option<String> }
+struct Voice { token: String, endpoint: String, #[serde(rename = "sessionId")] session_id: String, #[serde(rename = "channelId")] channel_id: String }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -253,26 +299,27 @@ struct Update {
 }
 
 /// the v4 body that does what this v5 body asks for
-fn to_v4(u: Update) -> Result<Value, &'static str> {
+fn to_v4(u: Update) -> Result<Value, String> {
     let mut b = serde_json::Map::new();
     if let Some(v) = u.voice {
+        if v.channel_id.parse::<u64>().map_or(true, |id| id == 0) { return Err("voice.channelId must be a Discord channel id".into()); }
         b.insert("voice".into(), json!({"token": v.token, "endpoint": v.endpoint, "sessionId": v.session_id, "channelId": v.channel_id}));
     }
     if let Some(t) = u.track {
         let mut o = serde_json::Map::new();
         match (t.encoded, t.query) {
-            (Some(_), Some(_)) => return Err("track takes encoded or query, not both"),
+            (Some(_), Some(_)) => return Err("track takes encoded or query, not both".into()),
             (Some(e), None) => { o.insert("encoded".into(), json!(e)); }
             (None, Some(q)) if q.len() <= MAX_QUERY && !q.trim().is_empty() => { o.insert("identifier".into(), json!(q)); }
-            (None, Some(_)) => return Err("query must be 1 to 2048 bytes"),
-            (None, None) if t.user_data.is_none() => return Err("track needs encoded, query or userData"),
+            (None, Some(_)) => return Err("query must be 1 to 2048 bytes".into()),
+            (None, None) if t.user_data.is_none() => return Err("track needs encoded, query or userData".into()),
             (None, None) => {}
         }
         if let Some(d) = t.user_data { o.insert("userData".into(), d); }
         b.insert("track".into(), Value::Object(o));
     }
-    if u.filters.as_ref().is_some_and(|f| !f.is_object()) { return Err("filters must be an object"); }
-    if u.crossfade.as_ref().is_some_and(|f| !f.is_object()) { return Err("crossfade must be an object"); }
+    if let Some(f) = &u.filters { check_filters(f)?; }
+    if let Some(c) = &u.crossfade { check_crossfade(c)?; }
     for (k, v) in [("position", u.position_ms.map(|v| json!(v))), ("endTime", u.end_time_ms.map(|v| json!(v))),
                    ("paused", u.paused.map(|v| json!(v))), ("volume", u.volume.map(|v| json!(v))),
                    ("filters", u.filters), ("crossfade", u.crossfade)] {
@@ -283,9 +330,13 @@ fn to_v4(u: Update) -> Result<Value, &'static str> {
 
 async fn update(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids, body: axum::body::Bytes) -> Response {
     let u: Update = match parse(&body) { Ok(u) => u, Err(e) => return e.into_response() };
+    if u.track.as_ref().map_or(true, |t| t.encoded.is_none() && t.query.is_none()) && (u.position_ms.is_some() || u.end_time_ms.is_some())
+        && !read(&app, &sid, &gid, |p| json!(p.track.is_some())).is_ok_and(|v| v == json!(true)) {
+        return fail(StatusCode::CONFLICT, "nothing is playing").into_response();
+    }
     let mut q = HashMap::new();
     if u.no_replace { q.insert("noReplace".to_string(), "true".to_string()); }
-    let b = match to_v4(u) { Ok(b) => b, Err(m) => return bad(m).into_response() };
+    let b = match to_v4(u) { Ok(b) => b, Err(m) => return bad(&m).into_response() };
     let (status, out) = v4::update_player(State(app.clone()), h, Path((sid.clone(), gid.clone())), Query(q), Json(b)).await;
     if !status.is_success() { return (status, out).into_response(); }
     answer(read(&app, &sid, &gid, player_view))
@@ -385,6 +436,25 @@ async fn queue_clear(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid))
 #[serde(deny_unknown_fields)]
 struct Add { #[serde(default)] tracks: Vec<TrackRef>, position: Option<u64> }
 
+/// the tracks one entry stands for (a search: its first hit; a playlist: all of it)
+async fn resolve(t: TrackRef) -> Result<Vec<Value>, &'static str> {
+    let data = t.user_data.unwrap_or_else(|| json!({}));
+    match (t.encoded, t.query) {
+        (Some(e), None) => Ok(vec![crate::make_track(crate::codec::decode(&e).ok_or("invalid encoded track")?, data)]),
+        (None, Some(q)) if q.len() <= MAX_QUERY && !q.trim().is_empty() => {
+            let r = crate::loader::load(q).await;
+            let list: Vec<Value> = match r["loadType"].as_str() {
+                Some("track") => vec![r["data"].clone()],
+                Some("search") => r["data"].get(0).cloned().into_iter().collect(),
+                Some("playlist") => r["data"]["tracks"].as_array().cloned().unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Ok(list.into_iter().map(|mut t| { t["userData"] = data.clone(); t }).collect())
+        }
+        _ => Err("each track takes exactly one of encoded and query (1 to 2048 bytes)"),
+    }
+}
+
 async fn queue_add(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids, body: axum::body::Bytes) -> Response {
     let a: Add = match parse(&body) { Ok(a) => a, Err(e) => return e.into_response() };
     if a.tracks.is_empty() || a.tracks.len() > queue::MAX_QUEUE { return bad("tracks must hold 1 to 1000 entries").into_response(); }
@@ -397,28 +467,17 @@ async fn queue_add(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): 
         Ok(Begin::Replay) => return replayed(read(&app, &sid, &gid, queue_view)),
         Err(e) => return e.into_response(),
     };
-    // resolved in the order given; lookups happen before the player lock
+    // looked up a few at a time, kept in the order given, all before the player lock
+    use futures_util::StreamExt;
+    let mut lookups = futures_util::stream::iter(a.tracks.into_iter().map(resolve)).buffered(LOOKUPS);
     let mut found = Vec::new();
-    for t in a.tracks {
-        let data = t.user_data.unwrap_or_else(|| json!({}));
-        match (t.encoded, t.query) {
-            (Some(e), None) => {
-                let Some(info) = crate::codec::decode(&e) else { return bad("invalid encoded track").into_response() };
-                found.push(crate::make_track(info, data));
-            }
-            (None, Some(q)) if q.len() <= MAX_QUERY && !q.trim().is_empty() => {
-                let r = crate::loader::load(q).await;
-                let list: Vec<Value> = match r["loadType"].as_str() {
-                    Some("track") => vec![r["data"].clone()],
-                    Some("search") => r["data"].get(0).cloned().into_iter().collect(),
-                    Some("playlist") => r["data"]["tracks"].as_array().cloned().unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                if list.is_empty() { return bad(&format!("nothing playable for track {}", found.len())).into_response(); }
-                found.extend(list.into_iter().map(|mut t| { t["userData"] = data.clone(); t }));
-            }
-            _ => return bad("each track takes exactly one of encoded and query (1 to 2048 bytes)").into_response(),
+    while let Some(r) = lookups.next().await {
+        match r {
+            Ok(list) if list.is_empty() => return bad(&format!("nothing playable for track {}", found.len())).into_response(),
+            Ok(list) => found.extend(list),
+            Err(m) => return bad(m).into_response(),
         }
+        if found.len() > queue::MAX_QUEUE { return bad("queue is full (1000)").into_response(); }
     }
     let res = edit(&app, &h, &sid, &gid, true, |p, sess| queue::insert(p, sess, found, a.position));
     if res.status().is_success() { claim.done(); }
@@ -493,5 +552,27 @@ mod tests {
         second.done();
         assert!(matches!(begin(&h, "t", b"x"), Ok(Begin::Replay)));
         assert!(matches!(begin(&h, "t", b"y"), Err((StatusCode::UNPROCESSABLE_ENTITY, _))));
+    }
+
+    #[test]
+    fn nested_objects_are_strict() {
+        assert!(check_filters(&json!({"volume":0.5,"timescale":{"speed":1.2},"pluginFilters":{"preset":"anya"}})).is_ok());
+        assert!(check_filters(&json!({"preset":["anya","bassboost"]})).is_ok());
+        for bad in [json!({"timescal":{}}), json!({"volume":"1"}), json!({"preset":"nope"}), json!({"pluginFilters":{"volume":1}}), json!({"equalizer":[1]})] {
+            assert!(check_filters(&bad).is_err(), "{bad}");
+        }
+        assert!(check_crossfade(&json!({"durationMs":6000,"mode":"smart"})).is_ok());
+        for bad in [json!({}), json!({"duration":1}), json!({"mode":"x"}), json!({"durationMs":99999})] {
+            assert!(check_crossfade(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_advertised_filter_is_accepted() {
+        let s = crate::filters::schema();
+        for name in s["standard"].as_object().unwrap().keys().chain(s["extensions"].as_object().unwrap().keys()) {
+            if name == "note" { continue; }
+            assert!(!check_filter(name, &json!(null)).unwrap_err().starts_with("unknown"), "{name}");
+        }
     }
 }

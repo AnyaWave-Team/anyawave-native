@@ -9,7 +9,8 @@ Runs next to the Lavalink v4 API and drives the same players. Use v4's WebSocket
 ```
 Codes: `invalid_request`, `unauthorized`, `not_found`, `session_not_found`, `player_not_found`,
 `method_not_allowed`, `conflict`, `revision_mismatch`, `body_too_large`, `rate_limited`, `unavailable`, `internal`.
-Unknown body fields are refused. Bodies are limited to 256 KiB.
+Unknown body fields are refused, also inside `filters` and `crossfade`. Bodies are limited to 256 KiB.
+`voice.channelId` is required. `positionMs` or `endTimeMs` with nothing playing is a `conflict`.
 
 ## Endpoints
 `P` = `/v5/sessions/{sessionId}/players/{guildId}`
