@@ -151,6 +151,36 @@ struct TimeScale {
     long long base = 0; double pos = 0; long long cont = 0; bool first = true;
     std::vector<float> w;                    // WSOLA output waiting for the resampler
     double rpos = 0;
+    // windowed-sinc resampler: `half` input frames on each side, kPhases sub-positions. Built by design() (control thread).
+    static constexpr int kPhases = 256;
+    int half = 0; double designedR = 0;
+    std::vector<float> fir;                  // (kPhases + 1) rows of 2 * half taps
+
+    static double bessel0(double x) {
+        double sum = 1, term = 1;
+        for (int k = 1; k < 40; k++) { term *= (x / (2 * k)) * (x / (2 * k)); sum += term; }
+        return sum;
+    }
+    // cutoff follows the step: when r > 1 everything that would end up above Nyquist is removed first (no aliasing)
+    void design() {
+        if (std::fabs(r - 1.0) <= 1e-3 || r == designedR) return;
+        designedR = r;
+        half = (int)std::ceil(32 * std::max(1.0, r));
+        const double fc = 0.92 * std::min(1.0, 1.0 / r), beta = 8.0, norm = bessel0(beta);
+        fir.assign((size_t)(kPhases + 1) * 2 * half, 0.f);
+        for (int ph = 0; ph <= kPhases; ph++) {
+            float* row = &fir[(size_t)ph * 2 * half];
+            double sum = 0;
+            for (int k = 0; k < 2 * half; k++) {
+                const double x = (k - half + 1) - (double)ph / kPhases;
+                const double u = x / half, a = kPi * fc * x;
+                const double win = std::fabs(u) >= 1 ? 0.0 : bessel0(beta * std::sqrt(1 - u * u)) / norm;
+                const double v = (std::fabs(a) < 1e-9 ? 1.0 : std::sin(a) / a) * fc * win;
+                row[k] = (float)v; sum += v;
+            }
+            for (int k = 0; k < 2 * half; k++) row[k] = (float)(row[k] / sum);
+        }
+    }
 
     void configure(double sr) {
         double k = sr / 48000.0;
@@ -238,20 +268,47 @@ struct TimeScale {
         }
     }
 
-    // Catmull-Rom resample w -> out at step r
+    // resample w -> out at step r (band-limited)
     void resample(std::vector<float>& out) {
-        size_t nf = w.size() / 2;
-        if (std::fabs(r - 1.0) <= 1e-3) { out.insert(out.end(), w.begin(), w.end()); w.clear(); rpos = 0; return; }
-        while ((size_t)rpos + 3 < nf) {
-            size_t i = (size_t)rpos; double t = rpos - (double)i;
-            for (int ch = 0; ch < 2; ch++) {
-                double p0 = i == 0 ? w[ch] : w[(i - 1) * 2 + ch], p1 = w[i * 2 + ch], p2 = w[(i + 1) * 2 + ch], p3 = w[(i + 2) * 2 + ch];
-                double a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3, b = p0 - 2.5 * p1 + 2 * p2 - 0.5 * p3, c = -0.5 * p0 + 0.5 * p2;
-                out.push_back((float)(((a * t + b) * t + c) * t + p1));
+        const size_t nf = w.size() / 2;
+        if (std::fabs(r - 1.0) <= 1e-3) {
+            const size_t from = std::min((size_t)std::ceil(rpos), nf);   // frames before rpos were already played
+            out.insert(out.end(), w.begin() + from * 2, w.end()); w.clear(); rpos = 0; return;
+        }
+        const int taps = 2 * half;
+        while ((size_t)rpos + half < nf) {
+            const size_t i = (size_t)rpos;
+            const double ph = (rpos - (double)i) * kPhases;
+            const int p0 = (int)ph; const float t = (float)(ph - p0);
+            const float* a = &fir[(size_t)p0 * taps];
+            const float* b = a + taps;
+            float l = 0, rr = 0;
+            int k = 0;
+#if defined(__SSE2__)
+            if (i + 1 >= (size_t)half) {       // whole window inside the buffer: two frames per register
+                const float* x = w.data() + (i + 1 - half) * 2;
+                const __m128 vt = _mm_set1_ps(t);
+                __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+                for (; k + 4 <= taps; k += 4) {
+                    const __m128 ak = _mm_loadu_ps(a + k);
+                    const __m128 c = _mm_add_ps(ak, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(b + k), ak), vt));
+                    acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(x + 2 * k), _mm_unpacklo_ps(c, c)));
+                    acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(x + 2 * k + 4), _mm_unpackhi_ps(c, c)));
+                }
+                float sum[4]; _mm_storeu_ps(sum, _mm_add_ps(acc0, acc1));
+                l = sum[0] + sum[2]; rr = sum[1] + sum[3];
             }
+#endif
+            for (; k < taps; k++) {
+                long long j = (long long)i + k - half + 1; if (j < 0) j = 0;
+                const float c = a[k] + (b[k] - a[k]) * t;
+                l += w[(size_t)j * 2] * c; rr += w[(size_t)j * 2 + 1] * c;
+            }
+            out.push_back(l); out.push_back(rr);
             rpos += r;
         }
-        size_t drop = (size_t)rpos; if (drop > 2) drop -= 2; else drop = 0;
+        // keep `half` frames of history for the next call
+        const size_t at_ = (size_t)rpos, drop = at_ > (size_t)half ? std::min(at_ - half, nf) : 0;
         if (drop > 0) { w.erase(w.begin(), w.begin() + drop * 2); rpos -= (double)drop; }
     }
 
@@ -312,6 +369,11 @@ struct Dsp {
     Reverb rv;
     double cEnv = 0;
     TimeScale ts;
+    // gains that glide to their target (10 ms) instead of jumping: a jump is an audible click
+    double preCur = 1.0, echoCur = 0, wetCur = 0, dryCur = 1.0;
+    double echoTarget = 0, wetTarget = 0, dryTarget = 1.0;
+    bool fresh = true;                       // nothing played yet: start at the targets, no glide
+    void snap() { preCur = preamp; echoCur = echoTarget; wetCur = wetTarget; dryCur = dryTarget; }
 
     explicit Dsp(double s) : sr(s) { ts.configure(s); }
 
@@ -373,6 +435,7 @@ struct Dsp {
         preamp = db2lin(p.preampDb); vTarget = p.volume;
         mixOn = p.mix[0] != 1 || p.mix[1] != 0 || p.mix[2] != 0 || p.mix[3] != 1 || p.mono || p.swap || p.invL || p.invR || p.balance != 0 || p.width != 1.0;
         // EQ: 15 graphic + 32 parametric
+        const std::vector<int> prevAct = act;
         act.clear();
         for (int i = 0; i < 15; i++) {
             double db = geqToDb(p.geq[i]);
@@ -384,12 +447,19 @@ struct Dsp {
             if (gainType && e.gain == 0) continue;
             bq[15 + i].design(e.type, sr, e.f, e.gain, e.q); act.push_back(15 + i);
         }
+        // a band that comes back must not ring with what it remembers from earlier
+        for (int i : act) if (std::find(prevAct.begin(), prevAct.end(), i) == prevAct.end()) bq[i].clear();
         kOn = p.kOn && p.kLevel != 0 && p.kMono != 0;
         if (kOn) kbp.design(BQ_BANDPASS, sr, p.kBand, 0, std::max(p.kBand / std::max(p.kWidth, 1.0), 0.1));
         lpOn = p.lpSmooth > 1.0;
+        const bool wasVib = vibOn;
         vibOn = p.vibF > 0 && p.vibD > 0; tremOn = p.tremF > 0 && p.tremD > 0; rotOn = p.rotHz != 0;
         if (vibOn && vibBuf[0].empty()) { size_t n = (size_t)(sr * 0.02) + 8; vibBuf[0].assign(n, 0.f); vibBuf[1].assign(n, 0.f); vibIdx = 0; }
+        if (vibOn && !wasVib) for (auto& b : vibBuf) std::fill(b.begin(), b.end(), 0.f);
         echoOn = p.echoMs > 0 && p.echoMix > 0;
+        echoTarget = echoOn ? p.echoMix : 0.0;
+        // switched on after silence: drop the old echoes
+        if (echoOn && echoCur == 0) for (auto& b : echoBuf) std::fill(b.begin(), b.end(), 0.f);
         if (echoOn) {
             size_t n = (size_t)(clampv(p.echoMs, 1.0, 2000.0) * sr / 1000.0);
             if (echoBuf[0].size() != n) { echoBuf[0].assign(n, 0.f); echoBuf[1].assign(n, 0.f); echoIdx = 0; }
@@ -397,12 +467,16 @@ struct Dsp {
         }
         rvOn = p.rvWet > 0;
         if (rvOn && !rv.ready) rv.init(sr);
+        else if (rvOn && wetCur == 0) rv.clear();
+        wetTarget = rvOn ? p.rvWet : 0.0; dryTarget = rvOn ? p.rvDry : 1.0;
         cOn = p.cOn && p.cRatio > 1.0;
         double sp = clampv(p.tsSpeed, 0.1, 8.0), pi = clampv(p.tsPitch, 0.1, 8.0), ra = clampv(p.tsRate, 0.1, 8.0);
         ts.Ts = clampv(sp / pi, 0.25, 4.0); ts.r = clampv(pi * ra, 0.25, 4.0);
         bool wasTs = tsOn; tsOn = ts.active(); if (wasTs && !tsOn) ts.reset();
         bool anyEffect = preamp != 1.0 || vTarget != 1.0 || mixOn || !act.empty() || kOn || lpOn || p.dOn || vibOn || tremOn || rotOn || echoOn || rvOn || cOn;
         active = anyEffect || tsOn;
+        ts.design();
+        if (fresh || !active) snap();
         bool wasLim = limOn;
         limOn = p.limOn == -1 ? anyEffect : p.limOn == 1;
         if (limOn && lim.n == 0) lim.init((size_t)(sr * 0.005));
@@ -415,7 +489,7 @@ struct Dsp {
         for (auto& b : bq) b.clear();
         kbp.clear(); lpY[0] = lpY[1] = 0; vibPh = tremPh = rotPh = 0;
         for (int c = 0; c < 2; c++) { std::fill(vibBuf[c].begin(), vibBuf[c].end(), 0.f); std::fill(echoBuf[c].begin(), echoBuf[c].end(), 0.f); }
-        rv.clear(); cEnv = 0; lim.clear(); ts.reset(); vCur = vTarget;
+        rv.clear(); cEnv = 0; lim.clear(); ts.reset(); vCur = vTarget; snap(); fresh = true;
     }
 
     double tempo() const { return tsOn ? ts.Ts * ts.r : 1.0; }
@@ -467,6 +541,7 @@ struct Dsp {
     void process(float* pcm, uint32_t frames) {
         DenormalGuard denormals;
         if (!active) return;
+        fresh = false;
         const bool eqOn = !act.empty();
         const double dt = 1.0 / sr;
         const double vibMax = 0.008 * sr;
@@ -474,7 +549,7 @@ struct Dsp {
         const double cAtk = std::exp(-1.0 / (std::max(p.cAtk, 0.1) * 0.001 * sr)), cRel = std::exp(-1.0 / (std::max(p.cRel, 1.0) * 0.001 * sr));
         const double cSlope = cOn ? (1.0 / p.cRatio - 1.0) : 0.0, cMake = db2lin(p.cMake);
         const float rvFb = (float)(p.rvRoom * 0.28 + 0.7), rvD1 = (float)(p.rvDamp * 0.4), rvD2 = 1.0f - rvD1;
-        const double rvW1 = p.rvWet * 3.0 * (p.rvWidth / 2 + 0.5), rvW2 = p.rvWet * 3.0 * ((1 - p.rvWidth) / 2);
+        const double rvK1 = 3.0 * (p.rvWidth / 2 + 0.5), rvK2 = 3.0 * ((1 - p.rvWidth) / 2);
         const double vk = 1.0 - std::exp(-1.0 / (0.01 * sr));   // 10 ms volume smoothing
 
         // below this peak the compressor cannot reduce anything: skip its log/pow
@@ -485,10 +560,16 @@ struct Dsp {
         auto rotGains = [&](double ph, double& gl, double& gr) { double a = (std::sin(ph) + 1.0) * kPi / 4.0; gl = std::cos(a) * 1.41421356; gr = std::sin(a) * 1.41421356; };
         auto tremGain = [&](double ph) { return 1.0 - clampv(p.tremD, 0.0, 1.0) * (0.5 + 0.5 * std::sin(ph)); };
 
+        auto glide = [vk](double& cur, double target) { cur += (target - cur) * vk; if (std::fabs(target - cur) < 1e-6) cur = target; };
+        // an effect that was just switched off keeps running until its gain has faded out
+        const bool echoRun = echoLen > 0 && (echoTarget > 0 || echoCur > 0);
+        const bool rvRun = rv.ready && (wetTarget > 0 || wetCur > 0 || dryCur != dryTarget);
+
         // stage 1: preamp + channel mix
         for (uint32_t i = 0; i < frames; i++) {
             double l = pcm[2 * i], r = pcm[2 * i + 1];
-            l *= preamp; r *= preamp;
+            glide(preCur, preamp);
+            l *= preCur; r *= preCur;
             if (mixOn) {
                 double nl = l * p.mix[0] + r * p.mix[2], nr = l * p.mix[1] + r * p.mix[3]; l = nl; r = nr;
                 if (p.mono) { l = r = 0.5 * (l + r); }
@@ -544,17 +625,19 @@ struct Dsp {
                 }
                 l *= rotL; r *= rotR; rotL += rotDL; rotR += rotDR;
             }
-            if (echoOn) {
+            if (echoRun) {
+                glide(echoCur, echoTarget);
                 double dl = echoBuf[0][echoIdx], dr = echoBuf[1][echoIdx];
                 echoBuf[0][echoIdx] = (float)(l + dl * p.echoFb); echoBuf[1][echoIdx] = (float)(r + dr * p.echoFb);
                 if (++echoIdx >= echoLen) echoIdx = 0;
-                l += dl * p.echoMix; r += dr * p.echoMix;
+                l += dl * echoCur; r += dr * echoCur;
             }
-            if (rvOn) {
+            if (rvRun) {
+                glide(wetCur, wetTarget); glide(dryCur, dryTarget);
                 float in = (float)((l + r) * 0.015), ol = 0, orr = 0;
                 for (int k = 0; k < 8; k++) { ol += rv.cl[k].process(in, rvFb, rvD1, rvD2); orr += rv.cr[k].process(in, rvFb, rvD1, rvD2); }
                 for (int k = 0; k < 4; k++) { ol = rv.al[k].process(ol); orr = rv.ar[k].process(orr); }
-                double nl = p.rvDry * l + ol * rvW1 + orr * rvW2, nr = p.rvDry * r + orr * rvW1 + ol * rvW2; l = nl; r = nr;
+                double nl = dryCur * l + wetCur * (ol * rvK1 + orr * rvK2), nr = dryCur * r + wetCur * (orr * rvK1 + ol * rvK2); l = nl; r = nr;
             }
             if (cOn) {
                 const double pkIn = std::max(std::fabs(l), std::fabs(r));
