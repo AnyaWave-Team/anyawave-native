@@ -1,0 +1,23 @@
+# Checks every push and pull request: the whole workspace must compile and all tests must pass.
+# It builds in debug mode on purpose (the release profile uses "fat" LTO and is slow); the Render Docker build
+# stays the real release build. If the first run fails on a missing system package, add it to the apt line.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages (C/C++ compiler and cmake for libopus and cpp/dsp.cpp)
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile everything, tests included
+        run: cargo check --workspace --all-targets
+      - name: Run the tests
+        run: cargo test --workspace
