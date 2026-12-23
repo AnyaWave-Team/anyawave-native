@@ -55,7 +55,7 @@ pub async fn load_batch(Json(ids): Json<Vec<String>>) -> Response {
     use futures_util::StreamExt;
     if ids.is_empty() || ids.len() > MAX_BATCH { return (StatusCode::BAD_REQUEST, format!("send 1 to {MAX_BATCH} identifiers")).into_response(); }
     let out: Vec<Value> = futures_util::stream::iter(ids.into_iter().map(|id| async move {
-        tokio::task::spawn_blocking(move || crate::load_identifier(&id)).await.unwrap_or_else(|e| crate::load_error(e.to_string()))
+        crate::loader::load(id).await
     })).buffered(BATCH_PARALLEL).collect().await;
     Json(out).into_response()
 }

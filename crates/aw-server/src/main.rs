@@ -37,6 +37,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 mod antutu;
 mod api;
+mod loader;
 mod auth;
 mod authguard;
 mod bootlog;
@@ -212,6 +213,7 @@ async fn main() {
             .route("/v4/routeplanner/status", get(api::routeplanner_status))
             .route("/v4/routeplanner/free/address", axum::routing::post(api::routeplanner_free))
             .route("/v4/routeplanner/free/all", axum::routing::post(api::routeplanner_free))
+            .route("/metrics", get(metrics))
             .route("/v4/filters", get(|| async { Json(filters::schema()) }))
             .route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
         .route("/v4/websocket", get(ws))
@@ -346,8 +348,7 @@ fn load_identifier(id: &str) -> Value {
 
 async fn load_tracks(Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
     let id = q.get("identifier").cloned().unwrap_or_default();
-    let v = tokio::task::spawn_blocking(move || load_identifier(&id)).await.unwrap_or_else(|e| load_error(e.to_string()));
-    (StatusCode::OK, Json(v))
+    (StatusCode::OK, Json(loader::load(id).await))
 }
 
 async fn decode_track(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
@@ -635,6 +636,25 @@ fn minute_frames(sess: &Session) -> Value {
     if n == 0 { return Value::Null; }
     let avg = |x: u64| (x as f64 * k / n as f64).round() as u64;
     json!({"sent": avg(sum[0]), "nulled": avg(sum[1]), "deficit": avg(sum[2])})
+}
+
+/// Prometheus text format (needs the password, like the rest of the API)
+async fn metrics(State(app): State<Arc<App>>) -> String {
+    let st = stats_json(&app);
+    let f = &st["anyawave"]["frames"];
+    let rows = [
+        ("players", "gauge", st["players"].as_u64()),
+        ("playing_players", "gauge", st["playingPlayers"].as_u64()),
+        ("uptime_milliseconds", "counter", st["uptime"].as_u64()),
+        ("memory_used_bytes", "gauge", st["memory"]["used"].as_u64()),
+        ("frames_sent", "gauge", f["sent"].as_u64()),
+        ("frames_nulled", "gauge", f["nulled"].as_u64()),
+        ("frames_deficit", "gauge", f["deficit"].as_u64()),
+        ("load_cache_hits_total", "counter", Some(loader::HITS.load(Relaxed))),
+        ("load_cache_misses_total", "counter", Some(loader::MISSES.load(Relaxed))),
+        ("load_timeouts_total", "counter", Some(loader::TIMEOUTS.load(Relaxed))),
+    ];
+    rows.iter().map(|(n, kind, v)| format!("# TYPE anyawave_{n} {kind}\nanyawave_{n} {}\n", v.unwrap_or(0))).collect()
 }
 
 // ------------------------------------------------------------------ remote plugins (aw-plugin/1)
