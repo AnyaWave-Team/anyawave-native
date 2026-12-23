@@ -13,6 +13,8 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libopus0 ca-certificates ffmpeg curl \
     && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /usr/local/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
+    && chmod 755 /usr/local/bin/yt-dlp \
     && useradd --system --no-create-home --uid 10001 aw
 COPY --from=build /app/target/release/aw-server /usr/local/bin/aw-server
 USER aw

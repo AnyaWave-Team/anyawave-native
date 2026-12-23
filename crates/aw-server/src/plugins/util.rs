@@ -18,7 +18,8 @@ pub struct Meta {
 
 /// A Lavalink track whose audio will be matched on SoundCloud when it is played.
 pub fn meta_track(src: &'static str, m: &Meta) -> Value {
-    let play = super::resolve::play_url(src, &m.title, &m.author, m.length_ms);
+    let mut play = super::resolve::play_url(src, &m.title, &m.author, m.length_ms);
+    if src == "youtube" { play = super::ytdirect::wrap(&m.identifier, play); }
     let info = json!({
         "identifier": m.identifier, "isSeekable": true, "author": m.author, "length": m.length_ms,
         "isStream": false, "position": 0, "title": m.title, "uri": m.uri,

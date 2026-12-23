@@ -68,6 +68,8 @@ fn fetch_page(url: &str, marker: &str) -> Result<String, String> {
     Err(format!("youtube: {}", errs.join(" | ")))
 }
 
+fn is_bot_check(reason: &str) -> bool { reason.to_ascii_lowercase().contains("not a bot") }
+
 fn video(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
     let page = fetch_page(&format!("https://www.youtube.com/watch?v={id}&hl=en"), "ytInitialPlayerResponse = ");
     if let Ok(h) = &page {
@@ -87,7 +89,8 @@ fn video(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
                     length_ms: secs * 1000, uri: watch_url(id), artwork: Some(art), isrc: None,
                 });
             }
-            if let Some(reason) = pr["playabilityStatus"]["reason"].as_str() { return Err(format!("youtube: {reason}")); }
+            // "prove you are not a bot" is about this server, not the video: oEmbed below can still name it
+            if let Some(reason) = pr["playabilityStatus"]["reason"].as_str().filter(|r| !is_bot_check(r)) { return Err(format!("youtube: {reason}")); }
         }
     }
     // fallback: oEmbed (no length). It does not go through the consent page.
@@ -264,6 +267,12 @@ mod tests {
         assert!(!valid_id("abc/../x"));
         assert!(!valid_id("a b c d e"));
         assert!(!valid_id("abc"));
+    }
+
+    #[test]
+    fn a_bot_check_is_told_apart_from_a_missing_video() {
+        assert!(is_bot_check("Sign in to confirm you\u{2019}re not a bot"));
+        assert!(!is_bot_check("Video unavailable"));
     }
 
     #[test]

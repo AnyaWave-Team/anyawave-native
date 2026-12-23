@@ -54,6 +54,7 @@ mod spotify;
 mod tidal;
 mod util;
 mod youtube;
+mod ytdirect;
 
 pub enum Loaded {
     Track(Value),
@@ -235,6 +236,10 @@ pub fn init() {
     }
     remote::start(remote_plugins);
     bootlog::ok("Audio matching", &resolve::describe());
+    if let Some((fine, text)) = ytdirect::describe() {
+        let name = "YouTube direct audio (AW_YOUTUBE_DIRECT)";
+        if fine { bootlog::ok(name, &text); } else { bootlog::warn(name, &text); }
+    }
     match cache_ttl_from_env() {
         Ok(d) if d.is_zero() => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", "off"),
         Ok(d) => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("{} s", d.as_secs())),
@@ -258,7 +263,7 @@ pub fn init() {
 /// stations (their current stream address is asked from Radio Browser), then the audio matching of the
 /// metadata-only plugins (resolve.rs). Every other URL: None, the engine opens it as it is.
 fn resolve_any(u: &str) -> Option<Result<String, String>> {
-    bandcamp::resolve_play(u).or_else(|| radio::resolve_play(u)).or_else(|| resolve::resolve_play_url(u))
+    bandcamp::resolve_play(u).or_else(|| radio::resolve_play(u)).or_else(|| ytdirect::resolve_play(u)).or_else(|| resolve::resolve_play_url(u))
 }
 
 /// Lavalink loadtracks answer for `id`, or None when no plugin handles it (the old code path then runs).
