@@ -38,6 +38,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 mod antutu;
 mod api;
 mod loader;
+mod queue;
 mod auth;
 mod authguard;
 mod bootlog;
@@ -102,6 +103,7 @@ struct Player {
     xfade_ms: u32,               // 0 = off
     xfade_smart: bool,
     end_time: Option<u64>,        // Lavalink endTime (ms)
+    queue: queue::Queue,
     // TrackStuckEvent detection
     last_pos: u64,
     last_move: Instant,
@@ -221,6 +223,8 @@ async fn main() {
         .route("/v4/sessions/:sid", patch(patch_session))
         .route("/v4/sessions/:sid/players", get(list_players))
         .route("/v4/sessions/:sid/players/:gid", get(get_player).patch(update_player).delete(delete_player))
+        .route("/v4/sessions/:sid/players/:gid/queue", get(queue::get).post(queue::add).patch(queue::patch).delete(queue::clear))
+        .route("/v4/sessions/:sid/players/:gid/queue/:item", axum::routing::delete(queue_remove).post(queue::action))
         .route("/hifi/tiers", get(hifi_tiers))
         .route("/hifi/stream", get(hifi_stream))
         .route("/antutu/start", axum::routing::post(antutu_start))
@@ -387,7 +391,7 @@ fn new_player(sess: &Arc<Session>, gid: u64) -> Player {
         chain: Arc::new(Mutex::new(FilterChain::new(48000))), ctl: None, track: None, volume: 100, paused: false,
         filters: json!({}), vtx,
         next_track: None, next_manual: false, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart(),
-        end_time: None, last_pos: 0, last_move: Instant::now(), stuck_sent: false }
+        end_time: None, queue: Default::default(), last_pos: 0, last_move: Instant::now(), stuck_sent: false }
 }
 
 /// voice-thread events -> Lavalink WebSocket events
@@ -397,16 +401,24 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
             match ev {
                 VoiceEvent::Connected => {}
                 VoiceEvent::TrackEnded { error } => {
-                    let track = { let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner()); ps.get_mut(&gid).and_then(|p| { p.ctl = None; p.next_track = None; p.next_manual = false; p.track.take() }) };
-                    if let Some(t) = track {
-                        let reason = if error.is_some() { "loadFailed" } else { "finished" };
-                        if let Some(e) = &error {
-                            // without this line nothing in the server log explains why a track failed
-                            tracing::warn!("guild {gid}: track failed: \"{}\": {e}", t["info"]["title"].as_str().unwrap_or("?"));
-                            emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
-                                "exception":{"message":e,"severity":"common","cause":e}}));
-                        }
-                        emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":t,"reason":reason}));
+                    let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(p) = ps.get_mut(&gid) else { continue };
+                    queue::disarm(p);
+                    p.ctl = None;
+                    p.next_track = None;
+                    p.next_manual = false;
+                    let Some(t) = p.track.take() else { continue };
+                    let reason = if error.is_some() { "loadFailed" } else { "finished" };
+                    if let Some(e) = &error {
+                        // without this line nothing in the server log explains why a track failed
+                        tracing::warn!("guild {gid}: track failed: \"{}\": {e}", t["info"]["title"].as_str().unwrap_or("?"));
+                        emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
+                            "exception":{"message":e,"severity":"common","cause":e}}));
+                    }
+                    emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":t,"reason":reason}));
+                    // only players that use the server queue get auto-advance and QueueEndEvent
+                    if !p.queue.items.is_empty() || p.queue.repeat != queue::Repeat::Off || !p.queue.history.is_empty() {
+                        queue::advance(p, &sess, t, error.is_some());
                     }
                 }
                 VoiceEvent::Closed { code, reason } => {
@@ -418,12 +430,14 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
 }
 
 fn stop_track(p: &mut Player, sess: &Session, reason: &str) {
+    queue::disarm(p);
     if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
     *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
     p.next_track = None;
     p.next_manual = false;
     p.end_time = None;
     if let Some(t) = p.track.take() {
+        if reason != "cleanup" { p.queue.remember(t.clone()); }
         emit(sess, json!({"op":"event","type":"TrackEndEvent","guildId":p.gid.to_string(),"track":t,"reason":reason}));
     }
 }
@@ -532,7 +546,8 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
         if let Some((ms, smart)) = xfade::parse(c) { p.xfade_ms = ms; p.xfade_smart = smart; xfade::apply(p); }
     }
 
-    // 3) track
+    // 3) track (the prepared queue item steps aside while the request changes things)
+    if body.get("track").is_some() || body.get("nextTrack").is_some() { queue::disarm(p); }
     let mut started = false;
     if let Some(t) = body.get("track") {
         let user_data = t.get("userData").cloned().unwrap_or(json!({}));
@@ -570,6 +585,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     }
     // 3b) queue / clear the track that follows the current one (after `track`, which clears the queue)
     if body.get("nextTrack").is_some() { xfade::queue_next(p, &sess, &body["nextTrack"]); }
+    queue::arm(p, &sess);
     // 3c) endTime (null clears it)
     if let Some(e) = body.get("endTime") {
         p.end_time = e.as_u64();
@@ -655,6 +671,13 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
         ("load_timeouts_total", "counter", Some(loader::TIMEOUTS.load(Relaxed))),
     ];
     rows.iter().map(|(n, kind, v)| format!("# TYPE anyawave_{n} {kind}\nanyawave_{n} {}\n", v.unwrap_or(0))).collect()
+}
+
+async fn queue_remove(st: State<Arc<App>>, h: HeaderMap, Path((sid, gid, item)): Path<(String, String, String)>) -> (StatusCode, Json<Value>) {
+    match item.parse::<usize>() {
+        Ok(i) => queue::remove(st, h, Path((sid, gid, i))).await,
+        Err(_) => (StatusCode::BAD_REQUEST, Json(json!({"error":"index must be a number"}))),
+    }
 }
 
 // ------------------------------------------------------------------ remote plugins (aw-plugin/1)

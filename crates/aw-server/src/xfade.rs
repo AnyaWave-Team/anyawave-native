@@ -108,14 +108,18 @@ fn make_cb(sess: &Arc<Session>, gid: String) -> HandoffCb {
                 let old = p.track.take();
                 p.track = p.next_track.take();
                 p.next_manual = false;
+                let from = p.queue.armed.take();
                 if let Some(t) = old {
+                    p.queue.retire(t.clone(), from);
                     emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":t,"reason":reason}));
                 }
                 if let Some(t) = p.track.clone() {
                     emit(&sess, json!({"op":"event","type":"TrackStartEvent","guildId":gid,"track":t}));
                 }
+                crate::queue::arm(p, &sess);
             }
             Handoff::Failed(msg) => {
+                let was_queued = p.queue.armed.take().is_some();
                 let manual = p.next_manual;
                 p.next_manual = false;
                 if let Some(t) = p.next_track.take() {
@@ -126,6 +130,8 @@ fn make_cb(sess: &Arc<Session>, gid: String) -> HandoffCb {
                         emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":t,"reason":"loadFailed"}));
                     }
                 }
+                // the broken item is gone; prepare the one after it
+                if was_queued { crate::queue::arm(p, &sess); }
             }
         }
     })
