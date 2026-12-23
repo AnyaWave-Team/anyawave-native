@@ -170,7 +170,7 @@ pub async fn add(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Id
     if get_session(&app, &sid).is_none() { return fail(StatusCode::NOT_FOUND, "session not found"); }
     let mut tracks = Vec::new();
     for t in body["tracks"].as_array().into_iter().flatten() {
-        let Some(info) = t["encoded"].as_str().and_then(crate::api::decode_info) else { return fail(StatusCode::BAD_REQUEST, "invalid encoded track") };
+        let Some(info) = t["encoded"].as_str().and_then(crate::codec::decode) else { return fail(StatusCode::BAD_REQUEST, "invalid encoded track") };
         tracks.push(make_track(info, t.get("userData").cloned().unwrap_or(json!({}))));
     }
     let ids: Vec<String> = body["identifiers"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();

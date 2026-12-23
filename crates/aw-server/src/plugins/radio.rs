@@ -361,13 +361,12 @@ impl Plugin for Radio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine};
 
     const UUID: &str = "960e57c5-0601-11e8-ae97-52543be04c81";
 
     fn info_of(track: &Value) -> Value {
-        let raw = STANDARD.decode(track["encoded"].as_str().unwrap()).unwrap();
-        serde_json::from_slice(&raw).unwrap()
+        let raw = track["encoded"].as_str().unwrap();
+        crate::codec::decode(raw).unwrap()
     }
 
     fn station_json() -> Value {

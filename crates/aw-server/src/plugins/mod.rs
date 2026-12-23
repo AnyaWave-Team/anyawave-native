@@ -32,7 +32,6 @@
 //!           AW_PLUGIN_MAX_PARALLEL=16 (loads running at the same time; more get "busy"; 0 = no limit)
 //! Plugin code must never panic: the release build uses panic = "abort", so a panic would stop the whole server.
 use crate::bootlog;
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -324,9 +323,7 @@ pub fn play_url(info: &Value) -> String {
 
 /// Same, from a track object that has `encoded` (the hidden part only lives inside `encoded`).
 pub fn play_url_of_track(track: &Value) -> String {
-    let info = track["encoded"].as_str()
-        .and_then(|e| B64.decode(e.as_bytes()).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let info = track["encoded"].as_str().and_then(crate::codec::decode);
     match info {
         Some(i) => play_url(&i),
         None => track["info"]["uri"].as_str().unwrap_or("").to_string(),

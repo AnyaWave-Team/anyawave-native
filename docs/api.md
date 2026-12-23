@@ -53,6 +53,10 @@ failed lookup answers `400` and the player stays as it was.
 ## Diagnostics (off by default)
 Set `AW_DEBUG_ENDPOINTS=1` to enable `/antutu/start|status|stop|report`, `/debug/probe?url=&secs=` and `/debug/sc?url=`.
 
-## Differences from Lavalink
-`encoded` is AnyaWave's own format (base64 of JSON), not Lavalink's binary track format. Pass it back unchanged;
-libraries that decode it on the client side will not understand it.
+## The `encoded` track
+Lavalink (lavaplayer) binary format, version 3. Tracks from plugins carry one extra source-specific text field
+(the real playable address) just before the position. Strings made by older AnyaWave versions (base64 of JSON)
+are still accepted and come back in the new format.
+
+Going back to an older server version: it cannot read the new strings, so queues a bot saved in between must be
+looked up again.

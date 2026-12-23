@@ -431,8 +431,8 @@ mod tests {
         let t = to_track("hello", &json!({"title":"Song","author":"A","lengthMs":1000,"audioUrl":"https://cdn.example/a.mp3"})).unwrap();
         assert_eq!(t["info"]["sourceName"], "hello");
         let enc = t["encoded"].as_str().unwrap();
-        let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, enc).unwrap();
-        let info: Value = serde_json::from_slice(&raw).unwrap();
+        let raw = enc;
+        let info: Value = crate::codec::decode(raw).unwrap();
         assert_eq!(info["aw"]["play"], "https://cdn.example/a.mp3");
         assert_eq!(info["aw"]["via"], "direct");
     }
@@ -441,14 +441,14 @@ mod tests {
     fn a_track_without_audio_url_is_matched_by_metadata() {
         let t = to_track("hello", &json!({"title":"Song","author":"A"})).unwrap();
         let enc = t["encoded"].as_str().unwrap();
-        let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, enc).unwrap();
-        let info: Value = serde_json::from_slice(&raw).unwrap();
+        let raw = enc;
+        let info: Value = crate::codec::decode(raw).unwrap();
         assert!(info["aw"]["play"].as_str().unwrap().starts_with(resolve::PREFIX));
         assert_eq!(info["aw"]["via"], "match");
         assert!(to_track("hello", &json!({"author":"A"})).is_none(), "a title is required");
         let bad = to_track("hello", &json!({"title":"S","audioUrl":"file:///etc/passwd"})).unwrap();
-        let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, bad["encoded"].as_str().unwrap()).unwrap();
-        let info: Value = serde_json::from_slice(&raw).unwrap();
+        let raw = bad["encoded"].as_str().unwrap();
+        let info: Value = crate::codec::decode(raw).unwrap();
         assert_eq!(info["aw"]["via"], "match", "only http(s) audio URLs are accepted");
     }
 

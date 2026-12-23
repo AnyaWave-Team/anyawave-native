@@ -187,11 +187,11 @@ impl Plugin for Deezer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine};
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 
     fn info_of(track: &Value) -> Value {
-        let raw = STANDARD.decode(track["encoded"].as_str().unwrap()).unwrap();
-        serde_json::from_slice(&raw).unwrap()
+        let raw = track["encoded"].as_str().unwrap();
+        crate::codec::decode(raw).unwrap()
     }
 
     fn sample() -> Value {

@@ -1,7 +1,6 @@
 //! Lavalink v4.2.x REST parity helpers: error body format, decodetracks, batch loadtracks,
 //! route planner stubs and node statistics.
 use axum::{body::Body, extract::{Query, Request}, http::{header, StatusCode}, middleware::Next, response::{IntoResponse, Response}, Json};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex, time::Instant};
 
@@ -31,18 +30,12 @@ pub async fn error_format(req: Request, next: Next) -> Response {
     Response::from_parts(parts, Body::from(out.to_string()))
 }
 
-pub fn decode_info(encoded: &str) -> Option<Value> {
-    B64.decode(encoded.as_bytes()).ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .filter(|v| v.is_object() && v["uri"].is_string())
-}
-
 /// POST /v4/decodetracks  ["<encoded>", ...]
 pub async fn decode_tracks(Json(list): Json<Vec<String>>) -> Response {
     if list.len() > MAX_DECODE { return (StatusCode::BAD_REQUEST, format!("at most {MAX_DECODE} tracks per request")).into_response(); }
     let mut out = Vec::with_capacity(list.len());
     for (i, enc) in list.iter().enumerate() {
-        match decode_info(enc) {
+        match crate::codec::decode(enc) {
             Some(info) => out.push(crate::make_track(info, json!({}))),
             None => return (StatusCode::BAD_REQUEST, format!("invalid encoded track at index {i}")).into_response(),
         }
@@ -102,15 +95,4 @@ pub fn cpu() -> Value {
         None => { *last = Some((Instant::now(), ticks, 0.0)); 0.0 }
     };
     json!({"cores": cores, "systemLoad": (load1 / cores as f64).clamp(0.0, 1.0), "lavalinkLoad": load})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn decode_rejects_garbage() {
-        assert!(decode_info("!!!").is_none());
-        assert!(decode_info(&B64.encode("5")).is_none());
-        assert!(decode_info(&B64.encode(r#"{"uri":"https://a.example/x.mp3"}"#)).is_some());
-    }
 }

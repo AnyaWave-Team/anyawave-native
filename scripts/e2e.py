@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end API check. Run from the repo root after `cargo build -p aw-server`.
 Needs: ffmpeg and `pip install websockets`."""
-import asyncio, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import asyncio, base64, io, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
 import websockets
 
 B='http://127.0.0.1:2399'; PW='test-password-123456789'; MP3='http://127.0.0.1:8765/a.mp3'
@@ -20,6 +20,19 @@ def check(name,ok,detail=''):
     print(('ok   ' if ok else 'FAIL ')+name)
     if not ok: sys.exit(f'{name}: {detail}')
 
+DOCS='QAAAjQIAJVJpY2sgQXN0bGV5IC0gTmV2ZXIgR29ubmEgR2l2ZSBZb3UgVXAADlJpY2tBc3RsZXlWRVZPAAAAAAADPCAAC2RRdzR3OVdnWGNRAAEAK2h0dHBzOi8vd3d3LnlvdXR1YmUuY29tL3dhdGNoP3Y9ZFF3NHc5V2dYY1EAB3lvdXR1YmUAAAAAAAAAAA=='
+
+def read_track(encoded):
+    """independent reader of the lavaplayer format (DefaultAudioPlayerManager.decodeTrack)"""
+    d=io.BytesIO(base64.b64decode(encoded)); num=lambda n:int.from_bytes(d.read(n),'big'); text=lambda:d.read(num(2)).decode()
+    head=num(4); assert head>>30==1 and head&0x3fffffff==len(d.getvalue())-4
+    v=num(1); t={'title':text(),'author':text(),'length':num(8),'identifier':text(),'isStream':bool(num(1))}
+    t['uri']=text() if num(1) else None
+    if v>=3:
+        t['artworkUrl']=text() if num(1) else None; t['isrc']=text() if num(1) else None
+    t['sourceName']=text(); t['position']=num(8); assert d.read()==b''
+    return t
+
 async def conn(extra={}):
     w=await websockets.connect('ws://127.0.0.1:2399/v4/websocket',
         additional_headers={'Authorization':PW,'User-Id':'1','Client-Name':'e2e/1',**extra})
@@ -35,6 +48,10 @@ async def main():
     s,l=call('GET','/v4/loadtracks?identifier='+MP3); check('load',l['loadType']=='track',l); enc=l['data']['encoded']
     s,l2=call('GET','/v4/loadtracks?identifier='+MP3); check('load cached',l2==l,l2)
     s,b=call('POST','/v4/loadtracks',[MP3,'nothing']); check('batch',[x['loadType'] for x in b]==['track','empty'],b)
+    t=read_track(enc); check('encoded is the Lavalink format',all(t[k]==l['data']['info'][k] for k in t),(t,l['data']['info']))
+    s,x=call('POST','/v4/decodetracks',[DOCS]); check('decodes a Lavalink-made track',s==200 and x[0]['info']['identifier']=='dQw4w9WgXcQ',(s,x))
+    old=base64.b64encode(json.dumps(l['data']['info']).encode()).decode()
+    s,x=call('POST','/v4/decodetracks',[old]); check('old encoded strings still work',s==200 and x[0]['encoded']==enc,(s,x))
     s,d=call('POST','/v4/decodetracks',[enc,enc]); check('decodetracks',s==200 and len(d)==2,d)
     s,e=call('POST','/v4/decodetracks',['zzz']); check('error format',s==400 and e['path']=='/v4/decodetracks',e)
     s,_=call('GET','/v4/routeplanner/status'); check('routeplanner',s==204,s)

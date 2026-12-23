@@ -8,9 +8,8 @@
 //!
 //! Events (TrackEndEvent / TrackStartEvent) are sent when the producer hands over to the next track.
 //! The producer runs ~1 s ahead of what is audible (ring buffer), so the events can be early by about that much.
-use super::{emit, make_track, Player, Session, B64};
+use super::{emit, make_track, Player, Session};
 use aw_engine::producer::{Handoff, HandoffCb, Input, NextTrack};
-use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -75,8 +74,7 @@ pub fn try_crossfade(p: &mut Player, track: &Value, start_ms: i64) -> bool {
 pub fn queue_next(p: &mut Player, sess: &Session, v: &Value) {
     if p.next_manual { return; } // a skip is in flight; do not disturb it
     let info = v.get("encoded").and_then(|e| e.as_str())
-        .and_then(|enc| B64.decode(enc.as_bytes()).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        .and_then(crate::codec::decode);
     match info {
         Some(info) => {
             let tv = make_track(info, v.get("userData").cloned().unwrap_or(json!({})));

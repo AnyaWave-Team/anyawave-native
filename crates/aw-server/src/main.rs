@@ -26,7 +26,6 @@ use aw_voice::{
     connection::{connect, VoiceHandle, VoiceParams},
     sender::{Active, PlayerSlot, VoiceEvent},
 };
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -42,6 +41,7 @@ mod queue;
 mod auth;
 mod authguard;
 mod bootlog;
+mod codec;
 mod filters;
 mod plugins;
 mod xfade;
@@ -307,7 +307,7 @@ fn make_track(info: Value, user_data: Value) -> Value {
     let mut shown = info.clone();
     let aw = shown.as_object_mut().and_then(|o| o.remove("aw"));
     let plugin_info = match &aw { Some(a) => json!({"source": a["src"], "audioFrom": a["via"]}), None => json!({}) };
-    json!({"encoded": B64.encode(info.to_string()), "info": shown, "pluginInfo": plugin_info, "userData": user_data})
+    json!({"encoded": codec::encode(&info), "info": shown, "pluginInfo": plugin_info, "userData": user_data})
 }
 
 fn sc_info(t: &aw_engine::sources::soundcloud::ScTrack) -> Value {
@@ -353,7 +353,7 @@ async fn load_tracks(Query(q): Query<HashMap<String, String>>) -> (StatusCode, J
 async fn decode_track(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
     if !authed(&app, &h) { return unauthorized(); }
     let enc = q.get("encodedTrack").cloned().unwrap_or_default();
-    match api::decode_info(&enc) {
+    match codec::decode(&enc) {
         Some(info) => (StatusCode::OK, Json(make_track(info, json!({})))),
         None => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid encodedTrack"}))),
     }
@@ -547,7 +547,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     let bad = |m: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": m})));
     if let Some(t) = body.get("track") {
         if t.get("encoded").is_some() && t.get("identifier").is_some() { return bad("cannot specify both encoded and identifier"); }
-        if let Some(Value::String(e)) = t.get("encoded") { if api::decode_info(e).is_none() { return bad("invalid track.encoded"); } }
+        if let Some(Value::String(e)) = t.get("encoded") { if codec::decode(e).is_none() { return bad("invalid track.encoded"); } }
     }
     if body["volume"].as_u64().is_some_and(|v| v > 1000) || body["volume"].as_i64().is_some_and(|v| v < 0) { return bad("volume must be 0 to 1000"); }
     if body["position"].as_i64().is_some_and(|v| v < 0) { return bad("position must not be negative"); }
@@ -614,7 +614,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
             Some(Value::Null) => stop_track(p, &sess, "stopped"),
             Some(Value::String(enc)) => {
                 if !(no_replace && p.track.is_some()) {
-                    match B64.decode(enc.as_bytes()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+                    match codec::decode(enc) {
                         Some(info) => {
                             let url = plugins::play_url(&info);
                             let tv = make_track(info, user_data);
