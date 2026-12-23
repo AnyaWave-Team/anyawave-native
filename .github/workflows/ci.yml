@@ -13,8 +13,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: System packages (C/C++ compiler and cmake for libopus and cpp/dsp.cpp)
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config
+      # libopus-dev is required: without it audiopus_sys builds its own old copy of libopus, which CMake 4 (ubuntu-latest) refuses.
+      - name: System packages (C/C++ compiler, libopus)
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libopus-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Compile everything, tests included

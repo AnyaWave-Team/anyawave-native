@@ -1,4 +1,5 @@
-//! Audio sources: plain HTTP(S) (seekable via Range requests) and SoundCloud (search / resolve / stream).
+//! Audio sources: plain HTTP(S) (seekable via Range requests), live radio streams (`<url>#aw-live`: endless, reconnects,
+//! also reads SHOUTcast 1 "ICY 200 OK" answers) and SoundCloud (search / resolve / stream).
 //! Plugins can register ONE URL resolver (see `set_url_resolver`): it may rewrite a special URL into a playable one
 //! right before it is opened (used to match Spotify / YouTube / Apple Music metadata to a SoundCloud track).
 pub mod fmp4;
@@ -19,6 +20,10 @@ pub fn set_url_resolver(f: UrlResolver) {
     let _ = RESOLVER.set(f);
 }
 
+/// A resolver (plugin) marks a radio station's stream address with this suffix: the engine then opens it as a live
+/// stream. The suffix is a URL fragment, so it is never sent to the server.
+pub const LIVE_MARK: &str = "#aw-live";
+
 fn ext_of_url(u: &str) -> Option<String> {
     let path = u.split('?').next().unwrap_or(u);
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
@@ -33,6 +38,9 @@ pub fn open_url(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), Strin
         Some(Err(e)) => return Err(e),
         None => u,
     };
+    if let Some(base) = u.strip_suffix(LIVE_MARK) {
+        return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base)));
+    }
     let agent = soundcloud::agent();
     if soundcloud::is_soundcloud(u) {
         match soundcloud::stream_for_permalink(&agent, u)? {
@@ -42,5 +50,31 @@ pub fn open_url(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), Strin
         }
     } else {
         Ok((Box::new(http::HttpSource::open(agent, u)?), ext_of_url(u)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// a radio address must reach `LiveSource`: only that one understands the SHOUTcast 1 "ICY 200 OK" answer
+    #[test]
+    fn a_live_marked_url_is_opened_as_a_live_stream() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = l.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(b"ICY 200 OK\r\nContent-Type: audio/mpeg\r\n\r\nABCDEFGH");
+            }
+        });
+        let (mut src, ext) = open_url(&format!("http://127.0.0.1:{port}/jazz.mp3{LIVE_MARK}")).map_err(|e| panic!("{e}")).unwrap();
+        assert_eq!(ext.as_deref(), Some("mp3"));
+        assert!(!src.is_seekable());
+        assert_eq!(src.byte_len(), None);
+        let mut buf = [0u8; 8];
+        src.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ABCDEFGH");
     }
 }

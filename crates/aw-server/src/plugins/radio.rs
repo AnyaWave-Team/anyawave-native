@@ -31,8 +31,8 @@ pub struct Radio;
 const SRC: &str = "radio";
 /// hidden play URL of a station: aw-radio:<station uuid>
 pub const PREFIX: &str = "aw-radio:";
-/// the engine opens an address that ends with this as an endless live stream (aw_engine::sources::LIVE_MARK)
-const LIVE_MARK: &str = "#aw-live";
+/// the engine opens an address that ends with this as an endless live stream
+use aw_engine::sources::LIVE_MARK;
 const UA: &str = "AnyaWave/1.0";
 const SEARCH_PREFIXES: [&str; 2] = ["radiosearch:", "rbsearch:"];
 const SERVER_LIST_URL: &str = "https://all.api.radio-browser.info/json/servers";
