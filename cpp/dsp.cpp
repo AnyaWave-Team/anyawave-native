@@ -104,7 +104,7 @@ struct Params {
     double rvRoom = 0.5, rvDamp = 0.5, rvWet = 0, rvDry = 1.0, rvWidth = 1.0;
     bool cOn = false; double cThr = -18, cRatio = 3, cAtk = 10, cRel = 120, cMake = 0, cKnee = 6;
     int limOn = -1;                                // -1 auto (on whenever any filter is active), 0 off, 1 on
-    double limCeil = -0.3, limRel = 80;
+    double limCeil = -1.0, limRel = 80;          // -1 dB: headroom for Opus overshoot
     double tsSpeed = 1, tsPitch = 1, tsRate = 1;
 };
 
@@ -263,6 +263,36 @@ struct TimeScale {
     }
 };
 
+// ----------------------------------------------------------------------------- look-ahead peak limiter
+// The gain starts falling 5 ms BEFORE a peak arrives and moves smoothly, so it does not bend the waveform
+// of bass notes the way an instant-attack limiter does. Output is delayed by the same 5 ms.
+struct Limiter {
+    size_t n = 0, pos = 0, head = 0, count = 0; uint64_t t = 0;
+    std::vector<float> dl, dr;                            // delayed audio
+    std::vector<double> avg; double sum = 0, held = 1.0;  // moving average = smooth attack
+    std::vector<std::pair<uint64_t, double>> q;           // sliding-window minimum (ring)
+    void init(size_t len) { n = std::max<size_t>(len, 1); dl.resize(n); dr.resize(n); avg.resize(n); q.resize(n + 2); clear(); }
+    void clear() {
+        std::fill(dl.begin(), dl.end(), 0.f); std::fill(dr.begin(), dr.end(), 0.f); std::fill(avg.begin(), avg.end(), 1.0);
+        sum = (double)n; held = 1.0; pos = head = count = 0; t = 0;
+    }
+    inline void run(double& l, double& r, double ceil, double rel) {
+        const double pk = std::max(std::fabs(l), std::fabs(r)), need = pk > ceil ? ceil / pk : 1.0;
+        const size_t cap = q.size();
+        while (count && q[(head + count - 1) % cap].second >= need) count--;
+        q[(head + count) % cap] = {t, need}; count++;
+        while (q[head].first + n < t) { head = (head + 1) % cap; count--; }
+        const double low = q[head].second;
+        held = std::min(low, 1.0 - (1.0 - held) * rel);
+        sum += held - avg[pos]; avg[pos] = held;
+        const double g = std::min(1.0, sum / (double)n);
+        const double ol = dl[pos], orr = dr[pos]; dl[pos] = (float)l; dr[pos] = (float)r;
+        if (++pos >= n) pos = 0;
+        t++;
+        l = ol * g; r = orr * g;
+    }
+};
+
 // ----------------------------------------------------------------------------- the chain
 struct Dsp {
     double sr;
@@ -273,7 +303,8 @@ struct Dsp {
     Biquad kbp;
     bool kOn = false, lpOn = false, vibOn = false, tremOn = false, rotOn = false, echoOn = false, rvOn = false, cOn = false, mixOn = false, tsOn = false, active = false, limOn = false;
     double vTarget = 1.0, vCur = 1.0, preamp = 1.0;
-    double limCeil = 0.97, limRelCoef = 0, limG = 1.0;
+    double limCeil = 0.89, limRelCoef = 0;
+    Limiter lim;
     double lpY[2] = {0, 0};
     double vibPh = 0, tremPh = 0, rotPh = 0;
     std::vector<float> vibBuf[2]; size_t vibIdx = 0;
@@ -372,7 +403,10 @@ struct Dsp {
         bool wasTs = tsOn; tsOn = ts.active(); if (wasTs && !tsOn) ts.reset();
         bool anyEffect = preamp != 1.0 || vTarget != 1.0 || mixOn || !act.empty() || kOn || lpOn || p.dOn || vibOn || tremOn || rotOn || echoOn || rvOn || cOn;
         active = anyEffect || tsOn;
+        bool wasLim = limOn;
         limOn = p.limOn == -1 ? anyEffect : p.limOn == 1;
+        if (limOn && lim.n == 0) lim.init((size_t)(sr * 0.005));
+        else if (limOn && !wasLim) lim.clear();
         limCeil = db2lin(std::min(p.limCeil, 0.0));
         limRelCoef = std::exp(-1.0 / (std::max(p.limRel, 1.0) * 0.001 * sr));
     }
@@ -381,7 +415,7 @@ struct Dsp {
         for (auto& b : bq) b.clear();
         kbp.clear(); lpY[0] = lpY[1] = 0; vibPh = tremPh = rotPh = 0;
         for (int c = 0; c < 2; c++) { std::fill(vibBuf[c].begin(), vibBuf[c].end(), 0.f); std::fill(echoBuf[c].begin(), echoBuf[c].end(), 0.f); }
-        rv.clear(); cEnv = 0; limG = 1.0; ts.reset(); vCur = vTarget;
+        rv.clear(); cEnv = 0; lim.clear(); ts.reset(); vCur = vTarget;
     }
 
     double tempo() const { return tsOn ? ts.Ts * ts.r : 1.0; }
@@ -535,11 +569,7 @@ struct Dsp {
             }
             vCur += (vTarget - vCur) * vk; if (std::fabs(vTarget - vCur) < 1e-6) vCur = vTarget;
             l *= vCur; r *= vCur;
-            if (limOn) {
-                double pk = std::max(std::fabs(l), std::fabs(r)), tg = pk > limCeil ? limCeil / pk : 1.0;
-                if (tg < limG) limG = tg; else limG = 1.0 - (1.0 - limG) * limRelCoef;
-                l *= limG; r *= limG;
-            }
+            if (limOn) lim.run(l, r, limCeil, limRelCoef);
             pcm[2 * i] = (float)clampv(l, -1.0, 1.0); pcm[2 * i + 1] = (float)clampv(r, -1.0, 1.0);
         }
     }
