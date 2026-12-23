@@ -35,6 +35,9 @@ fn collect(path: &std::path::Path, throttle: bool, want: usize) -> Vec<Vec<u8>> 
 
 #[test]
 fn same_packets_with_and_without_throttling() {
+    // This test drains the buffer ~20x faster than real time. On a slow machine adaptive quality would (correctly) see that
+    // as overload and lower the Opus complexity, which changes the packets. Only the burst refill is under test here.
+    std::env::set_var("AW_ADAPTIVE", "0");
     let path = std::env::temp_dir().join("aw_refill_burst.wav");
     wav(&path, 4);
     let bulk = collect(&path, false, 120);
