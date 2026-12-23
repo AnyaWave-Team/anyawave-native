@@ -227,12 +227,7 @@ async fn main() {
         .route("/v4/sessions/:sid/players/:gid/queue/:item", axum::routing::delete(queue_remove).post(queue::action))
         .route("/hifi/tiers", get(hifi_tiers))
         .route("/hifi/stream", get(hifi_stream))
-        .route("/antutu/start", axum::routing::post(antutu_start))
-        .route("/antutu/status", get(antutu_status))
-        .route("/antutu/stop", axum::routing::post(antutu_stop))
-        .route("/antutu/report", get(antutu_report))
-        .route("/debug/probe", get(debug_probe))
-        .route("/debug/sc", get(debug_sc))
+        .merge(diagnostics())
         .with_state(app.clone())
         // wrong passwords (any 401) are counted per address; too many -> 429 for a while
         .layer(axum::middleware::from_fn(authguard::login_guard))
@@ -374,6 +369,18 @@ async fn patch_session(State(app): State<Arc<App>>, h: HeaderMap, Path(sid): Pat
 }
 
 // ------------------------------------------------------------------ players
+/// the one track a load result stands for (a search: its first hit), as `encoded`
+fn playable(result: &Value) -> Result<Value, String> {
+    let track = match result["loadType"].as_str() {
+        Some("track") => &result["data"],
+        Some("search") => &result["data"][0],
+        Some("playlist") => return Err("identifier is a playlist: add it with the queue endpoint".into()),
+        Some("error") => return Err(result["data"]["message"].as_str().unwrap_or("loading failed").to_string()),
+        _ => return Err("nothing found for this identifier".into()),
+    };
+    match &track["encoded"] { Value::String(e) => Ok(Value::String(e.clone())), _ => Err("nothing found for this identifier".into()) }
+}
+
 fn player_json(p: &Player) -> Value {
     let (connected, ping) = p.voice.as_ref().map(|v| (v.connected.load(Relaxed), v.ping_ms.load(Relaxed))).unwrap_or((false, -1));
     let pos = p.ctl.as_ref().map(|c| c.played_ms.load(Relaxed)).unwrap_or(0);
@@ -509,6 +516,17 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     if body["volume"].as_u64().is_some_and(|v| v > 1000) || body["volume"].as_i64().is_some_and(|v| v < 0) { return bad("volume must be 0 to 1000"); }
     if body["position"].as_i64().is_some_and(|v| v < 0) { return bad("position must not be negative"); }
     if body["endTime"].as_i64().is_some_and(|v| v <= 0) { return bad("endTime must be positive"); }
+    // an identifier is looked up like /v4/loadtracks does (searches, service links) before it is played
+    if let Some(id) = body["track"]["identifier"].as_str().map(str::to_string) {
+        let keeps_current = no_replace && sess.players.lock().unwrap_or_else(|e| e.into_inner()).get(&gid).is_some_and(|p| p.track.is_some());
+        if !keeps_current {
+            let encoded = match playable(&loader::load(id).await) { Ok(e) => e, Err(m) => return bad(&m) };
+            if let Some(t) = body["track"].as_object_mut() {
+                t.remove("identifier");
+                t.insert("encoded".into(), encoded);
+            }
+        }
+    }
     let body = body;
 
     // optional cap (AW_MAX_PLAYERS): a full node refuses NEW players, existing ones keep working
@@ -803,6 +821,20 @@ async fn ws_loop(app: Arc<App>, uid: u64, wanted: Option<String>, mut s: WebSock
     detach_session(app, sess, erx);
 }
 
+// ------------------------------------------------------------------ diagnostics
+/// Benchmark and debug endpoints cost CPU and fetch arbitrary links: off unless AW_DEBUG_ENDPOINTS=1.
+fn diagnostics() -> Router<Arc<App>> {
+    if std::env::var("AW_DEBUG_ENDPOINTS").map(|v| v != "1").unwrap_or(true) { return Router::new(); }
+    bootlog::warn("Debug endpoints (AW_DEBUG_ENDPOINTS)", "on: /debug/* and /antutu/* are reachable with the password");
+    Router::new()
+        .route("/antutu/start", axum::routing::post(antutu_start))
+        .route("/antutu/status", get(antutu_status))
+        .route("/antutu/stop", axum::routing::post(antutu_stop))
+        .route("/antutu/report", get(antutu_report))
+        .route("/debug/probe", get(debug_probe))
+        .route("/debug/sc", get(debug_sc))
+}
+
 // ------------------------------------------------------------------ shutdown, player limit, memory
 fn count_players(app: &App) -> usize {
     let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
@@ -871,11 +903,18 @@ async fn antutu_report(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode
 }
 
 fn bad_key() -> (StatusCode, Json<Value>) {
-    (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized: add &key=<password>"})))
+    (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized: send the password in the Authorization header (or &key=<password>)"})))
 }
 
-async fn debug_probe(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
-    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) { return bad_key(); }
+/// For endpoints that are also opened by plain audio players: the Authorization header (preferred, stays out of
+/// proxy logs) or, when there is no header, `?key=`.
+fn key_ok(app: &App, h: &HeaderMap, q: &HashMap<String, String>) -> bool {
+    if h.contains_key("authorization") { return authed(app, h); }
+    app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or(""))
+}
+
+async fn debug_probe(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    if !key_ok(&app, &h, &q) { return bad_key(); }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error":"missing &url="}))) };
     let secs: u64 = q.get("secs").and_then(|s| s.parse().ok()).unwrap_or(10).clamp(1, 60);
     (StatusCode::OK, Json(tokio::task::spawn_blocking(move || probe(url, secs)).await.unwrap_or_else(|e| json!({"error": e.to_string()}))))
@@ -924,10 +963,8 @@ async fn hifi_tiers() -> Json<Value> {
 
 /// GET /hifi/stream?key=<password>&url=<audio url>&tier=efficient|high|lossless|hires
 ///                 [&format=flac|alac|wav] [&t=<start seconds>] [&filters=<url-encoded filters JSON>]
-async fn hifi_stream(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
-    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) {
-        return (StatusCode::UNAUTHORIZED, "add &key=<password>").into_response();
-    }
+async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !key_ok(&app, &h, &q) { return bad_key().into_response(); }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, "missing &url=").into_response() };
     let tier = match q.get("tier").map(|s| s.as_str()).unwrap_or("lossless") {
         "efficient" => Tier::Efficient, "high" => Tier::High, "lossless" => Tier::Lossless, "hires" => Tier::HiRes,
@@ -982,8 +1019,8 @@ async fn hifi_stream(State(app): State<Arc<App>>, Query(q): Query<HashMap<String
 
 // ------------------------------------------------------------------ SoundCloud diagnostics
 /// GET /debug/sc?key=<password>&url=<soundcloud link>  -> which step works / fails
-async fn debug_sc(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
-    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) { return bad_key(); }
+async fn debug_sc(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    if !key_ok(&app, &h, &q) { return bad_key(); }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing &url="}))) };
     (StatusCode::OK, Json(tokio::task::spawn_blocking(move || aw_engine::sources::soundcloud::diagnose(&url)).await
         .unwrap_or_else(|e| json!({"error": e.to_string()}))))

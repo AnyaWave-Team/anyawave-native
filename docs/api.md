@@ -1,0 +1,55 @@
+# AnyaWave HTTP API
+
+Lavalink v4 style REST + WebSocket, plus AnyaWave extras (marked **extra**).
+
+## Login
+Send the server password in the `Authorization` header. Only `/version`, `/health` and `/hifi/tiers` need none.
+`/hifi/stream` and `/debug/*` also accept `?key=<password>` for players that can only open a URL. A URL can end up
+in proxy logs and browser history, so use the header whenever you can.
+
+Too many wrong passwords from one address: `429` with `Retry-After`.
+
+## Errors
+Every 4xx / 5xx answer (except answers passed through from remote plugins):
+`{"timestamp", "status", "error", "message", "path"}`
+
+## Endpoints
+| Method and path | What it does |
+|---|---|
+| `GET /version`, `GET /health` | version text, `ok` |
+| `GET /v4/info`, `GET /v4/stats`, `GET /metrics` | node information, statistics, Prometheus text |
+| `GET /v4/websocket` | events. Headers: `Authorization`, `User-Id`, `Client-Name`, `Session-Id` (to resume) |
+| `PATCH /v4/sessions/{sid}` | `{resuming, timeout}` |
+| `GET /v4/sessions/{sid}/players` | all players of a session |
+| `GET`, `PATCH`, `DELETE /v4/sessions/{sid}/players/{guildId}` | one player (below) |
+| `GET /v4/loadtracks?identifier=` | look up a link or search |
+| `POST /v4/loadtracks` **extra** | `["id", ...]`, 1 to 50, answers in the same order |
+| `GET /v4/decodetrack?encodedTrack=`, `POST /v4/decodetracks` | decode `encoded` (at most 1000) |
+| `GET /v4/filters` **extra** | every filter the server understands |
+| `GET /v4/routeplanner/status`, `POST /v4/routeplanner/free/...` | there is no route planner |
+| `/v4/plugins/{name}/...` | forwarded to a remote plugin |
+| `GET /hifi/tiers`, `GET /hifi/stream?url=&tier=&format=&t=&filters=` **extra** | audio over HTTP (needs ffmpeg) |
+
+## Player update (`PATCH .../players/{guildId}`)
+`track {encoded | identifier, userData}`, `position`, `endTime`, `volume` (0 to 1000), `paused`, `filters`,
+`voice {token, endpoint, sessionId, channelId}`, and **extra**: `crossfade {durationMs, mode}`, `nextTrack {encoded}`.
+`?noReplace=true` leaves a playing track alone.
+
+`identifier` is looked up like `/v4/loadtracks`: a search plays its first hit; a playlist, nothing found or a
+failed lookup answers `400` and the player stays as it was.
+
+## Queue **extra** (`.../players/{guildId}/queue`)
+| Request | Body |
+|---|---|
+| `GET` | returns `{tracks, history, repeat}` |
+| `POST` | `{"identifiers": [...]}` or `{"tracks": [{"encoded", "userData"}]}`, optional `position` |
+| `PATCH` | `{"repeat": "off" \| "track" \| "queue"}` |
+| `DELETE`, `DELETE .../{index}` | clear, remove one |
+| `POST .../shuffle`, `/skip`, `/previous`, `/move` | move: `{"from": 0, "to": 3}` |
+
+## Diagnostics (off by default)
+Set `AW_DEBUG_ENDPOINTS=1` to enable `/antutu/start|status|stop|report`, `/debug/probe?url=&secs=` and `/debug/sc?url=`.
+
+## Differences from Lavalink
+`encoded` is AnyaWave's own format (base64 of JSON), not Lavalink's binary track format. Pass it back unchanged;
+libraries that decode it on the client side will not understand it.

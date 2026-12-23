@@ -8,7 +8,7 @@ B='http://127.0.0.1:2399'; PW='test-password-123456789'; MP3='http://127.0.0.1:8
 
 def call(m,p,body=None,auth=PW):
     r=urllib.request.Request(B+p,method=m,data=None if body is None else json.dumps(body).encode(),
-        headers={'Authorization':auth,'Content-Type':'application/json'})
+        headers={'Content-Type':'application/json',**({} if auth is None else {'Authorization':auth})})
     try:
         with urllib.request.urlopen(r,timeout=20) as x: t=x.read().decode(); s=x.status
     except urllib.error.HTTPError as e: t=e.read().decode(); s=e.code
@@ -65,6 +65,18 @@ async def main():
     check('session expires',call('GET',P)[0]==404)
     s,t=call('GET','/metrics'); check('metrics',s==200 and 'anyawave_load_cache_hits_total' in t,t)
     check('metrics needs password',call('GET','/metrics',auth='')[0]==401)
+    w,r=await conn(); P=f"/v4/sessions/{r['sessionId']}/players/6"
+    s,p=call('PATCH',P,{'track':{'identifier':MP3,'userData':{'b':1}}})
+    check('play by identifier is loaded first',s==200 and p['track']['userData']=={'b':1} and p['track']['encoded']==enc,p)
+    s,p=call('PATCH',P,{'track':{'identifier':'nothing'}}); check('unknown identifier rejected',s==400,(s,p))
+    check('unknown identifier keeps the track',call('GET',P)[1]['track']['encoded']==enc)
+    await w.close()
+    probe='/debug/probe?secs=1&url='+MP3
+    check('debug endpoints are off by default',call('GET',probe)[0]==404)
+    check('antutu is off by default',call('GET','/antutu/status')[0]==404)
+    s,h=call('GET','/hifi/stream',auth=PW); check('hifi accepts the Authorization header',s==400,(s,h))
+    s,h=call('GET','/hifi/stream?key='+PW,auth=None); check('hifi still accepts ?key=',s==400,(s,h))
+    check('hifi needs a password',call('GET','/hifi/stream?url=x',auth=None)[0]==401)
     for _ in range(8): s,_=call('GET','/v4/info',auth='wrong')
     check('brute force locked',s==429,s)
 
