@@ -105,25 +105,56 @@ fn video(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
     })
 }
 
+/// One entry of a playlist page in the layout YouTube uses now (`lockupViewModel`)
+fn lockup_item(v: &Value) -> Option<(String, String, String, u64)> {
+    if v["contentType"].as_str() != Some("LOCKUP_CONTENT_TYPE_VIDEO") { return None; }
+    let id = v["contentId"].as_str()?.to_string();
+    let meta = &v["metadata"]["lockupMetadataViewModel"];
+    let title = meta["title"]["content"].as_str()?.to_string();
+    // the length is one of the labels drawn on the thumbnail (live and upcoming videos have none)
+    let mut badges = Vec::new();
+    collect_key(&v["contentImage"], "thumbnailBadgeViewModel", &mut badges, 8);
+    let ms = badges.iter().filter_map(|b| b["text"].as_str()).map(clock_ms).find(|ms| *ms > 0)?;
+    // first row is the channel; view counts and dates carry an accessibility label or an icon
+    let part = &meta["metadata"]["contentMetadataViewModel"]["metadataRows"][0]["metadataParts"][0];
+    let author = match part["text"]["content"].as_str() {
+        Some(a) if part.get("accessibilityLabel").is_none() && part.get("leadingIcon").is_none() => a.to_string(),
+        _ => String::new(),
+    };
+    Some((id, title, author, ms))
+}
+
+/// the older layout (`playlistVideoRenderer`), still handled in case YouTube serves it
+fn renderer_item(v: &Value) -> Option<(String, String, String, u64)> {
+    let id = v["videoId"].as_str()?.to_string();
+    let title = text_of(&v["title"]);
+    let secs = v["lengthSeconds"].as_str()?.parse::<u64>().ok()?;
+    Some((id, title, text_of(&v["shortBylineText"]), secs * 1000))
+}
+
+fn playlist_items(data: &Value) -> Vec<Meta> {
+    let mut items = Vec::new();
+    collect_key(data, "lockupViewModel", &mut items, 100);
+    let mut found: Vec<_> = items.iter().filter_map(lockup_item).collect();
+    if found.is_empty() {
+        items.clear();
+        collect_key(data, "playlistVideoRenderer", &mut items, 100);
+        found = items.iter().filter_map(renderer_item).collect();
+    }
+    found.into_iter()
+        .filter(|(id, title, _, ms)| valid_id(id) && !title.is_empty() && *ms > 0)
+        .map(|(id, title, author, ms)| Meta {
+            uri: watch_url(&id), artwork: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
+            author: if author.is_empty() { "Unknown".into() } else { author },
+            identifier: id, title, length_ms: ms, isrc: None,
+        })
+        .collect()
+}
+
 fn playlist(list: &str) -> Result<Loaded, String> {
     let html = fetch_page(&format!("https://www.youtube.com/playlist?list={list}&hl=en"), "ytInitialData = ")?;
     let data = json_after(&html, "ytInitialData = ").ok_or("youtube: playlist page not readable (private list or layout changed)")?;
-    let mut items = Vec::new();
-    collect_key(&data, "playlistVideoRenderer", &mut items, 100);
-    let mut tracks: Vec<Value> = Vec::new();
-    for it in &items {
-        let Some(id) = it["videoId"].as_str() else { continue };
-        if !valid_id(id) { continue; }
-        let title = text_of(&it["title"]);
-        let secs = it["lengthSeconds"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        if title.is_empty() || secs == 0 { continue; }
-        let author = text_of(&it["shortBylineText"]);
-        tracks.push(meta_track("youtube", &Meta {
-            identifier: id.into(), title, author: if author.is_empty() { "Unknown".into() } else { author },
-            length_ms: secs * 1000, uri: watch_url(id),
-            artwork: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")), isrc: None,
-        }));
-    }
+    let tracks: Vec<Value> = playlist_items(&data).iter().map(|m| meta_track("youtube", m)).collect();
     if tracks.is_empty() { return Err("youtube: empty or unavailable playlist".into()); }
     let name = data["metadata"]["playlistMetadataRenderer"]["title"].as_str().unwrap_or("YouTube playlist").to_string();
     Ok(Loaded::Playlist { name, tracks })
@@ -238,5 +269,24 @@ mod tests {
     #[test]
     fn empty_search_is_empty_not_an_error() {
         assert!(matches!(search_with_fallback(""), Ok(Loaded::Empty)));
+    }
+
+    #[test]
+    fn playlist_pages_are_read_in_both_layouts() {
+        let lockup = |id: &str, length: &str, row: Value| json!({"lockupViewModel": {
+            "contentId": id, "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": length}}]}}]}},
+            "metadata": {"lockupMetadataViewModel": {"title": {"content": "Song"}, "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [row]}]}}}}}});
+        let new = json!({"contents": [lockup("abcde12345", "1:02:03", json!({"text":{"content":"Channel"}})),
+                                      lockup("abcde12346", "0:30", json!({"text":{"content":"2.6M"},"accessibilityLabel":"2.6 million views"})),
+                                      lockup("abcde12347", "LIVE", json!({"text":{"content":"Channel"}}))]});
+        let got = playlist_items(&new);
+        assert_eq!(got.len(), 2, "a live entry is left out");
+        assert_eq!((got[0].author.as_str(), got[0].length_ms), ("Channel", 3_723_000));
+        assert_eq!(got[1].author, "Unknown");
+        let old = json!({"playlistVideoRenderer": {"videoId": "abcde12345", "title": {"runs": [{"text": "Old"}]},
+                         "lengthSeconds": "90", "shortBylineText": {"simpleText": "Channel"}}});
+        let got = playlist_items(&old);
+        assert_eq!((got.len(), got[0].title.as_str(), got[0].length_ms), (1, "Old", 90_000));
     }
 }
