@@ -3,20 +3,101 @@
 //! AW_YOUTUBE_DIRECT_REST_SECS (default 7200); meanwhile, and whenever yt-dlp fails, the normal matching is used.
 //! A "not a bot" answer from YouTube starts a rest at once. The quota is kept in memory: a restart clears it. YouTube's terms do not allow this and it can get the
 //! server's address blocked.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
-    io::Read,
+    io::{Read, Write},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 const PREFIX: &str = "aw-youtube:";
+const COOKIES: &str = "AW_YOUTUBE_COOKIES";
+const COOKIES_FILE: &str = "AW_YOUTUBE_COOKIES_FILE";
+const MAX_COOKIE_BYTES: usize = 256 * 1024;
 const DEADLINE: Duration = Duration::from_secs(20);
 /// opening the same video again this soon is the same play (the engine retries a failed open)
 const SAME_PLAY: Duration = Duration::from_secs(60);
 const FORMAT: &str = "bestaudio[acodec=opus][protocol=https]/bestaudio[ext=m4a][protocol=https]";
 
-struct Config { limit: u32, rest: Duration, program: String }
+struct Config {
+    limit: u32,
+    rest: Duration,
+    program: String,
+    /// cookies.txt text; replaced by what yt-dlp writes back, because YouTube rotates cookies
+    cookies: Option<Mutex<String>>,
+    cookie_problem: Option<String>,
+}
+
+// ------------------------------------------------------------------ cookies
+/// Netscape cookies.txt -> only the YouTube / Google lines. Values are never put in a message.
+fn clean_cookies(text: &str) -> Result<String, String> {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut kept = 0;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        let entry = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if entry.starts_with('#') { continue; }
+        let fields: Vec<&str> = entry.split('\t').collect();
+        if fields.len() != 7 { continue; }
+        let domain = fields[0].trim_start_matches('.');
+        if ["youtube.com", "google.com"].iter().any(|d| domain == *d || domain.ends_with(&format!(".{d}"))) {
+            out.push_str(line);
+            out.push('\n');
+            kept += 1;
+        }
+    }
+    if kept == 0 { return Err("no YouTube cookies found: it must be a cookies.txt (Netscape format, tab separated)".into()); }
+    Ok(out)
+}
+
+/// the variable holds the file's text, or that text in base64 (safer: tabs and new lines survive every host)
+fn decode_cookies(value: &str) -> Result<String, String> {
+    if value.len() > MAX_COOKIE_BYTES { return Err("the cookies are larger than 256 KiB".into()); }
+    if value.contains('\t') { return clean_cookies(value); }
+    let packed: String = value.split_whitespace().collect();
+    let bytes = STANDARD.decode(packed).map_err(|_| "neither cookies.txt text nor base64".to_string())?;
+    clean_cookies(&String::from_utf8(bytes).map_err(|_| "the base64 does not hold text".to_string())?)
+}
+
+fn load_cookies() -> Result<Option<String>, String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    if let Some(v) = set(COOKIES) { return decode_cookies(&v).map(Some).map_err(|e| format!("{COOKIES}: {e}")); }
+    let Some(path) = set(COOKIES_FILE) else { return Ok(None) };
+    let mut text = String::new();
+    std::fs::File::open(path.trim()).and_then(|f| f.take(MAX_COOKIE_BYTES as u64).read_to_string(&mut text))
+        .map_err(|e| format!("{COOKIES_FILE}: cannot read ({e})"))?;
+    clean_cookies(&text).map(Some).map_err(|e| format!("{COOKIES_FILE}: {e}"))
+}
+
+/// a private copy for one yt-dlp run, removed when dropped
+struct CookieFile(PathBuf);
+impl CookieFile {
+    fn create(text: &str) -> Result<Self, String> {
+        let mut r = [0u8; 12];
+        getrandom::getrandom(&mut r).map_err(|e| format!("no random name for the cookie file ({e})"))?;
+        let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("aw-cookies-{name}.txt"));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+        let mut f = o.open(&path).map_err(|e| format!("cannot create the cookie file ({e})"))?;
+        let file = CookieFile(path);
+        f.write_all(text.as_bytes()).map_err(|e| format!("cannot write the cookie file ({e})"))?;
+        Ok(file)
+    }
+}
+impl Drop for CookieFile {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+}
+
+/// yt-dlp can quote a broken cookie line in its message: blank every cookie value before logging
+fn redact(message: &str, cookies: &str) -> String {
+    cookies.lines().filter_map(|l| l.split('\t').nth(6)).filter(|v| v.len() >= 6)
+        .fold(message.to_string(), |m, v| m.replace(v, "<cookie>"))
+}
 
 fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(default)
@@ -26,7 +107,13 @@ fn config() -> Option<&'static Config> {
     static CFG: OnceLock<Option<Config>> = OnceLock::new();
     CFG.get_or_init(|| {
         let on = std::env::var("AW_YOUTUBE_DIRECT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let (cookies, cookie_problem) = match load_cookies() {
+            Ok(c) => (c.map(Mutex::new), None),
+            Err(e) => (None, Some(e)),
+        };
         on.then(|| Config {
+            cookies,
+            cookie_problem,
             limit: number("AW_YOUTUBE_DIRECT_LIMIT", 3).min(1000) as u32,
             rest: Duration::from_secs(number("AW_YOUTUBE_DIRECT_REST_SECS", 7200).min(7 * 86400)),
             program: std::env::var("AW_YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
@@ -38,8 +125,11 @@ fn config() -> Option<&'static Config> {
 pub fn describe() -> Option<(bool, String)> {
     let c = config()?;
     let found = Command::new(&c.program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    Some(if found {
-        (true, format!("{} play(s), then {} s rest", c.limit, c.rest.as_secs()))
+    Some(if let Some(problem) = &c.cookie_problem {
+        (false, format!("{problem}; continuing without cookies"))
+    } else if found {
+        let with = if c.cookies.is_some() { "with cookies" } else { "no cookies" };
+        (true, format!("{} play(s), then {} s rest, {with}", c.limit, c.rest.as_secs()))
     } else {
         (false, format!("on, but \"{}\" cannot be run: matching is used instead", c.program))
     })
@@ -81,9 +171,17 @@ pub fn wrap(video_id: &str, matched: String) -> String {
 }
 
 /// ask yt-dlp for the address of the audio stream
-fn audio_url(program: &str, id: &str) -> Result<String, String> {
-    let mut child = Command::new(program)
-        .args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "-f", FORMAT, "--print", "urls", "--"])
+fn audio_url(c: &Config, id: &str) -> Result<String, String> {
+    let program = &c.program;
+    let held = || c.cookies.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    let text = held().map(|g| g.clone());
+    let file = match &text { Some(t) => Some(CookieFile::create(t)?), None => None };
+    let mut command = Command::new(program);
+    // the program gets the cookies as a file only, never through its environment
+    command.env_remove(COOKIES).env_remove(COOKIES_FILE)
+        .args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "-f", FORMAT, "--print", "urls"]);
+    if let Some(f) = &file { command.arg("--cookies").arg(&f.0); }
+    let mut child = command.arg("--")
         .arg(format!("https://www.youtube.com/watch?v={id}"))
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("cannot run {program}: {e}"))?;
@@ -108,9 +206,16 @@ fn audio_url(program: &str, id: &str) -> Result<String, String> {
         }
     };
     let out = out.join().unwrap_or_default();
+    // keep the cookies yt-dlp wrote back (not after a failure: that could replace good ones)
+    if status.success() {
+        if let Some(new) = file.as_ref().and_then(|f| std::fs::read_to_string(&f.0).ok()).and_then(|t| clean_cookies(&t).ok()) {
+            if let Some(mut g) = held() { *g = new; }
+        }
+    }
     if !status.success() {
         let err = err.join().unwrap_or_default();
-        return Err(err.lines().last().unwrap_or("yt-dlp failed").chars().take(200).collect());
+        let last = redact(err.lines().last().unwrap_or("yt-dlp failed"), text.as_deref().unwrap_or(""));
+        return Err(last.chars().take(200).collect());
     }
     out.lines().find(|l| l.starts_with("https://")).map(str::to_string).ok_or_else(|| "yt-dlp gave no address".into())
 }
@@ -128,7 +233,7 @@ fn direct(c: &Config, id: &str) -> Option<String> {
         tracing::info!("youtube direct: resting, using the matched audio for {id}");
         return None;
     }
-    match audio_url(&c.program, id) {
+    match audio_url(c, id) {
         Ok(url) => {
             tracing::info!("youtube direct: playing {id} from YouTube");
             lock(&LAST).push((id.to_string(), url.clone(), Instant::now()));
@@ -184,6 +289,34 @@ mod tests {
         q.pause(t, rest);
         assert!(!q.take(t + Duration::from_secs(9), 3, rest));
         assert!(q.take(t + rest, 3, rest));
+    }
+
+    #[test]
+    fn only_youtube_cookies_are_kept_in_text_or_base64() {
+        let line = |d: &str| format!("{d}\tTRUE\t/\tTRUE\t0\tSID\tsecretvalue");
+        let raw = format!("# Netscape HTTP Cookie File\r\n{}\r\n#HttpOnly_{}\n{}\n{}\n",
+            line(".youtube.com"), line(".google.com"), line(".bank.example"), line("evilyoutube.com"));
+        let got = decode_cookies(&raw).unwrap();
+        assert_eq!(got.lines().count(), 3);
+        assert!(got.contains("#HttpOnly_.google.com") && !got.contains("bank") && !got.contains("evil"));
+        assert_eq!(decode_cookies(&STANDARD.encode(&raw)).unwrap(), got);
+        for bad in ["", "SID=abc; HSID=def", "bm90IGNvb2tpZXM="] { assert!(decode_cookies(bad).is_err(), "{bad}"); }
+    }
+
+    #[test]
+    fn cookie_values_never_reach_the_log() {
+        let c = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsecretvalue\n";
+        assert_eq!(redact("bad line: secretvalue", c), "bad line: <cookie>");
+    }
+
+    #[test]
+    fn the_cookie_copy_is_private_and_removed() {
+        let f = CookieFile::create("x").unwrap();
+        let path = f.0.clone();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
+        drop(f);
+        assert!(!path.exists());
     }
 
     #[test]
