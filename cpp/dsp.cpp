@@ -152,7 +152,7 @@ struct TimeScale {
     std::vector<float> w;                    // WSOLA output waiting for the resampler
     double rpos = 0;
     // windowed-sinc resampler: `half` input frames on each side, kPhases sub-positions. Built by design() (control thread).
-    static constexpr int kPhases = 256;
+    static constexpr int kPhases = 64;   // linear interpolation between rows; more rows only cost RAM
     int half = 0; double designedR = 0;
     std::vector<float> fir;                  // (kPhases + 1) rows of 2 * half taps
 
@@ -163,7 +163,8 @@ struct TimeScale {
     }
     // cutoff follows the step: when r > 1 everything that would end up above Nyquist is removed first (no aliasing)
     void design() {
-        if (std::fabs(r - 1.0) <= 1e-3 || r == designedR) return;
+        if (std::fabs(r - 1.0) <= 1e-3) { if (designedR != 0) { std::vector<float>().swap(fir); designedR = 0; } return; }   // give the RAM back
+        if (r == designedR) return;
         designedR = r;
         half = (int)std::ceil(32 * std::max(1.0, r));
         const double fc = 0.92 * std::min(1.0, 1.0 / r), beta = 8.0, norm = bessel0(beta);
