@@ -122,6 +122,13 @@ fn client_id(a: &ureq::Agent, force: bool) -> Result<String, String> {
             if let Some((id, t)) = g.as_ref() { if t.elapsed() < Duration::from_secs(6 * 3600) { return Ok(id.clone()); } }
         }
     }
+    // many searches can start together: only one of them reads the site, the others use its answer
+    static FETCH: Mutex<()> = Mutex::new(());
+    let _one = FETCH.lock();
+    if let Ok(g) = CID.lock() {
+        let fresh = Duration::from_secs(if force { 30 } else { 6 * 3600 });
+        if let Some((id, t)) = g.as_ref() { if t.elapsed() < fresh { return Ok(id.clone()); } }
+    }
     let id = fetch_client_id(a)?;
     if let Ok(mut g) = CID.lock() { *g = Some((id.clone(), Instant::now())); }
     Ok(id)

@@ -7,7 +7,7 @@ use aw_engine::sources::soundcloud::{self as sc, ScTrack};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -26,6 +26,8 @@ const MIN_AUDIUS: i32 = 55;
 
 const AUDIUS_API: &str = "https://api.audius.co/v1";
 const AUDIUS_APP: &str = "AnyaWave";
+/// matches kept in memory (several long playlists fit)
+const CACHE_MAX: usize = 5000;
 
 /// AW_AUDIO_FALLBACK=off | none | 0 | false turns the Audius fallback off (default: on)
 fn fallback_enabled() -> bool {
@@ -95,7 +97,7 @@ fn resolve_core(u: &str) -> Option<Result<String, String>> {
         Ok(url) => {
             if let Ok(mut g) = CACHE.lock() {
                 let m = g.get_or_insert_with(HashMap::new);
-                if m.len() >= 500 { m.clear(); }
+                if m.len() >= CACHE_MAX { m.clear(); }
                 m.insert(rest.to_string(), url.clone());
             }
         }
@@ -111,6 +113,76 @@ fn resolve_core(u: &str) -> Option<Result<String, String>> {
         }
     }
     Some(r.map_err(|(m, _)| m))
+}
+
+// ------------------------------------------------------------------ matching ahead of time
+const PREFETCH_DEFAULT: usize = 16;
+const PREFETCH_MAX_WORKERS: usize = 32;
+const PREFETCH_QUEUE_MAX: usize = 1000;
+/// this many network errors in a row (rate limit, outage): drop the queue, tracks are matched when played
+const PREFETCH_GIVE_UP: usize = 5;
+
+struct Prefetch {
+    queue: VecDeque<String>,
+    workers: usize,
+    errors: usize,
+}
+
+static AHEAD: Mutex<Prefetch> = Mutex::new(Prefetch { queue: VecDeque::new(), workers: 0, errors: 0 });
+
+/// AW_PREFETCH = searches running at once (default 16, at most 32, 0 = match only when a track is played)
+fn prefetch_workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("AW_PREFETCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(PREFETCH_DEFAULT).min(PREFETCH_MAX_WORKERS))
+}
+
+/// Match these play URLs in the background so that playing them later needs no search. Never blocks.
+/// Other URLs, and tracks already matched or queued, are skipped.
+pub fn prefetch(urls: impl IntoIterator<Item = String>) {
+    let max = prefetch_workers();
+    if max == 0 { return; }
+    let wanted: Vec<String> = urls.into_iter().filter(|u| u.strip_prefix(PREFIX).is_some_and(|t| !known(t))).collect();
+    let Ok(mut p) = AHEAD.lock() else { return };
+    for u in wanted {
+        if p.queue.len() >= PREFETCH_QUEUE_MAX { break; }
+        if !p.queue.contains(&u) { p.queue.push_back(u); }
+    }
+    // the lock is held while spawning, so a new worker sees the finished count
+    for _ in p.workers..max.min(p.workers + p.queue.len()) {
+        if std::thread::Builder::new().name("aw-prefetch".to_string()).spawn(prefetch_worker).is_err() { break; }
+        p.workers += 1;
+    }
+}
+
+/// already matched, or recently found to have no match
+fn known(token: &str) -> bool {
+    CACHE.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.contains_key(token)))
+        || MISSES.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(token).is_some_and(|(t, _)| t.elapsed() < MISS_TTL)))
+}
+
+fn prefetch_worker() {
+    loop {
+        let url = {
+            let Ok(mut p) = AHEAD.lock() else { return };
+            match p.queue.pop_front() {
+                Some(u) => u,
+                None => {
+                    p.workers -= 1;
+                    if p.workers == 0 { tracing::info!("resolve: background matching finished"); }
+                    return;
+                }
+            }
+        };
+        let failed = matches!(resolve_core(&url), Some(Err(_)));
+        let network = failed && url.strip_prefix(PREFIX).is_some_and(|t| !known(t));
+        let Ok(mut p) = AHEAD.lock() else { return };
+        p.errors = if network { p.errors + 1 } else { 0 };
+        if p.errors >= PREFETCH_GIVE_UP {
+            tracing::warn!("resolve: {PREFETCH_GIVE_UP} searches failed in a row, {} tracks will be matched when played", p.queue.len());
+            p.queue.clear();
+            p.errors = 0;
+        }
+    }
 }
 
 /// Err((message, cacheable)): cacheable = the searches ran fine and simply found nothing (not a network problem)

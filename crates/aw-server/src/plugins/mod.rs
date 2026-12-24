@@ -28,6 +28,7 @@
 //!           ,radio (default: all eleven; soundcloud is always on).
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
 //!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
+//!           AW_PREFETCH=16 (searches at once when a playlist is loaded, to have its audio ready; 0 = off)
 //!           AW_PLUGIN_TIMEOUT_SECONDS=30 (a load that takes longer gives an error; 0 = no deadline)
 //!           AW_PLUGIN_MAX_PARALLEL=16 (loads running at the same time; more get "busy"; 0 = no limit)
 //! Plugin code must never panic: the release build uses panic = "abort", so a panic would stop the whole server.
@@ -290,6 +291,8 @@ pub fn load(id: &str) -> Option<Value> {
         Err(e) => crate::load_error(e),
     };
     if matches!(out["loadType"].as_str(), Some("track") | Some("playlist") | Some("search")) { cache_put(id, &out); }
+    // find the audio of a whole playlist now, so that each track starts without a search
+    if let Some(tracks) = out["data"]["tracks"].as_array() { resolve::prefetch(tracks.iter().map(play_url_of_track)); }
     Some(out)
 }
 
