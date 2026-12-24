@@ -158,7 +158,7 @@ fn artist(a: &ureq::Agent, id: &str) -> Result<Loaded, String> {
     Ok(Loaded::Playlist { name: format!("{who} - top tracks"), tracks })
 }
 
-fn search(a: &ureq::Agent, q: &str) -> Result<Loaded, String> {
+pub fn search(a: &ureq::Agent, q: &str) -> Result<Loaded, String> {
     if q.is_empty() { return Ok(Loaded::Empty); }
     let q: String = q.chars().take(200).collect();
     let v = api(a, &format!("/search?q={}&limit=15", sc::enc(&q)))?;

@@ -118,6 +118,8 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
 | `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
 | `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
+| `AW_YOUTUBE_MAX_TRACKS` | `200` | จำนวนเพลงสูงสุดต่อ YouTube playlist (ไม่เกิน 1000) |
+| `AW_YOUTUBE_LINK_LIST` | `on` | `off` = ลิงก์ `watch?v=..&list=..` ให้แค่วิดีโอเดียว ไม่เปิดทั้ง playlist |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -248,6 +250,8 @@ AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
 | `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
 | `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
+| `AW_YOUTUBE_MAX_TRACKS` | `200` | Most tracks taken from one YouTube playlist (up to 1000) |
+| `AW_YOUTUBE_LINK_LIST` | `on` | `off` = a `watch?v=..&list=..` link gives only the video, not its playlist |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot
@@ -378,6 +382,8 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
 | `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
 | `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins que se cargan (SoundCloud siempre activo) |
+| `AW_YOUTUBE_MAX_TRACKS` | `200` | Máximo de pistas por playlist de YouTube (hasta 1000) |
+| `AW_YOUTUBE_LINK_LIST` | `on` | `off` = un enlace `watch?v=..&list=..` da solo el vídeo, no su playlist |
 | `AW_APPLE_COUNTRY` | `us` | Tienda (storefront) de Apple Music |
 
 ### Conectar tu bot

@@ -15,7 +15,7 @@ fn sc_track(t: &sc::ScTrack) -> Value {
 
 impl Plugin for SoundCloud {
     fn name(&self) -> &'static str { "soundcloud" }
-    fn describes(&self) -> &'static str { "audio stream + metadata (links, playlists, scsearch:)" }
+    fn describes(&self) -> &'static str { "audio stream + metadata (tracks, playlists, profiles, scsearch:)" }
     fn source_name(&self) -> &'static str { "soundcloud" }
     fn handles(&self, id: &str) -> bool { id.starts_with("scsearch:") || sc::is_soundcloud(id) }
     fn load(&self, id: &str) -> Result<Loaded, String> {

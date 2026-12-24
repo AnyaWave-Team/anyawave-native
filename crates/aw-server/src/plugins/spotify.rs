@@ -5,6 +5,7 @@
 //! Search (`spsearch:`) is the one thing that needs the official API: set AW_SPOTIFY_CLIENT_ID and
 //! AW_SPOTIFY_CLIENT_SECRET (developer.spotify.com/dashboard; Spotify asks the app owner for Premium) and
 //! optionally AW_SPOTIFY_MARKET (2 letters, default US). It returns at most 10 tracks. Links never need the keys.
+//! Without the keys Deezer's public catalogue answers `spsearch:` (AW_SP_SEARCH_FALLBACK=off turns that off).
 use super::util::{get, meta_track, path_segments, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
@@ -82,6 +83,13 @@ fn track_meta(t: &Value, sid: &str, cover: Option<String>) -> Option<Meta> {
 // ------------------------------------------------------------------ search (official API, client credentials)
 fn env_trim(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn has_keys() -> bool { env_trim("AW_SPOTIFY_CLIENT_ID").is_some() && env_trim("AW_SPOTIFY_CLIENT_SECRET").is_some() }
+
+/// AW_SP_SEARCH_FALLBACK=off | none | 0 | false | no (default: on)
+fn search_fallback() -> bool {
+    !env_trim("AW_SP_SEARCH_FALLBACK").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "0" | "false" | "no"))
 }
 
 /// a two-letter country code, uppercase; anything else becomes "US"
@@ -162,13 +170,16 @@ fn search(a: &ureq::Agent, query: &str) -> Result<Loaded, String> {
 
 impl Plugin for Spotify {
     fn name(&self) -> &'static str { "spotify" }
-    fn describes(&self) -> &'static str { "metadata only (track / album / playlist / artist links, spsearch: with API keys), audio from SoundCloud" }
+    fn describes(&self) -> &'static str { "metadata only (track / album / playlist / artist links, spsearch: through Deezer, or Spotify itself with API keys), audio from SoundCloud" }
     fn source_name(&self) -> &'static str { "spotify" }
     fn handles(&self, id: &str) -> bool {
         id.starts_with("spsearch:") || id.starts_with("spotify:") || sc::host_of(id).map(|h| h == "open.spotify.com").unwrap_or(false)
     }
     fn load(&self, id: &str) -> Result<Loaded, String> {
-        if let Some(q) = id.strip_prefix("spsearch:") { return search(&sc::agent(), q.trim()); }
+        if let Some(q) = id.strip_prefix("spsearch:") {
+            if !has_keys() && search_fallback() { return super::deezer::search(&sc::agent(), q.trim()); }
+            return search(&sc::agent(), q.trim());
+        }
         let (kind, sid) = parse_ref(id).ok_or("spotify: unsupported link (tracks, albums, playlists and artists only)")?;
         let a = sc::agent();
         let html = get(&a, &format!("https://open.spotify.com/embed/{kind}/{sid}"), &[("Accept-Language", "en-US,en;q=0.9")])?;

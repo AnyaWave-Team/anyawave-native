@@ -21,6 +21,7 @@ Unknown body fields are refused, also inside `filters` and `crossfade`. Bodies a
 | `GET /v5/websocket` | headers `User-Id`, optional `Session-Id` |
 | `PATCH /v5/sessions/{sessionId}` | `{"resuming":true,"timeoutSeconds":60}` |
 | `GET /v5/tracks?query=` | |
+| `GET /v5/plugins` | |
 | `GET /v5/sessions/{sessionId}/players` | |
 | `GET P`, `DELETE P` | |
 | `PATCH P` | `voice{token,endpoint,sessionId,channelId}`, `track{encoded\|query,userData}`, `positionMs`, `endTimeMs`, `paused`, `volume`, `filters`, `crossfade`, `noReplace` |
@@ -94,6 +95,19 @@ does nothing and returns the current state with `Idempotent-Replay: true`. Keys 
 one on every change (checked twice a second, so very short changes can be missed), and one every 10 s while playing.
 The stream ends when the player is destroyed. At most 64 streams are open at once (429 beyond that).
 It needs the `Authorization` header, so a browser's `EventSource` cannot open it directly.
+
+## Plugins
+`GET /v5/plugins` lists the loaded source plugins and how they are doing since the server started:
+```json
+{"plugins": [{"name": "joox", "sourceName": "joox", "description": "...", "status": "ok", "loads": 12, "errors": 1, "averageMs": 840,
+  "pausedForMs": null, "lastError": {"time": 1798113646478, "message": "joox: song not found"}}]}
+```
+`status` is `ok`, `failing` (the last load gave an error), `paused` or `unused`. Loads answered from the cache are not counted.
+After 3 failures in a row that each took 5 s or more, a plugin is paused for 60 s: its links answer with an error at once
+instead of making everybody wait. Quick errors such as "not found" never pause a plugin.
+
+A YouTube link with both a video and a list (`watch?v=..&list=..`) gives the playlist, and `playlist.selectedTrack` is the
+place of that video. Played with `track.query`, only that video plays; added to the queue, the whole list is added.
 
 ## Undo, jump, dedupe
 `queue/undo` takes back the last v5 queue edit (add, remove, move, shuffle, clear, dedupe), up to 5 steps. It only

@@ -33,7 +33,7 @@ anyawave:
   # Max number of hi-fi streams at once. '' = default.
   hifi_max: ''                 # -> AW_HIFI_MAX
 
-  # Plugins to load, comma separated. '' = default (youtube,spotify,applemusic)
+  # Plugins to load, comma separated. '' = all of them (list: README, AW_PLUGINS)
   # SoundCloud is always on.  Example: 'youtube,spotify'
   plugins: ''                  # -> AW_PLUGINS
 
@@ -75,7 +75,7 @@ sources:
 
   youtube_mode: ''             # -> AW_YOUTUBE_MODE
   youtube_api_key: ''          # -> AW_YOUTUBE_API_KEY        (Google Cloud: enable YouTube Data API v3)
-  youtube_max_tracks: ''       # -> AW_YOUTUBE_MAX_TRACKS     (default 200)
+  youtube_max_tracks: ''       # -> AW_YOUTUBE_MAX_TRACKS     (most tracks taken from one playlist; default 200, at most 1000)
 
   apple_mode: ''               # -> AW_APPLE_MODE
   apple_developer_token: ''    # -> AW_APPLE_DEVELOPER_TOKEN  (a JWT you made yourself; optional)
@@ -90,4 +90,6 @@ sources:
 env:
   # RUST_LOG: info
   # AW_SOMETHING: value
+  # AW_YOUTUBE_LINK_LIST: off  # watch?v=..&list=.. gives only the video, not its playlist
+  # AW_SP_SEARCH_FALLBACK: off # spsearch: without Spotify keys gives an error instead of Deezer results
   # AW_MIXCLOUD_AUDIO: 1       # play Mixcloud shows through yt-dlp (against Mixcloud's terms; search and titles work without)

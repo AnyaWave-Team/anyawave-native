@@ -1,27 +1,24 @@
 //! JOOX: metadata only (title, artists, length, cover). Audio is matched when the track is played
 //! (SoundCloud first, then Audius, see resolve.rs). JOOX's own streams need a JOOX account and are region locked,
 //! so this plugin never plays them.
-//! Uses the public web API behind joox.com (api-jooxtt.sanook.com, no key). Unofficial: it can change any time.
+//! Uses the public web API behind joox.com (cache.api.joox.com, no key). Unofficial: it can change any time.
 //! Links: single (song) links of joox.com, `share_song?songid=`, album and artist (top songs) links.
-//! JOOX playlists have no public API, so playlist links answer with a clear message.
+//! JOOX refuses playlist requests from servers ("exceeded quota" every time), so playlist links answer with a clear message.
 //! Search: `jooxsearch:`.
 //! Settings: AW_JOOX_COUNTRY=th        two letters: hk th id my za mm ... (default th). A link such as
 //!                                     joox.com/hk/single/... uses its own country.
 //!           AW_JOOX_LANG=th           language of the answers (default: chosen from the country)
-//!           AW_JOOX_COOKIE=...        optional JOOX cookie ("wmid=...; session_key=..."), only used as a second try
-//!                                     when the cookie-free song lookup does not answer
-use super::util::{get, get_json, meta_track, path_segments, query_param, Meta};
+use super::util::{get_json, meta_track, path_segments, query_param, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
-use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine};
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
 pub struct Joox;
 
 const SRC: &str = "joox";
-const API: &str = "https://api-jooxtt.sanook.com";
-const OLD_API: &str = "http://api.joox.com";
+const API: &str = "https://cache.api.joox.com";
+const SEARCH_RESULTS: usize = 15;
 const MAX_TRACKS: usize = 100;
 
 fn host_without_port(id: &str) -> String {
@@ -51,11 +48,6 @@ fn lang_for(country: &str) -> String {
         if !v.is_empty() && v.len() <= 8 && v.chars().all(|c| c.is_ascii_alphabetic() || c == '_') { return v.to_string(); }
     }
     match country { "hk" => "zh_TW", "th" => "th", "id" => "id", _ => "en" }.to_string()
-}
-
-fn cookie() -> Option<&'static str> {
-    static C: OnceLock<Option<String>> = OnceLock::new();
-    C.get_or_init(|| std::env::var("AW_JOOX_COOKIE").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && !v.chars().any(|c| c.is_control()))).as_deref()
 }
 
 /// who a request is made for: country + language
@@ -119,44 +111,14 @@ fn single_uri(cc: &str, id: &str) -> String { format!("https://www.joox.com/{cc}
 // ------------------------------------------------------------------ reading answers
 fn non_empty(s: Option<&str>) -> Option<&str> { s.map(str::trim).filter(|x| !x.is_empty()) }
 
-/// the search API writes text as base64
-fn b64_text(s: &str) -> String {
-    let raw = STANDARD.decode(s.trim()).or_else(|_| STANDARD_NO_PAD.decode(s.trim().trim_end_matches('=')));
-    match raw { Ok(b) => String::from_utf8_lossy(&b).trim().to_string(), Err(_) => s.trim().to_string() }
-}
-
 fn secs(v: &Value) -> u64 {
     v.as_u64().or_else(|| v.as_f64().filter(|x| *x > 0.0).map(|x| x as u64)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0)
 }
 
 fn https(s: Option<&str>) -> Option<String> { non_empty(s).filter(|u| u.starts_with("https://") || u.starts_with("http://")).map(|u| u.to_string()) }
 
-/// "{...}" or "Callback({...})" -> the JSON text
-fn strip_jsonp(t: &str) -> &str {
-    let t = t.trim();
-    if t.starts_with('{') { return t; }
-    match (t.find('('), t.rfind(')')) {
-        (Some(a), Some(b)) if b > a => t[a + 1..b].trim(),
-        _ => t,
-    }
-}
-
-fn names(list: &Value, key: &str, decode: bool) -> Vec<String> {
-    list.as_array().map(|a| a.iter().filter_map(|x| non_empty(x[key].as_str())).map(|s| if decode { b64_text(s) } else { s.to_string() }).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
-}
-
-/// one item of `web_search` (text fields are base64)
-fn search_meta(it: &Value, cc: &str) -> Option<Meta> {
-    let id = it["songid"].as_str().filter(|i| safe_id(i))?;
-    let title = non_empty(it["info1"].as_str()).map(b64_text).filter(|t| !t.is_empty())?;
-    let mut who = names(&it["singer_list"], "name", true);
-    if who.is_empty() { if let Some(a) = non_empty(it["info2"].as_str()).map(b64_text).filter(|a| !a.is_empty()) { who.push(a); } }
-    Some(Meta {
-        identifier: id.to_string(), title,
-        author: if who.is_empty() { "Unknown".to_string() } else { who.join(", ") },
-        length_ms: secs(&it["playtime"]) * 1000, uri: single_uri(cc, id),
-        artwork: https(it["imgSrc"].as_str()), isrc: None,
-    })
+fn names(list: &Value, key: &str) -> Vec<String> {
+    list.as_array().map(|a| a.iter().filter_map(|x| non_empty(x[key].as_str())).map(|s| s.to_string()).collect()).unwrap_or_default()
 }
 
 /// the biggest picture of an `images` list: [{"width": 300, "url": "..."}]
@@ -175,7 +137,7 @@ fn best_image(v: &Value) -> Option<String> {
 fn open_meta(it: &Value, cc: &str, cover: Option<&str>) -> Option<Meta> {
     let id = non_empty(it["id"].as_str()).or(non_empty(it["songid"].as_str())).or(non_empty(it["single_id"].as_str())).filter(|i| safe_id(i))?;
     let title = non_empty(it["name"].as_str()).or(non_empty(it["title"].as_str())).or(non_empty(it["song_name"].as_str()))?;
-    let mut who = names(&it["artist_list"], "name", false);
+    let mut who = names(&it["artist_list"], "name");
     if who.is_empty() { if let Some(a) = non_empty(it["artist_name"].as_str()).or(non_empty(it["singer_name"].as_str())) { who.push(a.to_string()); } }
     let len = [&it["play_duration"], &it["duration"], &it["playtime"], &it["interval"]].iter().map(|v| secs(v)).find(|n| *n > 0).unwrap_or(0);
     Some(Meta {
@@ -188,63 +150,66 @@ fn open_meta(it: &Value, cc: &str, cover: Option<&str>) -> Option<Meta> {
 }
 
 // ------------------------------------------------------------------ requests
-fn api_headers() -> Vec<(&'static str, &'static str)> {
-    vec![("Origin", "http://www.joox.com"), ("Referer", "http://www.joox.com")]
+/// GET JSON. JOOX counts requests per address and answers "exceeded quota" with HTTP 200; that often clears within
+/// a second or two, so it gets one more try.
+fn api(a: &ureq::Agent, url: &str) -> Result<Value, String> {
+    let mut v = get_json(a, url).map_err(|e| format!("joox: {e}"))?;
+    if over_quota(&v) {
+        std::thread::sleep(Duration::from_millis(1500));
+        v = get_json(a, url).map_err(|e| format!("joox: {e}"))?;
+        if over_quota(&v) { return Err("joox: JOOX is limiting this server's requests, try again in a minute".to_string()); }
+    }
+    Ok(v)
+}
+
+/// the notice is the whole answer, or sits inside `single.data` on the song page
+fn over_quota(v: &Value) -> bool {
+    [v, &v["single"]["data"]].iter().any(|x| x["error_code"] == -30000 || x["status"] == 429)
+}
+
+/// `tracks` is a list of groups: the same recording on several albums. The first of each group is taken, and a song
+/// that comes back in another group is dropped.
+fn search_tracks(v: &Value, cc: &str) -> Vec<Meta> {
+    let mut out: Vec<Meta> = Vec::new();
+    for group in v["tracks"].as_array().into_iter().flatten() {
+        let Some(m) = open_meta(group.get(0).unwrap_or(group), cc, None) else { continue };
+        if out.iter().any(|o| o.title == m.title && o.author == m.author && o.length_ms == m.length_ms) { continue; }
+        out.push(m);
+        if out.len() >= SEARCH_RESULTS { break; }
+    }
+    out
 }
 
 fn search(a: &ureq::Agent, q: &str, r: &Region) -> Result<Loaded, String> {
     if q.is_empty() { return Ok(Loaded::Empty); }
     let q: String = q.chars().take(200).collect();
-    let url = format!("{API}/web-fcgi-bin/web_search?country={}&lang={}&sin=0&ein=29&search_input={}", r.cc, r.lang, sc::enc(&q));
-    let text = get(a, &url, &api_headers()).map_err(|e| format!("joox: {e}"))?;
-    // the API sometimes answers with single quotes instead of JSON quotes
-    let v: Value = serde_json::from_str(strip_jsonp(&text)).or_else(|_| serde_json::from_str(&strip_jsonp(&text).replace('\'', "\"")))
-        .map_err(|e| format!("joox: the search answer is not JSON ({e})"))?;
-    let tracks: Vec<Value> = v["itemlist"].as_array().into_iter().flatten().filter_map(|it| search_meta(it, &r.cc)).take(15).map(|m| meta_track(SRC, &m)).collect();
-    Ok(Loaded::Search(tracks))
+    let v = api(a, &format!("{API}/openjoox/v2/search_type?country={}&lang={}&key={}&type=0", r.cc, r.lang, sc::enc(&q)))?;
+    Ok(Loaded::Search(search_tracks(&v, &r.cc).iter().map(|m| meta_track(SRC, m)).collect()))
 }
 
-/// Song lookup without a cookie: `page/single` (the page data of joox.com)
-fn single_from_page(a: &ureq::Agent, id: &str, r: &Region) -> Result<Meta, String> {
-    let lang = r.lang.to_ascii_lowercase();
-    let url = format!("{API}/page/single?regionURI={}-{lang}&country={}&lang={lang}&id={}", r.cc, r.cc, sc::enc(id));
-    let v = get_json(a, &url)?;
-    let s = &v["single"];
-    if s.is_null() || s["status_code"].as_i64().unwrap_or(0) != 0 { return Err("joox: song not found (or not available in this country)".to_string()); }
-    open_meta(&{ let mut s = s.clone(); if s["id"].is_null() { s["id"] = Value::String(id.to_string()); } s }, &r.cc, None).ok_or_else(|| "joox: the song page has no title".to_string())
+/// songs JOOX only previews here carry the length of the preview, not of the song
+fn preview_length(s: &Value) -> bool { secs(&s["refrain_duration"]) > 0 && secs(&s["refrain_duration"]) == secs(&s["play_duration"]) }
+
+/// the real length of a song, from the track list of its album
+fn length_from_album(a: &ureq::Agent, album: &str, id: &str, r: &Region) -> Option<u64> {
+    if !safe_id(album) { return None; }
+    let v = api(a, &format!("{API}/openjoox/v1/album/{}/tracks?country={}&lang={}&index=0&num=50", sc::enc(album), r.cc, r.lang)).ok()?;
+    v["tracks"]["items"].as_array()?.iter().find(|t| t["id"] == id).map(|t| secs(&t["play_duration"])).filter(|n| *n > 0)
 }
 
-/// Song lookup with `web_get_songinfo` (older web API; may want a cookie)
-fn single_from_info(a: &ureq::Agent, id: &str, r: &Region) -> Result<Meta, String> {
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let mut headers = api_headers();
-    if let Some(c) = cookie() { headers.push(("Cookie", c)); }
-    let mut last = "joox: song lookup failed".to_string();
-    for base in [format!("{API}/web-fcgi-bin/web_get_songinfo"), format!("{OLD_API}/web-fcgi-bin/web_get_songinfo")] {
-        let url = format!("{base}?songid={0}&song_id={0}&country={1}&lang={2}&from_type=-1&channel_id=-1&_={ts}", sc::enc(id), r.cc, r.lang);
-        let text = match get(a, &url, &headers) { Ok(t) => t, Err(e) => { last = format!("joox: {e}"); continue; } };
-        let Ok(v) = serde_json::from_str::<Value>(strip_jsonp(&text)) else { last = "joox: the song answer is not JSON".to_string(); continue; };
-        if v["msg"].as_str().map(|m| m.contains("cookie")).unwrap_or(false) {
-            last = "joox: JOOX wants a login cookie for this lookup (set AW_JOOX_COOKIE)".to_string();
-            continue;
-        }
-        let Some(title) = non_empty(v["msong"].as_str()) else { last = "joox: song not found (or not available in this country)".to_string(); continue };
-        return Ok(Meta {
-            identifier: id.to_string(), title: title.to_string(),
-            author: non_empty(v["msinger"].as_str()).unwrap_or("Unknown").to_string(),
-            length_ms: [&v["minterval"], &v["interval"], &v["playtime"]].iter().map(|x| secs(x)).find(|n| *n > 0).unwrap_or(0) * 1000,
-            uri: single_uri(&r.cc, id), artwork: https(v["imgSrc"].as_str()), isrc: None,
-        });
-    }
-    Err(last)
-}
-
+/// `page/single` is the page data of joox.com
 fn single(a: &ureq::Agent, id: &str, r: &Region) -> Result<Loaded, String> {
-    let m = match single_from_page(a, id, r) {
-        Ok(m) => m,
-        Err(first) => single_from_info(a, id, r).map_err(|second| if second.contains("cookie") { second } else { first })?,
-    };
-    Ok(Loaded::Track(meta_track(SRC, &m)))
+    let lang = r.lang.to_ascii_lowercase();
+    let mut v = api(a, &format!("{API}/page/single?regionURI={}-{lang}&country={}&lang={lang}&id={}", r.cc, r.cc, sc::enc(id)))?;
+    let s = &mut v["single"];
+    if !s.is_object() || s["status_code"].as_i64().unwrap_or(0) != 0 { return Err("joox: song not found (or not available in this country)".to_string()); }
+    if s["id"].is_null() { s["id"] = Value::String(id.to_string()); }
+    if preview_length(s) {
+        // 0 = unknown: the audio is then matched by name only, while a wrong length would rule the right audio out
+        let len = s["album_id"].as_str().and_then(|album| length_from_album(a, album, id, r)).unwrap_or(0);
+        s["play_duration"] = Value::from(len);
+    }
+    open_meta(s, &r.cc, None).map(|m| Loaded::Track(meta_track(SRC, &m))).ok_or_else(|| "joox: the song page has no title".to_string())
 }
 
 /// a page of `openjoox/v1/.../tracks`: {"tracks": {"items": [...], "next_index": n}}
@@ -254,7 +219,7 @@ fn open_tracks(a: &ureq::Agent, path: &str, r: &Region, cover: Option<&str>) -> 
     let mut index = 0u64;
     for round in 0..2 {
         let url = format!("{API}/openjoox/v1/{path}/tracks?country={}&lang={}&index={index}&num=50", r.cc, r.lang);
-        let v = get_json(a, &url)?;
+        let v = api(a, &url)?;
         for it in v["tracks"]["items"].as_array().into_iter().flatten() {
             if let Some(m) = open_meta(it, &r.cc, cover) { out.push(meta_track(SRC, &m)); }
         }
@@ -278,7 +243,7 @@ fn artist(a: &ureq::Agent, id: &str, r: &Region) -> Result<Loaded, String> {
     let (_, tracks) = open_tracks(a, &format!("artist/{}", sc::enc(id)), r, None)?;
     if tracks.is_empty() { return Err("joox: no tracks for this artist (not found?)".to_string()); }
     let url = format!("{API}/openjoox/v1/artist/{}?country={}&lang={}", sc::enc(id), r.cc, r.lang);
-    let who = get_json(a, &url).ok().and_then(|v| non_empty(v["name"].as_str()).map(|s| s.to_string())).unwrap_or_else(|| "JOOX artist".to_string());
+    let who = api(a, &url).ok().and_then(|v| non_empty(v["name"].as_str()).map(|s| s.to_string())).unwrap_or_else(|| "JOOX artist".to_string());
     Ok(Loaded::Playlist { name: format!("{who} - tracks"), tracks })
 }
 
@@ -304,8 +269,6 @@ impl Plugin for Joox {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn b64(s: &str) -> String { STANDARD.encode(s) }
 
     #[test]
     fn links_are_read() {
@@ -342,34 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn a_search_item_is_decoded_from_base64() {
-        let it = json!({"songid": "dgHjyTJ8YtJkvQdmlCuHLg==", "info1": b64("ใจกลางเมือง"), "info2": b64("Artist X"), "info3": b64("Album"),
-                        "playtime": 245, "albummid": "99",
-                        "singer_list": [{"id": 1, "name": b64("Artist X")}, {"id": 2, "name": b64("Guest Y")}]});
-        let m = search_meta(&it, "th").unwrap();
-        assert_eq!(m.title, "ใจกลางเมือง");
-        assert_eq!(m.author, "Artist X, Guest Y");
-        assert_eq!(m.length_ms, 245_000);
-        assert_eq!(m.uri, "https://www.joox.com/th/single/dgHjyTJ8YtJkvQdmlCuHLg%3D%3D");
-        let t = meta_track(SRC, &m);
-        assert_eq!(t["info"]["sourceName"], "joox");
-        // without singer_list the artist comes from info2
-        let it2 = json!({"songid": "abc", "info1": b64("Song"), "info2": b64("Solo"), "playtime": 10});
-        assert_eq!(search_meta(&it2, "hk").unwrap().author, "Solo");
-        // broken items are skipped
-        assert!(search_meta(&json!({"songid": "bad id!", "info1": b64("x")}), "th").is_none());
-        assert!(search_meta(&json!({"songid": "abc"}), "th").is_none());
-        assert!(search_meta(&json!({"songid": "abc", "info1": ""}), "th").is_none());
-    }
-
-    #[test]
-    fn base64_text_falls_back_to_plain_text() {
-        assert_eq!(b64_text(&b64("hello")), "hello");
-        assert_eq!(b64_text("hello world!"), "hello world!");
-        assert_eq!(b64_text("aGVsbG8"), "hello", "padding may be missing");
-    }
-
-    #[test]
     fn open_api_tracks_are_read_in_plain_text() {
         let it = json!({"id": "tr1", "name": "Song", "artist_list": [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}],
                         "play_duration": 200, "images": [{"width": 100, "url": "https://i/100.jpg"}, {"width": 600, "url": "https://i/600.jpg"}],
@@ -389,9 +324,30 @@ mod tests {
     }
 
     #[test]
-    fn jsonp_and_quotes_are_handled() {
-        assert_eq!(strip_jsonp("MusicInfoCallback({\"msong\":\"a\"})"), "{\"msong\":\"a\"}");
-        assert_eq!(strip_jsonp("{\"a\":1}"), "{\"a\":1}");
+    fn search_groups_give_each_song_once() {
+        let song = |id: &str, name: &str, secs: u64| json!({"id": id, "name": name, "artist_list": [{"name": "Bodyslam"}], "play_duration": secs});
+        let v = json!({"tracks": [[song("a==", "แสงสุดท้าย", 283), song("b", "แสงสุดท้าย", 283)], [song("c", "แสงสุดท้าย", 283)],
+                                  [song("d", "แสงสุดท้าย", 301)], [], [{"id": "bad id!", "name": "x"}]]});
+        let got = search_tracks(&v, "th");
+        assert_eq!(got.iter().map(|m| m.identifier.as_str()).collect::<Vec<_>>(), ["a==", "d"]);
+        assert_eq!(got[0].uri, "https://www.joox.com/th/single/a%3D%3D");
+        assert!(search_tracks(&json!({}), "th").is_empty());
+    }
+
+    #[test]
+    fn the_length_of_a_preview_is_not_taken_for_the_song() {
+        assert!(preview_length(&json!({"play_duration": 30, "refrain_duration": 30})));
+        assert!(!preview_length(&json!({"play_duration": 241, "refrain_duration": 30})));
+        assert!(!preview_length(&json!({"play_duration": 241})));
+        assert!(!preview_length(&json!({})));
+    }
+
+    #[test]
+    fn a_quota_notice_is_recognised() {
+        assert!(over_quota(&json!({"error": "exceeded quota", "error_code": -30000, "status": 429})));
+        assert!(over_quota(&json!({"single": {"status_code": -1, "data": {"error_code": -30000}}})));
+        assert!(!over_quota(&json!({"single": {"id": "x", "name": "Song"}})));
+        assert!(!over_quota(&json!({"tracks": []})));
     }
 
     #[test]

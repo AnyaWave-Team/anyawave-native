@@ -36,6 +36,7 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
     Router::new()
         .route("/v5", get(index))
         .route("/v5/node", get(node))
+        .route("/v5/plugins", get(plugins))
         .route("/v5/tracks", get(tracks))
         .route("/v5/sessions/:sid/players", get(players))
         .route(P, get(player).patch(update).delete(destroy))
@@ -242,10 +243,12 @@ fn check_crossfade(v: &Value) -> Result<(), String> {
 async fn index() -> Json<Value> {
     Json(json!({"name": "AnyaWave API v.1.3", "api": "v5", "stability": "preview",
         "limits": {"bodyBytes": MAX_BODY, "queueTracks": queue::MAX_QUEUE, "queriesPerAdd": queue::MAX_ADD_IDENTIFIERS, "idempotencyKeySeconds": KEY_TTL.as_secs()},
-        "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets", "fairQueue", "queueTimeline", "snapshot", "websocket"]}))
+        "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets", "fairQueue", "queueTimeline", "snapshot", "websocket", "pluginStatus"]}))
 }
 
 async fn node(State(app): State<Arc<App>>) -> Json<Value> { Json(node_json(&app)) }
+
+async fn plugins() -> Json<Value> { Json(json!({"plugins": crate::plugins::status()})) }
 
 fn node_json(app: &App) -> Value {
     let s = v4::stats_json(app);

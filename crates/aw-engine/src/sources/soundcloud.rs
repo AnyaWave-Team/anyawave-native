@@ -264,7 +264,14 @@ pub fn resolve(url: &str) -> Result<Resolved, String> {
             let tracks: Vec<ScTrack> = ids.iter().filter_map(|i| full.remove(i)).collect();
             if tracks.is_empty() { Err("soundcloud: empty playlist".into()) } else { Ok(Resolved::Playlist { name, tracks }) }
         }
-        _ => Err("soundcloud: unsupported link (only tracks and playlists)".into()),
+        Some("user") => {
+            let id = v["id"].as_u64().ok_or("soundcloud: profile without an id")?;
+            let list = api(&a, &format!("https://api-v2.soundcloud.com/users/{id}/tracks?limit=50"))?;
+            let tracks: Vec<ScTrack> = list["collection"].as_array().into_iter().flatten().filter(|t| has_stream(t)).filter_map(parse_track).collect();
+            if tracks.is_empty() { return Err("soundcloud: this profile has no playable tracks".into()); }
+            Ok(Resolved::Playlist { name: format!("{} - tracks", v["username"].as_str().unwrap_or("SoundCloud profile")), tracks })
+        }
+        _ => Err("soundcloud: unsupported link (only tracks, playlists and profiles)".into()),
     }
 }
 

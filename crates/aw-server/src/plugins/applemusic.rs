@@ -1,5 +1,5 @@
 //! Apple Music: metadata only (title, artist, length, cover). Audio is matched on SoundCloud.
-//! Songs and albums use Apple's public iTunes lookup/search API (no key). Playlists read the public playlist page,
+//! Songs, albums and artists use Apple's public iTunes lookup/search API (no key). Playlists read the public playlist page,
 //! then look every song up through the same API. Search: `amsearch:` (storefront: AW_APPLE_COUNTRY, default us).
 //! Stability: the page URL is rebuilt from checked path parts (never the raw user text), and a playlist still loads
 //! when one of its lookup batches fails.
@@ -10,6 +10,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 pub struct AppleMusic;
+
+const ARTIST_SONGS: usize = 25;
 
 fn is_apple(id: &str) -> bool {
     match sc::host_of(id) {
@@ -67,6 +69,17 @@ fn album(a: &ureq::Agent, id: &str, cc: &str) -> Result<Loaded, String> {
     let tracks = tracks_from(&v);
     if tracks.is_empty() { return Err(format!("apple music: album not found in the '{cc}' storefront")); }
     Ok(Loaded::Playlist { name, tracks })
+}
+
+/// the artist's songs in the order Apple's lookup gives them (its own ranking)
+fn artist(a: &ureq::Agent, id: &str, cc: &str) -> Result<Loaded, String> {
+    if !numeric(id) { return Err("apple music: bad id".into()); }
+    let v = get_json(a, &format!("https://itunes.apple.com/lookup?id={id}&country={cc}&entity=song&limit={ARTIST_SONGS}"))?;
+    let tracks = tracks_from(&v);
+    if tracks.is_empty() { return Err(format!("apple music: no songs for this artist in the '{cc}' storefront")); }
+    let who = v["results"].as_array().into_iter().flatten().find(|r| r["wrapperType"] == "artist")
+        .and_then(|r| r["artistName"].as_str()).unwrap_or("Apple Music artist");
+    Ok(Loaded::Playlist { name: format!("{who} - top songs"), tracks })
 }
 
 /// every <script type="application/ld+json"> block of a page
@@ -163,7 +176,7 @@ fn playlist(a: &ureq::Agent, page_url: &str, cc: &str) -> Result<Loaded, String>
 
 impl Plugin for AppleMusic {
     fn name(&self) -> &'static str { "applemusic" }
-    fn describes(&self) -> &'static str { "metadata only (songs, albums, playlists, amsearch:), audio from SoundCloud" }
+    fn describes(&self) -> &'static str { "metadata only (songs, albums, playlists, artists, amsearch:), audio from SoundCloud" }
     fn source_name(&self) -> &'static str { "applemusic" }
     fn handles(&self, id: &str) -> bool { id.starts_with("amsearch:") || is_apple(id) }
     fn load(&self, id: &str) -> Result<Loaded, String> {
@@ -180,7 +193,7 @@ impl Plugin for AppleMusic {
             return Err("apple music: link has unsupported characters or is too long".into());
         }
         let pos = segs.iter().position(|s| matches!(s.as_str(), "album" | "song" | "playlist" | "music-video" | "artist"))
-            .ok_or("apple music: unsupported link (songs, albums and playlists only)")?;
+            .ok_or("apple music: unsupported link (songs, albums, playlists and artists only)")?;
         let cc = if pos >= 1 && segs[0].len() == 2 && segs[0].chars().all(|c| c.is_ascii_alphabetic()) { segs[0].to_ascii_lowercase() } else { "us".to_string() };
         let last = segs.last().cloned().unwrap_or_default();
         match segs[pos].as_str() {
@@ -190,7 +203,8 @@ impl Plugin for AppleMusic {
                 None => album(&a, &last, &cc),
             },
             "playlist" => playlist(&a, &format!("https://music.apple.com/{}", segs.join("/")), &cc),
-            _ => Err("apple music: only songs, albums and playlists are supported".into()),
+            "artist" => artist(&a, &last, &cc),
+            _ => Err("apple music: only songs, albums, playlists and artists are supported".into()),
         }
     }
 }

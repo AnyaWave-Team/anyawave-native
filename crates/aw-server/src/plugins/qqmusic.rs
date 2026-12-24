@@ -15,7 +15,7 @@ pub struct QqMusic;
 const SRC: &str = "qqmusic";
 const SEARCH_PREFIXES: [&str; 2] = ["qqsearch:", "qqmusicsearch:"];
 const MUSICU: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
-const SEARCH_URL: &str = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp";
+const SEARCH_URL: &str = "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp";
 const ALBUM_URL: &str = "https://i.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg";
 const PLAYLIST_URL: &str = "https://i.y.qq.com/qzone-music/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg";
 const TOPLIST_URL: &str = "https://i.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg";
@@ -188,7 +188,7 @@ fn singer(a: &ureq::Agent, mid: &str) -> Result<Loaded, String> {
 fn search(a: &ureq::Agent, q: &str) -> Result<Loaded, String> {
     if q.is_empty() { return Ok(Loaded::Empty); }
     let q: String = q.chars().take(200).collect();
-    let url = format!("{SEARCH_URL}?p=1&n=15&w={}&format=json&platform=yqq.json&inCharset=utf-8&outCharset=utf-8&new_json=1", sc::enc(&q));
+    let url = format!("{SEARCH_URL}?p=1&n=15&w={}&format=json&inCharset=utf-8&outCharset=utf-8", sc::enc(&q));
     let v = get_api(a, &url)?;
     Ok(Loaded::Search(tracks_of(v["data"]["song"]["list"].as_array().into_iter().flatten(), None)))
 }

@@ -413,6 +413,9 @@ fn playable(result: &Value) -> Result<Value, String> {
     let track = match result["loadType"].as_str() {
         Some("track") => &result["data"],
         Some("search") => &result["data"][0],
+        // a video link that opened its playlist: play that video
+        Some("playlist") if result["data"]["info"]["selectedTrack"].as_u64().is_some() =>
+            &result["data"]["tracks"][result["data"]["info"]["selectedTrack"].as_u64().unwrap_or(0) as usize],
         Some("playlist") => return Err("identifier is a playlist: add it with the queue endpoint".into()),
         Some("error") => return Err(result["data"]["message"].as_str().unwrap_or("loading failed").to_string()),
         _ => return Err("nothing found for this identifier".into()),

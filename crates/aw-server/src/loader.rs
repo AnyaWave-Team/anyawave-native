@@ -69,4 +69,11 @@ mod tests {
         for i in 0..MAX_ENTRIES + 50 { c.put(i.to_string(), &json!({"loadType":"search"}), ttl); }
         assert_eq!(c.0.len(), MAX_ENTRIES);
     }
+    #[test]
+    fn a_video_link_that_opened_its_playlist_plays_that_video() {
+        let list = |selected: i64| json!({"loadType":"playlist","data":{"info":{"name":"L","selectedTrack":selected},"tracks":[{"encoded":"a"},{"encoded":"b"}]}});
+        assert_eq!(crate::playable(&list(1)), Ok(json!("b")));
+        assert!(crate::playable(&list(-1)).is_err(), "a plain playlist belongs in the queue");
+        assert!(crate::playable(&list(9)).is_err());
+    }
 }

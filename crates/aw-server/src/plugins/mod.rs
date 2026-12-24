@@ -32,7 +32,9 @@
 //!           AW_PREFETCH=16 (searches at once when a playlist is loaded, to have its audio ready; 0 = off)
 //!           AW_PLUGIN_TIMEOUT_SECONDS=30 (a load that takes longer gives an error; 0 = no deadline)
 //!           AW_PLUGIN_MAX_PARALLEL=16 (loads running at the same time; more get "busy"; 0 = no limit)
-//! Plugin code must never panic: the release build uses panic = "abort", so a panic would stop the whole server.
+//! A plugin whose service stops answering is paused for a minute at a time (health.rs, `GET /v5/plugins`).
+//! Plugin code must not panic: the load runs on its own thread, so a panic only ends that load, but the caller then
+//! gets no useful message.
 use crate::bootlog;
 use serde_json::{json, Value};
 use std::{
@@ -46,6 +48,7 @@ mod applemusic;
 mod audius;
 mod bandcamp;
 mod deezer;
+mod health;
 mod joox;
 mod mixcloud;
 mod qqmusic;
@@ -75,6 +78,8 @@ pub trait Plugin: Send + Sync {
     fn handles(&self, id: &str) -> bool;
     /// blocking (network): runs on the blocking pool
     fn load(&self, id: &str) -> Result<Loaded, String>;
+    /// place of the track that link `id` points at inside the playlist it opened, -1 = none
+    fn selected(&self, _id: &str, _p: &Loaded) -> i64 { -1 }
 }
 
 static REG: OnceLock<Vec<Box<dyn Plugin>>> = OnceLock::new();
@@ -275,20 +280,26 @@ pub fn load(id: &str) -> Option<Value> {
     let p = registry().iter().find(|p| p.handles(id))?;
     if let Some(hit) = cache_get(id) { return Some(hit); }
     if let Some(why) = bad_identifier(id) { return Some(crate::load_error(why.to_string())); }
+    if let Some(left) = health::paused(p.name()) {
+        return Some(crate::load_error(format!("{}: the service is not answering, next try in {} s", p.name(), left.as_secs() + 1)));
+    }
     let lim = limits();
     let Some(slot) = Slot::take(lim.max_parallel) else {
         return Some(crate::load_error("plugins are busy, try again in a moment".to_string()));
     };
     let plugin: &'static dyn Plugin = &**p;
     let owned = id.to_string();
+    let t0 = Instant::now();
     let result = match run_with_deadline(lim.timeout, move || { let _slot = slot; plugin.load(&owned) }) {
         Ok(r) => r,
         Err(why) => Err(format!("{}: {why}", p.name())),
     };
+    health::record(p.name(), t0.elapsed(), result.as_ref().err().map(String::as_str));
+    let selected = result.as_ref().map_or(-1, |r| p.selected(id, r));
     let out = match result {
         Ok(Loaded::Track(t)) => json!({"loadType":"track","data":t}),
         Ok(Loaded::Playlist { name, tracks }) => json!({"loadType":"playlist","data":{
-            "info":{"name":name,"selectedTrack":-1},"pluginInfo":{},"tracks":tracks}}),
+            "info":{"name":name,"selectedTrack":selected},"pluginInfo":{},"tracks":tracks}}),
         Ok(Loaded::Search(v)) if !v.is_empty() => json!({"loadType":"search","data":v}),
         Ok(_) => json!({"loadType":"empty","data":{}}),
         Err(e) => crate::load_error(e),
@@ -307,6 +318,17 @@ pub fn describe() -> Value {
         .collect();
     v.extend(remote::describe());
     Value::Array(v)
+}
+
+/// for GET /v5/plugins
+pub fn status() -> Value {
+    registry().iter().map(|p| {
+        let mut v = health::view(p.name());
+        v["name"] = json!(p.name());
+        v["description"] = json!(p.describes());
+        v["sourceName"] = json!(p.source_name());
+        v
+    }).collect()
 }
 
 /// A player event (TrackStartEvent, TrackEndEvent, ...) for the remote plugins that asked for it. Never blocks.

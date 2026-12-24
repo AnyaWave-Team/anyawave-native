@@ -1,7 +1,7 @@
 //! Helpers shared by the plugins: HTTP, URL parsing, scraping.
 use aw_engine::sources::soundcloud::host_of;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
@@ -34,9 +34,13 @@ pub fn short_url(u: &str) -> &str {
     u.split(|c| c == '?' || c == '#').next().unwrap_or(u)
 }
 
+/// no new attempt once a request has already taken this long: someone is waiting, and a dead host stays dead
+const RETRY_WINDOW: Duration = Duration::from_secs(4);
+
 /// GET as text. Tries up to 3 times on network errors, HTTP 429 and 5xx (short pauses); other HTTP errors fail at once.
 /// Error messages never contain the query string.
 pub fn get(a: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    let t0 = Instant::now();
     for attempt in 0..3u64 {
         let mut req = a.get(url);
         for (k, v) in headers {
@@ -51,7 +55,7 @@ pub fn get(a: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Result<Strin
             }
             Err(ureq::Error::Transport(t)) => format!("GET {}: {}", short_url(url), t.kind()),
         };
-        if attempt == 2 { return Err(err); }
+        if attempt == 2 || t0.elapsed() > RETRY_WINDOW { return Err(err); }
         std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
     }
     Err(format!("GET {}: no attempt was made", short_url(url)))
