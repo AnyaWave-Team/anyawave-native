@@ -44,14 +44,15 @@ Unknown body fields are refused, also inside `filters` and `crossfade`. Bodies a
 | `PUT P/snapshot` | the body `GET P/snapshot` returned (up to 2 MiB) |
 
 ## WebSocket
-`GET /v5/websocket` with `Authorization` and `User-Id` (the bot's user id). It only sends: commands go over REST.
-Every message is a JSON object with a `type`.
+`GET /v5/websocket` with `Authorization` and `User-Id` (the bot's user id). Every message is a JSON object with a `type`.
 
 | `type` | Fields |
 |---|---|
 | `ready` | `sessionId`, `resumed`, `resuming`, `timeoutSeconds`, `players` (guild ids) |
 | `player` | `guildId`, `player`: like `GET P`, but `queue` is only `{length, repeat, revision}` |
+| `position` | `guildId`, `positionMs`, `pingMs` (every 5 s while playing) |
 | `playerDestroyed` | `guildId` |
+| `response` | `id`, `status`, `body`: the answer to a `request` |
 | `trackStart` | `guildId`, `track` |
 | `trackEnd` | `guildId`, `track`, `reason` |
 | `trackException` | `guildId`, `track`, `error{message,severity}` |
@@ -60,12 +61,25 @@ Every message is a JSON object with a `type`.
 | `voiceClosed` | `guildId`, `code`, `reason`, `byRemote` |
 | `stats` | like `GET /v5/node`, plus `frameStats` (once a minute) |
 
-`player` is sent for every player on connect, then on each change (checked twice a second) and every 10 s while
-playing. Read the queue over REST when `revision` changes.
+`player` is sent for every player on connect, then on each change (checked twice a second, and right after a
+request). Read the queue over REST when `revision` changes.
 
 Without resuming, the session and its players are destroyed when the socket closes. To keep them, send
 `PATCH /v5/sessions/{sessionId}` with `resuming: true`, then reconnect within `timeoutSeconds` with the header
 `Session-Id`. Events from the gap are delivered after `ready`.
+
+### Commands over the socket
+```json
+{"type":"request","id":"1","method":"POST","path":"/players/123/actions","body":{"type":"pause"}}
+{"type":"response","id":"1","status":200,"body":{"guildId":"123","status":"paused"}}
+```
+(the response body is shortened here: it is what REST returns.)
+`path` starts with `/players` (of this session), `/tracks`, `/presets` or `/node`, and takes the same methods and
+bodies as REST. `ifMatch` and `idempotencyKey` stand for the two headers. A response without content has `body: null`.
+
+Requests about the same player run in the order sent; different players do not wait for each other. At most 32 run
+at once (429 beyond that). A request already accepted is still carried out if the socket closes, but its response
+is not kept, so use `idempotencyKey` when you may have to send it again.
 
 ## Editing the queue safely
 `GET P` and the queue answers carry `revision` (also sent as `ETag`). Send it back as `If-Match` on a queue edit:

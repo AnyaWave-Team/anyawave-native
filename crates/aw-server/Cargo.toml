@@ -11,6 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
+tower = { version = "0.5", features = ["util"] }   # runs WebSocket requests through the REST router
 axum = { version = "0.7", features = ["ws"] }
 tracing-subscriber = "0.3"
 mimalloc = "0.1"
