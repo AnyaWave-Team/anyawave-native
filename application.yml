@@ -67,6 +67,7 @@ sources:
   soundcloud_client_secret: '' # -> AW_SOUNDCLOUD_CLIENT_SECRET
 
   spotify_mode: ''             # -> AW_SPOTIFY_MODE
+  # the two Spotify keys are only needed for spsearch: (links work without them)
   spotify_client_id: ''        # -> AW_SPOTIFY_CLIENT_ID      (developer.spotify.com/dashboard)
   spotify_client_secret: ''    # -> AW_SPOTIFY_CLIENT_SECRET
   spotify_market: ''           # -> AW_SPOTIFY_MARKET         (2 letters, default US)

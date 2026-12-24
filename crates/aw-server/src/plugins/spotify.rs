@@ -1,13 +1,27 @@
 //! Spotify: metadata only (title, artists, length, cover). Audio is matched on SoundCloud.
 //! Spotify's official API now needs a Premium developer account and removed ISRC, so this reads the public embed
 //! page of each item (no login, no key). Limits: playlists and albums show their first ~50 tracks, artists their top
-//! tracks, and there is no search. Unofficial: it can break if Spotify changes the embed page.
+//! tracks. Unofficial: it can break if Spotify changes the embed page.
+//! Search (`spsearch:`) is the one thing that needs the official API: set AW_SPOTIFY_CLIENT_ID and
+//! AW_SPOTIFY_CLIENT_SECRET (developer.spotify.com/dashboard; Spotify asks the app owner for Premium) and
+//! optionally AW_SPOTIFY_MARKET (2 letters, default US). It returns at most 10 tracks. Links never need the keys.
 use super::util::{get, meta_track, path_segments, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 pub struct Spotify;
+
+const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
+const SEARCH_URL: &str = "https://api.spotify.com/v1/search";
+/// the most the search endpoint gives in one answer
+const SEARCH_LIMIT: usize = 10;
+static TOKEN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 fn ok_ref(t: &str, i: &str) -> Option<(String, String)> {
     if matches!(t, "track" | "album" | "playlist" | "artist") && !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -59,23 +73,102 @@ fn track_meta(t: &Value, sid: &str, cover: Option<String>) -> Option<Meta> {
     let author = { let a = artists_of(t); if a.is_empty() { "Unknown".to_string() } else { a } };
     Some(Meta {
         identifier: sid.to_string(), title, author,
-        length_ms: t["duration"].as_u64().or_else(|| t["durationMs"].as_u64()).unwrap_or(0),
+        length_ms: ["duration", "durationMs", "duration_ms"].iter().find_map(|k| t[*k].as_u64()).unwrap_or(0),
         uri: format!("https://open.spotify.com/track/{sid}"),
         artwork: cover_of(t).or(cover), isrc: None,
     })
 }
 
+// ------------------------------------------------------------------ search (official API, client credentials)
+fn env_trim(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// a two-letter country code, uppercase; anything else becomes "US"
+fn market(v: &str) -> String {
+    if v.len() == 2 && v.chars().all(|x| x.is_ascii_alphabetic()) { v.to_ascii_uppercase() } else { "US".to_string() }
+}
+
+fn fetch_token(a: &ureq::Agent, id: &str, secret: &str) -> Result<(String, Duration), String> {
+    let basic = STANDARD.encode(format!("{id}:{secret}"));
+    let res = a.post(TOKEN_URL)
+        .set("Authorization", &format!("Basic {basic}"))
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string("grant_type=client_credentials");
+    let text = match res {
+        Ok(r) => r.into_string().map_err(|e| format!("spotify: unreadable login answer ({e})"))?,
+        Err(ureq::Error::Status(c, _)) if matches!(c, 400 | 401 | 403) => {
+            return Err("spotify: the client ID / secret were rejected (check AW_SPOTIFY_CLIENT_ID and AW_SPOTIFY_CLIENT_SECRET)".into());
+        }
+        Err(ureq::Error::Status(c, _)) => return Err(format!("spotify: login answered HTTP {c}")),
+        Err(ureq::Error::Transport(t)) => return Err(format!("spotify: login failed ({})", t.kind())),
+    };
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("spotify: login answer is not JSON ({e})"))?;
+    let token = v["access_token"].as_str().ok_or("spotify: the login answer has no access_token")?.to_string();
+    let secs = v["expires_in"].as_u64().unwrap_or(3600);
+    Ok((token, Duration::from_secs(secs.saturating_sub(120).max(60))))
+}
+
+fn token(a: &ureq::Agent, force: bool) -> Result<String, String> {
+    let (Some(id), Some(secret)) = (env_trim("AW_SPOTIFY_CLIENT_ID"), env_trim("AW_SPOTIFY_CLIENT_SECRET")) else {
+        return Err("spotify: search needs AW_SPOTIFY_CLIENT_ID and AW_SPOTIFY_CLIENT_SECRET (developer.spotify.com/dashboard). Links work without them; or use scsearch: / ytsearch:".into());
+    };
+    if !force {
+        if let Ok(g) = TOKEN.lock() {
+            if let Some((t, until)) = g.as_ref() {
+                if Instant::now() < *until { return Ok(t.clone()); }
+            }
+        }
+    }
+    let (t, life) = fetch_token(a, &id, &secret)?;
+    if let Ok(mut g) = TOKEN.lock() { *g = Some((t.clone(), Instant::now() + life)); }
+    Ok(t)
+}
+
+/// the tracks of a /v1/search answer
+fn search_tracks(v: &Value) -> Vec<Value> {
+    v["tracks"]["items"].as_array().into_iter().flatten()
+        .filter_map(|t| {
+            let (_, sid) = ok_ref("track", t["id"].as_str()?)?;
+            // the API lists the largest cover first
+            let cover = t["album"]["images"][0]["url"].as_str().map(|s| s.to_string());
+            let mut m = track_meta(t, &sid, cover)?;
+            m.isrc = t["external_ids"]["isrc"].as_str().map(|s| s.to_string());
+            Some(meta_track("spotify", &m))
+        })
+        .take(SEARCH_LIMIT)
+        .collect()
+}
+
+/// a 401 gets one new token and one more try
+fn search(a: &ureq::Agent, query: &str) -> Result<Loaded, String> {
+    if query.is_empty() { return Ok(Loaded::Empty); }
+    let url = format!("{SEARCH_URL}?type=track&limit={SEARCH_LIMIT}&market={}&q={}",
+        market(&env_trim("AW_SPOTIFY_MARKET").unwrap_or_default()), sc::enc(query));
+    let mut attempt = 0;
+    loop {
+        let auth = format!("Bearer {}", token(a, attempt > 0)?);
+        match get(a, &url, &[("Authorization", auth.as_str())]) {
+            Ok(text) => {
+                let v: Value = serde_json::from_str(&text).map_err(|e| format!("spotify: search answer is not JSON ({e})"))?;
+                return Ok(Loaded::Search(search_tracks(&v)));
+            }
+            Err(e) if attempt == 0 && e.contains("HTTP 401") => attempt += 1,
+            Err(e) if e.contains("HTTP 403") => return Err("spotify: search was refused (HTTP 403). Check that the app owner has Spotify Premium".into()),
+            Err(e) => return Err(format!("spotify: {e}")),
+        }
+    }
+}
+
 impl Plugin for Spotify {
     fn name(&self) -> &'static str { "spotify" }
-    fn describes(&self) -> &'static str { "metadata only (track / album / playlist / artist links), audio from SoundCloud" }
+    fn describes(&self) -> &'static str { "metadata only (track / album / playlist / artist links, spsearch: with API keys), audio from SoundCloud" }
     fn source_name(&self) -> &'static str { "spotify" }
     fn handles(&self, id: &str) -> bool {
         id.starts_with("spsearch:") || id.starts_with("spotify:") || sc::host_of(id).map(|h| h == "open.spotify.com").unwrap_or(false)
     }
     fn load(&self, id: &str) -> Result<Loaded, String> {
-        if id.starts_with("spsearch:") {
-            return Err("spotify: search is not available (no public API). Paste a Spotify link, or use scsearch: / ytsearch:".into());
-        }
+        if let Some(q) = id.strip_prefix("spsearch:") { return search(&sc::agent(), q.trim()); }
         let (kind, sid) = parse_ref(id).ok_or("spotify: unsupported link (tracks, albums, playlists and artists only)")?;
         let a = sc::agent();
         let html = get(&a, &format!("https://open.spotify.com/embed/{kind}/{sid}"), &[("Accept-Language", "en-US,en;q=0.9")])?;
@@ -98,5 +191,47 @@ impl Plugin for Spotify {
         if tracks.is_empty() { return Err("spotify: no tracks found".into()); }
         let name = pick(e, &["name", "title"]).unwrap_or_else(|| "Spotify playlist".to_string());
         Ok(Loaded::Playlist { name, tracks })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn links_and_uris_are_read() {
+        let want = Some(("track".to_string(), "4uLU6hMCjMI75M1A2tKUQC".to_string()));
+        assert_eq!(parse_ref("https://open.spotify.com/intl-th/track/4uLU6hMCjMI75M1A2tKUQC?si=x"), want);
+        assert_eq!(parse_ref("spotify:track:4uLU6hMCjMI75M1A2tKUQC"), want);
+        assert_eq!(parse_ref("https://open.spotify.com/show/abc"), None);
+        assert_eq!(parse_ref("https://example.com/track/abc"), None);
+    }
+
+    #[test]
+    fn a_search_answer_becomes_tracks() {
+        let v = json!({"tracks":{"items":[
+            {"id":"abc123","name":"Song","duration_ms":200000,"artists":[{"name":"A"},{"name":"B"}],
+             "album":{"images":[{"url":"https://i.example/big"},{"url":"https://i.example/small"}]},
+             "external_ids":{"isrc":"USAAA0000001"}},
+            {"id":"../x","name":"bad id"},
+            null]}});
+        let t = search_tracks(&v);
+        assert_eq!(t.len(), 1);
+        let info = &t[0]["info"];
+        assert_eq!(info["title"], "Song");
+        assert_eq!(info["author"], "A, B");
+        assert_eq!(info["length"], 200000);
+        assert_eq!(info["artworkUrl"], "https://i.example/big");
+        assert_eq!(info["isrc"], "USAAA0000001");
+        assert_eq!(info["uri"], "https://open.spotify.com/track/abc123");
+        assert!(search_tracks(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn market_is_two_letters() {
+        assert_eq!(market("th"), "TH");
+        assert_eq!(market(""), "US");
+        assert_eq!(market("t&"), "US");
     }
 }

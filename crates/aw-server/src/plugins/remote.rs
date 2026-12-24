@@ -20,7 +20,8 @@ use std::{
 
 pub const PROTOCOL: &str = "aw-plugin/1";
 /// names that belong to the built-in plugins
-const RESERVED: [&str; 9] = ["soundcloud", "youtube", "spotify", "applemusic", "deezer", "tidal", "http", "audius", "remote"];
+const RESERVED: [&str; 14] = ["soundcloud", "youtube", "spotify", "applemusic", "deezer", "tidal", "audius", "bandcamp",
+    "qqmusic", "joox", "amazonmusic", "radio", "http", "remote"];
 const MAX_PLUGINS: usize = 20;
 /// events waiting for one plugin; when it is full new events for that plugin are dropped (the server never waits)
 const QUEUE: usize = 256;
@@ -415,6 +416,15 @@ mod tests {
         assert!(manifest(json!({"name":"youtube","url":"http://x"})).unwrap_err().contains("reserved"));
         assert!(manifest(json!({"name":"a","url":"ftp://x"})).unwrap_err().contains("http"));
         assert!(manifest(json!({"name":"a","url":"http://x","protocol":"aw-plugin/9"})).unwrap_err().contains("protocol"));
+    }
+
+    #[test]
+    fn every_built_in_name_is_reserved() {
+        // init() falls back to this list; a new built-in plugin must be added to RESERVED too
+        let built_in = include_str!("mod.rs").split("_ => [").nth(1).and_then(|s| s.split(']').next()).unwrap();
+        for name in built_in.split(',').map(|s| s.trim().trim_matches('"')) {
+            assert!(manifest(json!({"name":name,"url":"http://x"})).unwrap_err().contains("reserved"), "{name}");
+        }
     }
 
     #[test]
