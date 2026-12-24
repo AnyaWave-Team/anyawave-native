@@ -3,6 +3,9 @@
 //! What it adds over v4: one error shape with stable codes, unknown fields are refused, the player and its queue
 //! come back in one answer, queue edits can be guarded with `If-Match`, and POSTs can be retried safely with
 //! `Idempotency-Key`.
+mod extras;
+pub use extras::Sleep;
+
 use crate::{self as v4, get_session, queue, stop_track, App, Player, Session};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -41,6 +44,7 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route(&format!("{P}/queue/items/:index"), axum::routing::delete(queue_remove))
         .route(&format!("{P}/queue/move"), post(queue_move))
         .route(&format!("{P}/queue/shuffle"), post(queue_shuffle))
+        .merge(extras::routes(P))
         .route_layer(axum::middleware::from_fn_with_state(app, crate::require_auth))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -100,7 +104,7 @@ fn player_view(p: &Player) -> Value {
         "paused": p.paused, "volume": p.volume, "filters": p.filters, "crossfade": v4["crossfade"],
         "voice": {"connected": v4["state"]["connected"], "pingMs": v4["state"]["ping"],
                   "endpoint": v4["voice"]["endpoint"], "channelId": v4["voice"]["channelId"]},
-        "queue": queue_view(p)})
+        "queue": queue_view(p), "sleep": extras::sleep_view(p)})
 }
 
 fn with_etag(status: StatusCode, body: Value) -> Response {
@@ -236,7 +240,7 @@ fn check_crossfade(v: &Value) -> Result<(), String> {
 async fn index() -> Json<Value> {
     Json(json!({"api": "v5", "stability": "preview",
         "limits": {"bodyBytes": MAX_BODY, "queueTracks": queue::MAX_QUEUE, "queriesPerAdd": queue::MAX_ADD_IDENTIFIERS, "idempotencyKeySeconds": KEY_TTL.as_secs()},
-        "features": ["queueRevision", "idempotencyKey", "relativeSeek"]}))
+        "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets"]}))
 }
 
 async fn node(State(app): State<Arc<App>>) -> Json<Value> {
@@ -411,7 +415,7 @@ async fn action(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids
 /// run one guarded queue edit and answer with the v5 queue
 fn edit(app: &Arc<App>, h: &HeaderMap, sid: &str, gid: &str, create: bool,
         f: impl FnOnce(&mut Player, &Arc<Session>) -> Result<(), Reply>) -> Response {
-    let (status, out) = queue::with_player(app, h, sid, gid, create, |p, sess| { check_revision(h, p)?; f(p, sess) });
+    let (status, out) = queue::with_player(app, h, sid, gid, create, |p, sess| { check_revision(h, p)?; extras::remember(p, |p| f(p, sess)) });
     if !status.is_success() { return (status, out).into_response(); }
     answer(read(app, sid, gid, queue_view))
 }

@@ -29,6 +29,13 @@ Unknown body fields are refused, also inside `filters` and `crossfade`. Bodies a
 | `DELETE P/queue/items/{index}` | |
 | `POST P/queue/move` | `{"from":0,"to":3}` |
 | `POST P/queue/shuffle` | |
+| `POST P/queue/undo` | |
+| `POST P/queue/jump` | `{"index":3}` |
+| `POST P/queue/dedupe` | |
+| `GET P/sleep`, `DELETE P/sleep` | |
+| `PUT P/sleep` | `{"afterMs":1800000,"action":"pause"\|"stop"}` |
+| `GET P/events` | |
+| `GET /v5/presets` | |
 
 ## Editing the queue safely
 `GET P` and the queue answers carry `revision` (also sent as `ETag`). Send it back as `If-Match` on a queue edit:
@@ -37,3 +44,20 @@ if the queue changed in the meantime, nothing happens and the answer is 412.
 ## Retrying safely
 Send `Idempotency-Key: <unique text>` with `POST P/queue/items` or `POST P/actions`. A repeat within 10 minutes
 does nothing and returns the current state with `Idempotent-Replay: true`. Keys are kept in memory only.
+
+## Live events
+`GET P/events` is a server-sent event stream. Each `player` event carries the same body as `GET P`: one right away,
+one on every change (checked twice a second, so very short changes can be missed), and one every 10 s while playing.
+The stream ends when the player is destroyed. At most 64 streams are open at once (429 beyond that).
+It needs the `Authorization` header, so a browser's `EventSource` cannot open it directly.
+
+## Undo, jump, dedupe
+`queue/undo` takes back the last v5 queue edit (add, remove, move, shuffle, clear, dedupe), up to 5 steps. It only
+works while the queue is still what that edit left: once a track has moved on, or another API changed the queue,
+the answer is 409. It does not stop a track that already started, and does not undo `repeat`.
+`queue/jump` plays the track at `index` now. The tracks before it are dropped (with `repeat: queue` they go to the back).
+`queue/dedupe` removes songs that are already playing or earlier in the queue (same source and identifier).
+
+## Sleep timer
+`PUT P/sleep` pauses (default) or stops playback after `afterMs` (1 s to 24 h). A new one replaces the old one.
+The player view shows it as `sleep: {remainingMs, action}` or `null`. Kept in memory only.

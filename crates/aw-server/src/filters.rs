@@ -84,6 +84,20 @@ fn preset(kv: &mut Kv, name: &str) -> usize {
     n
 }
 
+/// what a preset does, for clients that show it: its EQ bands, and its other settings by DSP key
+pub fn describe(name: &str) -> Value {
+    let mut kv: Kv = Vec::new();
+    let n = preset(&mut kv, name);
+    let get = |k: String| kv.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
+    let kinds = ["peaking", "lowshelf", "highshelf", "lowpass", "highpass"];
+    let bands: Vec<Value> = (0..n).map(|i| {
+        let kind = get(format!("eq.{i}.type")).and_then(|t| kinds.iter().find(|k| type_id(k) as f64 == t));
+        serde_json::json!({"type": kind, "frequencyHz": get(format!("eq.{i}.freq")), "gainDb": get(format!("eq.{i}.gain")), "q": get(format!("eq.{i}.q"))})
+    }).collect();
+    let other: serde_json::Map<String, Value> = kv.iter().filter(|(k, _)| !k.starts_with("eq.")).map(|(k, v)| (k.clone(), serde_json::json!(v))).collect();
+    serde_json::json!({"name": name, "bands": bands, "settings": other})
+}
+
 pub fn presets() -> &'static [&'static str] {
     &["flat", "anya", "bassboost", "bassboost_extreme", "treble", "vocal", "loudness", "clarity", "warm", "telephone",
       "nightcore", "slowed", "vaporwave", "chipmunk", "deep", "8d", "karaoke"]

@@ -105,6 +105,8 @@ struct Player {
     xfade_smart: bool,
     end_time: Option<u64>,        // Lavalink endTime (ms)
     queue: queue::Queue,
+    /// v5 sleep timer
+    sleep: Option<v5::Sleep>,
     // TrackStuckEvent detection
     last_pos: u64,
     last_move: Instant,
@@ -435,7 +437,7 @@ fn new_player(sess: &Arc<Session>, gid: u64) -> Player {
         chain: Arc::new(Mutex::new(FilterChain::new(48000))), ctl: None, track: None, volume: 100, paused: false,
         filters: json!({}), vtx,
         next_track: None, next_manual: false, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart(),
-        end_time: None, queue: Default::default(), last_pos: 0, last_move: Instant::now(), stuck_sent: false }
+        end_time: None, queue: Default::default(), sleep: None, last_pos: 0, last_move: Instant::now(), stuck_sent: false }
 }
 
 /// voice-thread events -> Lavalink WebSocket events

@@ -33,6 +33,8 @@ pub struct Queue {
     pub history: VecDeque<Value>,
     pub repeat: Repeat,
     pub armed: Option<From_>,
+    /// v5 undo: (the queue before an edit, fingerprint of the queue that edit left behind)
+    pub undo: Vec<(VecDeque<Value>, String)>,
 }
 
 impl Queue {
@@ -125,6 +127,35 @@ pub fn advance(p: &mut Player, sess: &Arc<Session>, old: Value, failed: bool) {
         Some((t, _)) => { play_now(p, sess, t); arm(p, sess); }
         None => emit(sess, json!({"op":"event","type":"QueueEndEvent","guildId":p.gid.to_string()})),
     }
+}
+
+/// leave the current track for the head of the queue
+fn skip(p: &mut Player, sess: &Arc<Session>) -> Result<(), Reply> {
+    let Some(cur) = p.track.clone() else { return Err(fail(StatusCode::CONFLICT, "nothing is playing")) };
+    // skip leaves a repeated track behind
+    let next = p.queue.items.pop_front();
+    match next {
+        Some(t) => {
+            if xfade::try_crossfade(p, &t, 0) { p.queue.armed = Some(From_::Items); }   // bookkeeping happens at the hand-off
+            else { if p.queue.repeat == Repeat::Queue { p.queue.items.push_back(cur); } play_now(p, sess, t); }
+        }
+        None if p.queue.repeat == Repeat::Queue => play_now(p, sess, cur),
+        None => stop_track(p, sess, "stopped"),
+    }
+    Ok(())
+}
+
+/// play the queued track at `index` now; the ones before it are dropped (kept, at the back, with repeat=queue)
+pub fn jump(p: &mut Player, sess: &Arc<Session>, index: usize) -> Result<(), Reply> {
+    if index >= p.queue.items.len() { return Err(fail(StatusCode::NOT_FOUND, "no track at that index")); }
+    if p.track.is_none() { return Err(fail(StatusCode::CONFLICT, "nothing is playing")); }
+    pass_over(&mut p.queue, index);
+    skip(p, sess)
+}
+
+fn pass_over(q: &mut Queue, n: usize) {
+    let passed: Vec<Value> = q.items.drain(..n).collect();
+    if q.repeat == Repeat::Queue { q.items.extend(passed); }
 }
 
 pub fn view(q: &Queue, next: Option<&Value>) -> Value {
@@ -226,20 +257,7 @@ pub async fn action(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid, w
                 _ => Err(fail(StatusCode::BAD_REQUEST, "from and to must be indexes inside the queue")),
             }
         }
-        "skip" => {
-            let Some(cur) = p.track.clone() else { return Err(fail(StatusCode::CONFLICT, "nothing is playing")) };
-            // skip leaves a repeated track behind
-            let next = p.queue.items.pop_front();
-            match next {
-                Some(t) => {
-                    if xfade::try_crossfade(p, &t, 0) { p.queue.armed = Some(From_::Items); }   // bookkeeping happens at the hand-off
-                    else { if p.queue.repeat == Repeat::Queue { p.queue.items.push_back(cur); } play_now(p, sess, t); }
-                }
-                None if p.queue.repeat == Repeat::Queue => play_now(p, sess, cur),
-                None => stop_track(p, sess, "stopped"),
-            }
-            Ok(())
-        }
+        "skip" => skip(p, sess),
         "previous" => {
             let Some(prev) = p.queue.history.pop_back() else { return Err(fail(StatusCode::CONFLICT, "no previous track")) };
             let current = p.track.clone();
@@ -255,6 +273,15 @@ pub async fn action(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid, w
 mod tests {
     use super::*;
     fn q(n: &[u8], repeat: Repeat) -> Queue { Queue { items: n.iter().map(|i| json!(i)).collect(), repeat, ..Default::default() } }
+    #[test]
+    fn jumping_drops_or_recycles_what_is_passed_over() {
+        let mut a = q(&[1, 2, 3], Repeat::Off);
+        pass_over(&mut a, 2);
+        assert_eq!(a.items, [json!(3)]);
+        let mut b = q(&[1, 2, 3], Repeat::Queue);
+        pass_over(&mut b, 2);
+        assert_eq!(b.items, [json!(3), json!(1), json!(2)]);
+    }
     #[test]
     fn order_and_repeat_modes() {
         let cur = json!(0);
