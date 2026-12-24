@@ -10,7 +10,7 @@
 //! (at most every 10 s); with AW_LOG_VERBOSE a stats line per shard is logged every AW_LOG_STATS_SECS seconds
 //! (players, how late the ticks started, how long the work took) and every player joining / leaving is logged.
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Sender, RecvTimeoutError};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,9 @@ impl Window {
 
 fn env_u(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
+/// how often an empty shard looks at its stop flag
+const IDLE_WAIT: Duration = Duration::from_millis(500);
+
 pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
     let (tx, rx) = channel::<Box<dyn Tickable>>();
     let spin = Duration::from_micros(env_u("AW_SPIN_US", 0));
@@ -79,6 +82,19 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
         let mut win = Window::new();
         let (mut warn_late, mut warn_work, mut warn_sync) = (crate::vlog::Throttle::new(), crate::vlog::Throttle::new(), crate::vlog::Throttle::new());
         while !stop.load(Ordering::Relaxed) {
+            // no players: sleep until one arrives instead of ticking (and spinning) for nothing
+            if players.is_empty() {
+                match rx.recv_timeout(IDLE_WAIT) {
+                    Ok(p) => {
+                        players.push(p);
+                        tracing::debug!("shard {nm}: player added, {} on this shard", players.len());
+                        next = Instant::now() + period;
+                        win = Window::new();
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
             while let Ok(p) = rx.try_recv() { players.push(p); tracing::debug!("shard {nm}: player added, {} on this shard", players.len()); }
             let now = Instant::now();
             if now + spin < next { std::thread::sleep(next - now - spin); }
