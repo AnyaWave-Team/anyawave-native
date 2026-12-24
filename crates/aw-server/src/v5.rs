@@ -1,4 +1,4 @@
-//! AnyaWave API v5 (docs/api-v5.md). It runs next to the Lavalink v4 API and drives the same players.
+//! AnyaWave API v.1.3, served under /v5 (docs/api-v5.md). It runs next to the Lavalink v4 API and drives the same players.
 //!
 //! What it adds over v4: one error shape with stable codes, unknown fields are refused, the player and its queue
 //! come back in one answer, queue edits can be guarded with `If-Match`, and POSTs can be retried safely with
@@ -240,7 +240,7 @@ fn check_crossfade(v: &Value) -> Result<(), String> {
 
 // ------------------------------------------------------------------ node and tracks
 async fn index() -> Json<Value> {
-    Json(json!({"api": "v5", "stability": "preview",
+    Json(json!({"name": "AnyaWave API v.1.3", "api": "v5", "stability": "preview",
         "limits": {"bodyBytes": MAX_BODY, "queueTracks": queue::MAX_QUEUE, "queriesPerAdd": queue::MAX_ADD_IDENTIFIERS, "idempotencyKeySeconds": KEY_TTL.as_secs()},
         "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets", "fairQueue", "queueTimeline", "snapshot", "websocket"]}))
 }

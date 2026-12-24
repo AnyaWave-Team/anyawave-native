@@ -1,6 +1,6 @@
-# AnyaWave API v5 (preview)
+# AnyaWave API v.1.3 (preview)
 
-Runs next to the Lavalink v4 API and drives the same players. Connect to `/v5/websocket` to get a `sessionId`
+Served under `/v5`. Runs next to the Lavalink v4 API and drives the same players. Connect to `/v5/websocket` to get a `sessionId`
 and events (v4's WebSocket also works). Every request needs `Authorization: <password>`. The shapes may still change.
 
 ## Errors
