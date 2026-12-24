@@ -198,7 +198,7 @@ fn decode_and_find(token: &str) -> Result<String, (String, bool)> {
 
 // ------------------------------------------------------------------ title cleaning
 const NOISE: [&str; 13] = ["official", "video", "audio", "lyric", "visualizer", "mv", "m/v", "hd", "hq", "4k", "explicit", "clip", "music"];
-const BAD: [&str; 29] = ["remix", "rework", "edit", "mashup", "blend", "bootleg", "hardstyle", "amapiano", "techno", "salsa", "afro house",
+const BAD: [&str; 33] = ["inst", "インスト", "hard mix", "pop punk", "remix", "rework", "edit", "mashup", "blend", "bootleg", "hardstyle", "amapiano", "techno", "salsa", "afro house",
     "cover", "karaoke", "instrumental", "sped up", "speed up", "slowed", "nightcore", "8d", "8bit", "reverb", "bass boosted", "live",
     "acoustic", "piano", "tribute", "reaction", "คัฟเวอร์", "คาราโอเกะ"];
 /// endings that are not part of a song name ("Song - Artist Official Music Video")
@@ -251,6 +251,26 @@ fn cut_tail_noise(s: &str) -> String {
     t
 }
 
+/// words that describe the release, not the song: uploads usually leave them out
+fn is_edition(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("remaster") || low.contains("single version") || low.starts_with("from ") || low.starts_with("with ")
+}
+
+/// "Song - Remastered 2011", "Song (2013 Remaster)", "Song (with X)" -> "Song"
+fn strip_edition(s: &str) -> String {
+    let mut t = s.to_string();
+    if let Some((a, b)) = t.rsplit_once(" - ") {
+        if is_edition(b) { t = a.to_string(); }
+    }
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        let Some(i) = t.rfind(open) else { continue };
+        let Some(j) = t[i..].find(close).map(|j| i + j) else { continue };
+        if i > 0 && is_edition(&t[i + 1..j]) { t = format!("{}{}", &t[..i], &t[j + 1..]); }
+    }
+    t.trim().to_string()
+}
+
 /// "Song (feat. X)" / "Song ft. X" -> "Song"
 fn core_song(s: &str) -> String {
     let low = s.to_ascii_lowercase();
@@ -292,7 +312,7 @@ fn has_word(hay_norm: &str, w: &str) -> bool {
 
 /// (artist, song) guesses, best first. YouTube titles are "Artist - Song" or "Song - Artist": both are tried.
 fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
-    let t = cut_tail_noise(&strip_noise(title));
+    let t = strip_edition(&cut_tail_noise(&strip_noise(title)));
     let mut pairs: Vec<(String, String)> = Vec::new();
     match (src == "youtube", t.split_once(" - ")) {
         (true, Some((l, r))) => {
@@ -371,7 +391,8 @@ fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<
     if diff.is_some_and(|d| d > 90_000) { return None; }
     if !art_n.is_empty() && !artist_ok && !diff.is_some_and(|d| d <= 5_000) { return None; }
     // another version of the song is the wrong audio, however well the rest agrees ("radio edit" is the normal one)
-    let version = ct.replace("radio edit", "");
+    let slug = if c.url.starts_with("https://soundcloud.com/") { norm(c.url.rsplit('/').next().unwrap_or("")) } else { String::new() };
+    let version = format!("{ct} | {slug}").replace("radio edit", "");
     if BAD.iter().any(|w| has_phrase(&version, w) && !has_phrase(full, w)) || (ct.contains("ฝึกร้อง") && !full.contains("ฝึกร้อง")) {
         return None;
     }
@@ -524,6 +545,16 @@ mod tests {
         assert!(get(&c("Song", "Uploader", 201_000)).is_some(), "right name and length");
         assert_eq!(get(&c("Song (Some Remix)", "Artist", 200_000)), None);
         assert!(get(&c("Song (Radio Edit)", "Artist", 200_000)).is_some());
+    }
+
+    #[test]
+    fn release_notes_are_not_part_of_the_name() {
+        for t in ["Song - Remastered 2011", "Song (2013 Remaster)", "Song (with Guest)", "Song (From \"Film\")", "Song (Single Version)"] {
+            assert_eq!(strip_edition(t), "Song", "{t}");
+        }
+        assert_eq!(strip_edition("Song (Part 2)"), "Song (Part 2)");
+        let c = Cand { title: "Song".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "https://soundcloud.com/x/song-remix".into() };
+        assert_eq!(score(&c, "Song", "Artist", "song artist", 200_000), None, "the link says remix");
     }
 
     #[test]
