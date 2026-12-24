@@ -20,9 +20,11 @@ static MISSES: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(No
 const MISS_TTL: Duration = Duration::from_secs(300);
 /// stop trying new searches after this long (the player is waiting for audio)
 const BUDGET: Duration = Duration::from_secs(8);
-/// minimum score: SoundCloud keeps the old threshold, Audius (more remixes / bootlegs) is stricter
-const MIN_SC: i32 = 25;
+/// minimum score (title 40, artist 25, length up to 30): Audius (more remixes / bootlegs) is stricter
+const MIN_SC: i32 = 50;
 const MIN_AUDIUS: i32 = 55;
+/// title, artist and length agree: take it without trying other phrasings
+const SURE: i32 = 90;
 
 const AUDIUS_API: &str = "https://api.audius.co/v1";
 const AUDIUS_APP: &str = "AnyaWave";
@@ -196,7 +198,9 @@ fn decode_and_find(token: &str) -> Result<String, (String, bool)> {
 
 // ------------------------------------------------------------------ title cleaning
 const NOISE: [&str; 13] = ["official", "video", "audio", "lyric", "visualizer", "mv", "m/v", "hd", "hq", "4k", "explicit", "clip", "music"];
-const BAD: [&str; 12] = ["remix", "cover", "karaoke", "instrumental", "sped up", "slowed", "nightcore", "8d", "reverb", "bass boosted", "mashup", "live"];
+const BAD: [&str; 29] = ["remix", "rework", "edit", "mashup", "blend", "bootleg", "hardstyle", "amapiano", "techno", "salsa", "afro house",
+    "cover", "karaoke", "instrumental", "sped up", "speed up", "slowed", "nightcore", "8d", "8bit", "reverb", "bass boosted", "live",
+    "acoustic", "piano", "tribute", "reaction", "คัฟเวอร์", "คาราโอเกะ"];
 /// endings that are not part of a song name ("Song - Artist Official Music Video")
 const TAILS: [&str; 7] = ["official music video", "official lyric video", "official video", "official audio", "official visualizer", "lyric video", "lyrics"];
 
@@ -277,7 +281,7 @@ fn clean_artist(a: &str) -> String {
 }
 
 fn norm(s: &str) -> String {
-    s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>()
+    s.to_lowercase().chars().map(|c| if c.is_alphanumeric() || ('\u{0E00}'..='\u{0E4E}').contains(&c) && c != '\u{0E3F}' { c } else { ' ' }).collect::<String>()
         .split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -329,39 +333,65 @@ fn from_sc(t: &ScTrack) -> Cand {
     Cand { title: t.title.clone(), author: t.author.clone(), duration_ms: t.duration_ms, preview_only: t.preview_only, url: t.permalink.clone() }
 }
 
-fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> i32 {
+/// text written without spaces between words (Thai, Chinese, Japanese): a phrase cannot be tested word by word
+fn unspaced(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\u{0E00}'..='\u{0E7F}' | '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}'))
+}
+
+fn has_phrase(hay_norm: &str, needle_norm: &str) -> bool {
+    if needle_norm.is_empty() { return false; }
+    if unspaced(needle_norm) {
+        // uploaders add or drop spaces freely in these scripts
+        hay_norm.replace(' ', "").contains(&needle_norm.replace(' ', ""))
+    } else {
+        has_word(hay_norm, needle_norm)
+    }
+}
+
+/// None = this is not the song. A candidate needs the song's name in its title, and then either the artist or
+/// (within a few seconds) the same length: the artist or the length alone says nothing about which song it is.
+fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<i32> {
     let ct = norm(&c.title);
     let ca = norm(&c.author);
     let song_n = norm(song);
     let art_n = norm(artist);
-    let mut s = 0i32;
-    if !song_n.is_empty() {
-        if ct.contains(&song_n) {
-            s += 40;
-        } else {
-            let toks: Vec<&str> = song_n.split(' ').collect();
-            let hit = toks.iter().filter(|t| ct.split(' ').any(|w| w == **t)).count();
-            s += (30 * hit / toks.len().max(1)) as i32;
-        }
+    if song_n.is_empty() { return None; }
+    let mut s = if has_phrase(&ct, &song_n) {
+        40
+    } else {
+        // small differences ("Pt. 2" / "Part 2"): most of a longer name must still be there
+        let toks: Vec<&str> = song_n.split(' ').collect();
+        let hit = toks.iter().filter(|t| has_word(&ct, t)).count();
+        if toks.len() < 3 || hit * 4 < toks.len() * 3 { return None; }
+        (30 * hit / toks.len()) as i32
+    };
+    let artist_ok = !art_n.is_empty()
+        && (has_phrase(&ca, &art_n) || has_phrase(&ct, &art_n) || ca.replace(' ', "").contains(&art_n.replace(' ', "")));
+    let diff = (len_ms > 0 && c.duration_ms > 0).then(|| len_ms.abs_diff(c.duration_ms));
+    if diff.is_some_and(|d| d > 90_000) { return None; }
+    if !art_n.is_empty() && !artist_ok && !diff.is_some_and(|d| d <= 5_000) { return None; }
+    // another version of the song is the wrong audio, however well the rest agrees ("radio edit" is the normal one)
+    let version = ct.replace("radio edit", "");
+    if BAD.iter().any(|w| has_phrase(&version, w) && !has_phrase(full, w)) || (ct.contains("ฝึกร้อง") && !full.contains("ฝึกร้อง")) {
+        return None;
     }
-    if !art_n.is_empty() && (ca.contains(&art_n) || ct.contains(&art_n)) { s += 25; }
-    if len_ms > 0 && c.duration_ms > 0 {
-        let d = len_ms.abs_diff(c.duration_ms);
+    if artist_ok { s += 25; }
+    // uploaded by the artist's own account
+    if !art_n.is_empty() && ca == art_n { s += 10; }
+    if let Some(d) = diff {
         s += if d <= 3_000 { 30 } else if d <= 8_000 { 20 } else if d <= 20_000 { 8 } else if d > 60_000 { -20 } else { 0 };
     }
     if c.preview_only { s -= 60; }
-    for w in BAD {
-        if has_word(&ct, w) && !has_word(full, w) { s -= 35; }
-    }
-    s
+    Some(s)
 }
 
-fn best<'a>(cands: &'a [Cand], pairs: &[(String, String)], full: &str, len_ms: u64, min: i32) -> Option<&'a Cand> {
+fn best<'a>(cands: &'a [Cand], pairs: &[(String, String)], full: &str, len_ms: u64, min: i32) -> Option<(i32, &'a Cand)> {
     cands.iter()
-        .map(|c| (pairs.iter().map(|(a, s)| score(c, s, a, full, len_ms)).max().unwrap_or(i32::MIN), c))
+        .filter_map(|c| pairs.iter().filter_map(|(a, s)| score(c, s, a, full, len_ms)).max().map(|s| (s, c)))
         .filter(|(s, _)| *s >= min)
+        // equal scores: keep the search engine's order (its first answer is the popular one)
+        .rev()
         .max_by_key(|(s, _)| *s)
-        .map(|(_, c)| c)
 }
 
 // ------------------------------------------------------------------ Audius
@@ -395,17 +425,23 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<Strin
     let t0 = Instant::now();
     let mut transient = false;
 
-    // 1) SoundCloud: stop at the first phrasing that gives an acceptable match
+    // 1) SoundCloud: stop at a sure match, else keep the best one of all phrasings
+    let mut found: Option<(i32, String)> = None;
     for q in &qs {
         if t0.elapsed() > BUDGET { transient = true; break; }
         match sc::search_streamable(q, 20) {
             Ok(v) => {
                 let cands: Vec<Cand> = v.iter().map(from_sc).collect();
-                if let Some(c) = best(&cands, &pairs, &full, len_ms, MIN_SC) { return Ok(c.url.clone()); }
+                if let Some((s, c)) = best(&cands, &pairs, &full, len_ms, MIN_SC) {
+                    if s >= SURE { return Ok(c.url.clone()); }
+                    if found.as_ref().is_none_or(|(old, _)| s > *old) { found = Some((s, c.url.clone())); }
+                }
             }
             Err(e) => { tracing::debug!("resolve: soundcloud search failed: {e}"); transient = true; }
         }
     }
+
+    if let Some((_, url)) = found { return Ok(url); }
 
     // 2) Audius: only the two most specific phrasings, stricter threshold
     let mut tried_audius = false;
@@ -415,7 +451,7 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<Strin
             if t0.elapsed() > BUDGET { transient = true; break; }
             match audius_search(q) {
                 Ok(cands) => {
-                    if let Some(c) = best(&cands, &pairs, &full, len_ms, MIN_AUDIUS) {
+                    if let Some((_, c)) = best(&cands, &pairs, &full, len_ms, MIN_AUDIUS) {
                         tracing::info!("resolve: no SoundCloud match for \"{}\", using Audius \"{}\"", qs[0], c.title);
                         return Ok(c.url.clone());
                     }
@@ -474,7 +510,26 @@ mod tests {
         let pairs = vec![("Artist".to_string(), "Song".to_string())];
         let cands = vec![remix, good];
         let b = best(&cands, &pairs, &norm("Song Artist"), 200_000, MIN_SC).unwrap();
-        assert_eq!(b.url, "good");
+        assert_eq!(b.1.url, "good");
+    }
+
+    #[test]
+    fn the_artist_or_the_length_alone_is_not_a_match() {
+        let c = |title: &str, author: &str, ms| Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: "u".into() };
+        let get = |c: &Cand| score(c, "Song", "Artist", "song artist", 200_000);
+        assert_eq!(get(&c("Other Tune", "Artist", 200_000)), None, "same artist and length, different song");
+        assert_eq!(get(&c("Song", "Someone Else", 150_000)), None, "same name, other artist and length");
+        assert_eq!(get(&c("Songbird", "Artist", 200_000)), None, "part of a word");
+        assert!(get(&c("Song", "Artist", 200_000)).unwrap() >= SURE);
+        assert!(get(&c("Song", "Uploader", 201_000)).is_some(), "right name and length");
+        assert_eq!(get(&c("Song (Some Remix)", "Artist", 200_000)), None);
+        assert!(get(&c("Song (Radio Edit)", "Artist", 200_000)).is_some());
+    }
+
+    #[test]
+    fn thai_names_keep_their_marks_and_may_be_spaced_differently() {
+        assert_eq!(norm("ไม่รู้"), "ไม่รู้");
+        assert!(has_phrase(&norm("เพลง ไม่ รู้ - ศิลปิน"), &norm("ไม่รู้")));
     }
 
     #[test]
