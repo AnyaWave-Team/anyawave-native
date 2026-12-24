@@ -170,20 +170,10 @@ pub fn wrap(video_id: &str, matched: String) -> String {
     if config().is_some() && valid_id(video_id) { format!("{PREFIX}{video_id}:{matched}") } else { matched }
 }
 
-/// ask yt-dlp for the address of the audio stream
-fn audio_url(c: &Config, id: &str) -> Result<String, String> {
-    let program = &c.program;
-    let held = || c.cookies.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-    let text = held().map(|g| g.clone());
-    let file = match &text { Some(t) => Some(CookieFile::create(t)?), None => None };
-    let mut command = Command::new(program);
-    // the program gets the cookies as a file only, never through its environment
-    command.env_remove(COOKIES).env_remove(COOKIES_FILE)
-        .args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "-f", FORMAT, "--print", "urls"]);
-    if let Some(f) = &file { command.arg("--cookies").arg(&f.0); }
-    let mut child = command.arg("--")
-        .arg(format!("https://www.youtube.com/watch?v={id}"))
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+/// run yt-dlp (or any program) for at most `limit`: (exit status, stdout, stderr)
+pub(super) fn run_with_limit(mut command: Command, limit: Duration) -> Result<(std::process::ExitStatus, String, String), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("cannot run {program}: {e}"))?;
     // read both pipes while waiting, so a long message cannot block the program
     let drain = |p: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
@@ -197,7 +187,7 @@ fn audio_url(c: &Config, id: &str) -> Result<String, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if start.elapsed() < DEADLINE => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -205,7 +195,22 @@ fn audio_url(c: &Config, id: &str) -> Result<String, String> {
             }
         }
     };
-    let out = out.join().unwrap_or_default();
+    Ok((status, out.join().unwrap_or_default(), err.join().unwrap_or_default()))
+}
+
+/// ask yt-dlp for the address of the audio stream
+fn audio_url(c: &Config, id: &str) -> Result<String, String> {
+    let program = &c.program;
+    let held = || c.cookies.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    let text = held().map(|g| g.clone());
+    let file = match &text { Some(t) => Some(CookieFile::create(t)?), None => None };
+    let mut command = Command::new(program);
+    // the program gets the cookies as a file only, never through its environment
+    command.env_remove(COOKIES).env_remove(COOKIES_FILE)
+        .args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "-f", FORMAT, "--print", "urls"]);
+    if let Some(f) = &file { command.arg("--cookies").arg(&f.0); }
+    command.arg("--").arg(format!("https://www.youtube.com/watch?v={id}"));
+    let (status, out, err) = run_with_limit(command, DEADLINE)?;
     // keep the cookies yt-dlp wrote back (not after a failure: that could replace good ones)
     if status.success() {
         if let Some(new) = file.as_ref().and_then(|f| std::fs::read_to_string(&f.0).ok()).and_then(|t| clean_cookies(&t).ok()) {
@@ -213,7 +218,6 @@ fn audio_url(c: &Config, id: &str) -> Result<String, String> {
         }
     }
     if !status.success() {
-        let err = err.join().unwrap_or_default();
         let last = redact(err.lines().last().unwrap_or("yt-dlp failed"), text.as_deref().unwrap_or(""));
         return Err(last.chars().take(200).collect());
     }

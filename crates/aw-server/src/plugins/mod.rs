@@ -12,6 +12,7 @@
 //!   joox         metadata            (song / album / artist links, jooxsearch:) -> audio is matched on SoundCloud
 //!   amazonmusic  metadata            (track / album / playlist / artist links, no search) -> audio is matched on SoundCloud
 //!   radio        live streams        (50,000+ stations from Radio Browser, radiosearch:, radio:<uuid>) -> played from the station itself
+//!   mixcloud     DJ mixes / shows      (show / playlist / user links, mcsearch:) -> audio through yt-dlp, AW_MIXCLOUD_AUDIO=1
 //!
 //! Metadata-only plugins never download audio from their own service (audius and bandcamp are different: they play
 //! their own streams; bandcamp stores a hidden `aw-bandcamp:` token and reads the real MP3 URL when the track starts). Each track keeps the ORIGINAL title, artist,
@@ -25,7 +26,7 @@
 //! line in `init()`. Nothing else in the server changes.
 //!
 //! Settings: AW_PLUGINS=youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic
-//!           ,radio (default: all eleven; soundcloud is always on).
+//!           ,radio,mixcloud (default: all twelve; soundcloud is always on).
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
 //!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
 //!           AW_PREFETCH=16 (searches at once when a playlist is loaded, to have its audio ready; 0 = off)
@@ -46,6 +47,7 @@ mod audius;
 mod bandcamp;
 mod deezer;
 mod joox;
+mod mixcloud;
 mod qqmusic;
 mod radio;
 mod remote;
@@ -193,7 +195,7 @@ fn run_with_deadline<T: Send + 'static>(d: Duration, f: impl FnOnce() -> T + Sen
 pub fn init() {
     let want: Vec<String> = match std::env::var("AW_PLUGINS") {
         Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
-        _ => ["youtube", "spotify", "applemusic", "deezer", "tidal", "audius", "bandcamp", "qqmusic", "joox", "amazonmusic", "radio"].iter().map(|s| s.to_string()).collect(),
+        _ => ["youtube", "spotify", "applemusic", "deezer", "tidal", "audius", "bandcamp", "qqmusic", "joox", "amazonmusic", "radio", "mixcloud"].iter().map(|s| s.to_string()).collect(),
     };
     let mut reg: Vec<Box<dyn Plugin>> = vec![Box::new(soundcloud::SoundCloud)];
     let mut seen: Vec<String> = Vec::new();
@@ -216,6 +218,7 @@ pub fn init() {
             "joox" => reg.push(Box::new(joox::Joox)),
             "amazonmusic" | "amazon" | "amazon-music" => reg.push(Box::new(amazonmusic::AmazonMusic)),
             "radio" | "radiobrowser" | "radio-browser" => reg.push(Box::new(radio::Radio)),
+            "mixcloud" => reg.push(Box::new(mixcloud::Mixcloud)),
             "soundcloud" => {}
             other => bootlog::warn("Plugin (AW_PLUGINS)", &format!("unknown plugin '{other}' ignored")),
         }
@@ -264,7 +267,7 @@ pub fn init() {
 /// stations (their current stream address is asked from Radio Browser), then the audio matching of the
 /// metadata-only plugins (resolve.rs). Every other URL: None, the engine opens it as it is.
 fn resolve_any(u: &str) -> Option<Result<String, String>> {
-    bandcamp::resolve_play(u).or_else(|| radio::resolve_play(u)).or_else(|| ytdirect::resolve_play(u)).or_else(|| resolve::resolve_play_url(u))
+    bandcamp::resolve_play(u).or_else(|| radio::resolve_play(u)).or_else(|| ytdirect::resolve_play(u)).or_else(|| mixcloud::resolve_play(u)).or_else(|| resolve::resolve_play_url(u))
 }
 
 /// Lavalink loadtracks answer for `id`, or None when no plugin handles it (the old code path then runs).

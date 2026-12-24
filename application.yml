@@ -90,3 +90,4 @@ sources:
 env:
   # RUST_LOG: info
   # AW_SOMETHING: value
+  # AW_MIXCLOUD_AUDIO: 1       # play Mixcloud shows through yt-dlp (against Mixcloud's terms; search and titles work without)
