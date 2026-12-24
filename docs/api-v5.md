@@ -36,6 +36,10 @@ Unknown body fields are refused, also inside `filters` and `crossfade`. Bodies a
 | `PUT P/sleep` | `{"afterMs":1800000,"action":"pause"\|"stop"}` |
 | `GET P/events` | |
 | `GET /v5/presets` | |
+| `POST P/queue/fair` | `{"by":"requester"}` |
+| `GET P/queue/timeline` | |
+| `GET P/snapshot` | |
+| `PUT P/snapshot` | the body `GET P/snapshot` returned (up to 2 MiB) |
 
 ## Editing the queue safely
 `GET P` and the queue answers carry `revision` (also sent as `ETag`). Send it back as `If-Match` on a queue edit:
@@ -61,3 +65,17 @@ the answer is 409. It does not stop a track that already started, and does not u
 ## Sleep timer
 `PUT P/sleep` pauses (default) or stops playback after `afterMs` (1 s to 24 h). A new one replaces the old one.
 The player view shows it as `sleep: {remainingMs, action}` or `null`. Kept in memory only.
+
+## Fair order
+`queue/fair` reorders the queue so requesters take turns. `by` names the `userData` field that says who asked
+(tracks without it count as one requester). Each requester's songs keep their order, and whoever asked for the
+current track goes last. It reorders once: call it again after adding. `queue/undo` takes it back.
+
+## Timeline
+`queue/timeline` gives `startsInMs` for every queued track and `endsInMs`. A value is `null` when it cannot be
+known (after a live stream or unknown length, or with `repeat: track`). It ignores speed filters, crossfade and pauses.
+
+## Snapshot
+`GET P/snapshot` returns the current track and position, queue, repeat, volume, paused, filters and crossfade.
+`PUT P/snapshot` replaces a player with it, creating the player if needed, on any session or guild.
+Voice details, play history, undo steps and the sleep timer are not included; send `voice` separately.

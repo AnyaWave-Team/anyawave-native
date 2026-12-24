@@ -240,7 +240,7 @@ fn check_crossfade(v: &Value) -> Result<(), String> {
 async fn index() -> Json<Value> {
     Json(json!({"api": "v5", "stability": "preview",
         "limits": {"bodyBytes": MAX_BODY, "queueTracks": queue::MAX_QUEUE, "queriesPerAdd": queue::MAX_ADD_IDENTIFIERS, "idempotencyKeySeconds": KEY_TTL.as_secs()},
-        "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets"]}))
+        "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets", "fairQueue", "queueTimeline", "snapshot"]}))
 }
 
 async fn node(State(app): State<Arc<App>>) -> Json<Value> {
