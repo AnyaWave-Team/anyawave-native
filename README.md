@@ -1,361 +1,390 @@
-# AnyaWave 1.3 Beta 3 – Detailed Logging Improvements
+<div align="center">
 
-The detailed logging implementation for AnyaWave 1.3 Beta 3 is now complete.
+<img src="assets/logo.jpg" alt="AnyaWave logo" width="120" />
 
-Verbose logging can be enabled or disabled using a single environment variable:
+# AnyaWave
 
-AW_LOG_VERBOSE=1
+**Lavalink-compatible audio server written in Rust**
 
-Set it to 0 or remove the variable to return to normal logging.
+<img src="assets/banner.gif" alt="AnyaWave: Spotify, YouTube, Apple Music, SoundCloud and Discord" width="600" />
 
-All tests passed successfully using cargo test --locked across the entire workspace.
+<br />
 
-I also tested the actual producer with both a regular audio track and a fake MP3 file containing HTML content, with AW_LOG_VERBOSE=1 enabled.
+![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
+![Lavalink v4](https://img.shields.io/badge/Lavalink-v4%20API-7c3aed?style=for-the-badge)
+![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![Render](https://img.shields.io/badge/Render-friendly-46E3B7?style=for-the-badge&logo=render&logoColor=white)
 
-The logs were generated completely as intended. In the fake file test, the system returned the same probe reach EOF error you encountered previously, but now it also identifies the actual cause:
+**[🇹🇭 ไทย](#-ไทย) · [🇬🇧 English](#-english) · [🇪🇸 Español](#-español)**
 
-this is a web page / XML, not audio
+</div>
 
-# Additional Configuration Options
+---
 
-* AW_LOG_VERBOSE=2 – Enables all logging, including Tokio and Hyper logs. (Very noisy.)
-* AW_LOG_FILTER="aw_engine::producer=trace,aw_voice=debug" – Allows you to specify logging levels for individual modules.
-* AW_LOG_FILE=/path/aw.log – Writes logs to a file as well.
-* AW_LOG_STATS_SECS=5 – Changes the frequency of statistics log entries. The default is 10 seconds when verbose logging is enabled.
+<a id="-ไทย"></a>
+## 🇹🇭 ไทย
 
-# New Logging Details
+### AnyaWave คืออะไร
 
-1. Audio Sources
+AnyaWave คือเซิร์ฟเวอร์เสียงที่เข้ากันได้กับ **Lavalink v4** เขียนด้วย **Rust** ใช้เป็นตัวส่งเพลงให้บอทดิสคอร์ด (Lavalink client เดิมที่คุณใช้อยู่ต่อได้เลย) เบาและเร็ว เหมาะกับโฮสต์ราคาประหยัดอย่าง Render
 
-* Time taken to receive the first byte.
-* Data transfer speed.
-* Slow reads (≥1 second), which always trigger a warning even when verbose logging is disabled.
-* A summary when the source is closed.
+### ความสามารถ
 
-2. Producer
+- 🔌 **Lavalink v4 API (4.2.0)** ทั้ง REST และ WebSocket รองรับ voice แบบ DAVE
+- 🎚️ **ฟิลเตอร์เสียง** volume, equalizer, karaoke, timescale, tremolo, vibrato, distortion, rotation, channelMix, lowPass, preamp, parametricEq, stereo, echo, reverb, compressor, limiter, preset
+- 🔀 **Crossfade และ Gapless** เป็นส่วนเสริมของ AnyaWave (ส่งผ่าน `crossfade` และ `nextTrack` ตอนอัปเดต player)
+- 🎧 **Hi-fi stream** ส่งเสียงคุณภาพสูงผ่าน HTTP (`/hifi/stream`) ได้หลายระดับ (`efficient`, `high`, `lossless`, `hires`) เป็น FLAC / ALAC / WAV ต้องมี ffmpeg
+- 🧩 **ระบบปลั๊กอิน** แหล่งเพลงเป็นไฟล์เดียวต่อหนึ่งปลั๊กอิน เพิ่มใหม่ได้ง่าย
+  - **SoundCloud** เปิดเสมอ: เสียงและข้อมูลเพลง (ลิงก์, เพลย์ลิสต์, `scsearch:`)
+  - **YouTube / Spotify / Apple Music** เป็นแบบ metadata เท่านั้น แล้วระบบจะหาเพลงที่ตรงที่สุดบน SoundCloud มาเล่นแทน
+- 🛡️ **ความปลอดภัย** รหัสผ่านสองโหมด, ล็อกเมื่อใส่รหัสผิดบ่อย (ตอบ 429), ไม่พิมพ์ความลับลงล็อก
+- 📋 **ล็อกตอนสตาร์ตอ่านง่าย** มี `[ OK ]` `[WARN]` `[FAIL]` และบอกวิธีแก้ทุกบรรทัดที่ผิด
+- ♻️ **ปิดเครื่องอย่างนุ่มนวล** รับ SIGTERM แล้วปิดการเชื่อมต่อเสียงก่อน (เหมาะกับการ deploy บน Render)
 
-* Probe results.
-* Detected codec.
-* Reasons for using Opus passthrough or re-decoding.
-* Seeking operations.
-* Crossfade operations.
-* Next-track prefetching.
-* Panic messages when a decoder crashes (these were previously discarded).
+### ตั้งรหัสผ่าน (จำเป็น)
 
-3. Scheduler
+**ต้องตั้งอย่างใดอย่างหนึ่ง ไม่งั้นเซิร์ฟเวอร์จะสตาร์ตไม่ขึ้น** ไม่มีรหัสดีฟอลต์และไม่มีการสุ่มรหัสให้
 
-* Execution time for every tick.
-* How late each tick starts.
-* Processing duration.
-* Shard join and leave events.
-* Warnings when the scheduler experiences unusually long delays.
+| โหมด | ตัวแปร | เหมาะกับ | หมายเหตุ |
+|---|---|---|---|
+| 1. ข้อความธรรมดา | `AW_PASSWORD` | เริ่มต้นเร็ว | ใช้แบบเดียวกับ `password:` ของ Lavalink ปฏิเสธค่าว่าง, ช่องว่างล้วน และ `youshallnotpass` |
+| 2. Argon2id hash | `AW_PASSWORD_HASH` | ปลอดภัยกว่า | เซิร์ฟเวอร์เก็บแค่ hash ไม่เก็บรหัสจริง |
 
-4. Audio Sender
+- ถ้าตั้งทั้งสองตัว จะใช้ `AW_PASSWORD_HASH` และเมิน `AW_PASSWORD` (มีคำเตือนในล็อก)
+- `AW_PEPPER` (ไม่บังคับ, ใช้กับโหมด 2 เท่านั้น) ยาวอย่างน้อย 16 ตัวอักษร ต้องใช้ค่าเดียวกับตอนสร้าง hash ถ้าเปลี่ยนภายหลังทุกการล็อกอินจะล้มเหลวและต้องสร้าง hash ใหม่
+- hash ที่ไม่ใช่ `argon2id` หรืออ่อนเกินไป (memory < 19 MiB หรือ iterations < 2) จะถูกปฏิเสธ
+- แนะนำรหัสผ่านสุ่มยาว 20 ตัวอักษรขึ้นไป
 
-* Buffer underruns (≥250 ms), which always trigger a warning.
-* Pause and resume events.
-* Packets discarded after seeking.
+**สร้าง hash (โหมด 2):**
 
-5. Gateway and DAVE
+```bash
+printf '%s' 'รหัสผ่านยาวๆ-ของคุณ-อย่างน้อย-20-ตัว' | aw-server --make-hash
+# ถ้าใช้ pepper:
+printf '%s' '...' | AW_PEPPER='ค่าสุ่มอย่างน้อย16ตัว' aw-server --make-hash
+```
 
-* All opcodes in both directions, including their names.
-* Timing information for each handshake stage.
-* Heartbeat events.
-* Detailed explanations of connection close codes.
+นำบรรทัด `$argon2id$...` ที่ได้ไปใส่ใน `AW_PASSWORD_HASH` (ใน shell ให้ครอบด้วย single quote เพราะมี `$`)
 
-# Logging Improvements
+**ไม่มี shell (เช่นใช้มือถือ + Render):** ตั้ง `AW_SETUP_PASSWORD` (และ `AW_PEPPER` ถ้าใช้) แล้ว deploy ก็จะได้ hash ในล็อก จากนั้นคัดลอกไปใส่ `AW_PASSWORD_HASH`, **ลบ `AW_SETUP_PASSWORD` ทิ้ง** แล้ว deploy ใหม่ (ในโหมดนี้เซิร์ฟเวอร์จะไม่สตาร์ต)
 
-The initial transition executed message, which previously appeared twice, now includes a [via ...] suffix to identify the opcode responsible for each transition.
+### ติดตั้ง
 
-# Security and Privacy
+**1) ดึงโค้ดด้วย Git**
 
-Sensitive information is protected across all logging levels:
+```bash
+git clone https://github.com/catlookkas24-beluga/anyawave-native.git
+cd anyawave-native
+```
 
-* Tokens, session IDs, and secret keys are never written to logs.
-* URL query strings are hidden by default because signed URLs may contain authentication tokens.
+**2) เลือกวิธีรัน**
 
-If you need to display complete URLs for debugging purposes, you can enable:
+**แบบ Docker (แนะนำ)**
 
-AW_LOG_URLS=full
+```bash
+docker build -t anyawave .
+docker run -p 10000:10000 -e AW_PASSWORD='รหัสผ่านของคุณ' anyawave
+```
 
-For more information about the additional environment variables and logging configuration, see LOGGING.md.
+**แบบ Cargo (build เอง)**
 
-Known Issues – SoundCloud
+ต้องมี Rust, `build-essential`, `cmake`, `pkg-config`, `libopus-dev`, `clang` และ `ffmpeg` (ถ้าจะใช้ hi-fi)
 
-Some SoundCloud tracks, particularly those returning not found errors or using encrypted HLS, are still unsupported or experiencing issues in Beta 3.
+```bash
+cargo build --release -p aw-server
+AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/release/aw-server
+```
 
-Currently, if a track cannot be played, the system will automatically skip it and continue through the playlist until the queue is empty.
+**แบบ Render**
 
-This behavior will be improved in a future beta release.
-# Note: This version is still in beta, so bugs and unexpected behavior may occur.
+1. สร้าง Web Service จากรีโปนี้ (ใช้ `Dockerfile` ที่มีให้)
+2. ใส่ Environment Variables: `AW_PASSWORD` หรือ `AW_PASSWORD_HASH`
+3. ตั้ง Health Check Path เป็น `/health`
 
+### ตัวแปร environment
 
-# AnyaWave V.1.3 Beta 2 – Probe Error Handling Improvements
+| ตัวแปร | ค่าเริ่มต้น | ความหมาย |
+|---|---|---|
+| `AW_PASSWORD` | ไม่มี | รหัสผ่านแบบข้อความธรรมดา (โหมด 1) |
+| `AW_PASSWORD_HASH` | ไม่มี | hash Argon2id (โหมด 2) |
+| `AW_PEPPER` | ไม่ตั้ง | pepper สำหรับ hash (ไม่บังคับ, 16+ ตัวอักษร) |
+| `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
+| `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
+| `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
+| `AW_PLUGINS` | `youtube,spotify,applemusic` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
+| `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
-Understanding the probe reach EOF at 190787 bytes error
+### เชื่อมต่อจากบอท
 
-The error means that the source delivered 190,787 bytes of data, but Symphonia could not identify the audio file format. As a result, the track could not be played.
+ตั้ง Lavalink client ของคุณดังนี้
 
-* All voice/DAVE log entries are normal. They only indicate that the voice connection was established and are unrelated to this error.
-* The initial transition executed message appearing twice is not an issue either.
-* The exact root cause cannot be determined from the original log alone because it does not reveal what data was actually received.
+- **Host:** โดเมนหรือ IP ของเซิร์ฟเวอร์
+- **Port:** พอร์ตที่ตั้งไว้ (เช่น `443` หลัง HTTPS บน Render)
+- **Password:** รหัสผ่านจริงที่คุณตั้ง (ไม่ใช่ hash)
+- **Secure:** เปิด (`true`) เมื่อใช้ HTTPS/WSS
 
-The most likely causes are:
+> ⚠️ Lavalink client ส่งรหัสผ่านเป็นข้อความธรรมดา จึงควรเชื่อมต่อผ่าน **HTTPS/WSS** เสมอ
 
-1. The source returned a web page or JSON response instead of audio, possibly due to an expired link or access restrictions.
-2. The source returned an MP4/M4A container that Symphonia cannot read.
+### ข้อจำกัดที่ควรรู้
 
-Improvements in producer.rs
+- YouTube และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
+- Spotify ไม่รองรับ `spsearch:` และเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
+- การจับคู่บน SoundCloud อาจได้เวอร์ชันผิด (รีมิกซ์ หรือเพลงชื่อซ้ำ) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
 
-The following changes have been implemented:
+### Git: ใช้งานพื้นฐาน
 
-* Added initial byte inspection: AnyaWave now inspects the first bytes received from the source before passing the data to Symphonia. If probing fails, the error message will provide more specific information, such as:
-    * The source delivered 190062 bytes and this is a web page / XML, not audio: "<!DOCTYPE html>..."
-    * MP4/M4A container (brand "iso5") that Symphonia cannot read
-* Added automatic retry: If the received data appears to be genuine audio but is truncated or no data is received, AnyaWave will attempt to reopen the source one additional time before giving up.
-* Avoided unnecessary retries: Unsupported web pages, JSON responses, and container formats will not be retried because repeating the same request is unlikely to produce a different result.
-* TrackException integration: These improved diagnostic error messages will also be forwarded to the bot through TrackException, making playback failures easier to diagnose.
+```bash
+git pull                              # ดึงอัปเดตล่าสุด
+git checkout -b my-change             # แตกสาขาใหม่
+git add .
+git commit -m "อธิบายสิ่งที่แก้"
+git push -u origin my-change          # ส่งขึ้น GitHub แล้วเปิด Pull Request
+```
 
-# AnyaWave Update 1.3 Beta 1
+> 🔐 **อย่า commit รหัสผ่าน** (`AW_PASSWORD`, hash, pepper หรือไฟล์ `.env`) ลงรีโป ให้ตั้งใน Environment Variables ของโฮสต์เท่านั้น
 
-Overview
+---
 
-This update focuses on reducing CPU usage, improving multi-room scalability, optimizing audio processing, reducing buffer memory consumption, and fixing Discord Voice Gateway connection issues.
+<a id="-english"></a>
+## 🇬🇧 English
 
-The optimization process also identified and resolved an existing audio quality issue that could silently reduce encoding quality during playback startup and after seeking.
+### What is AnyaWave?
 
-All primary test suites passed, and the server compiled successfully.
+AnyaWave is a **Lavalink v4-compatible audio server** written in **Rust**. It plays music for your Discord bot, and the Lavalink client you already use can connect to it. It is light and fast, and fits low-cost hosts such as Render.
 
+### Features
 
+- 🔌 **Lavalink v4 API (4.2.0)**: REST and WebSocket, with DAVE voice support
+- 🎚️ **Audio filters**: volume, equalizer, karaoke, timescale, tremolo, vibrato, distortion, rotation, channelMix, lowPass, preamp, parametricEq, stereo, echo, reverb, compressor, limiter, preset
+- 🔀 **Crossfade and gapless**: AnyaWave extras (send `crossfade` and `nextTrack` when updating a player)
+- 🎧 **Hi-fi streaming** over HTTP (`/hifi/stream`) in several tiers (`efficient`, `high`, `lossless`, `hires`) as FLAC / ALAC / WAV. Requires ffmpeg.
+- 🧩 **Plugin system**: one file per source plugin, easy to extend
+  - **SoundCloud** is always on: audio and metadata (links, playlists, `scsearch:`)
+  - **YouTube / Spotify / Apple Music** are metadata-only; the engine finds the best SoundCloud match and plays that audio
+- 🛡️ **Security**: two password modes, a lock after repeated wrong passwords (HTTP 429), secrets never printed to logs
+- 📋 **Readable startup log** with `[ OK ]`, `[WARN]` and `[FAIL]` lines and a "How to fix" hint for every failure
+- ♻️ **Graceful shutdown**: on SIGTERM it closes voice connections first (good for Render deploys)
 
-# 1. CPU Optimization
+### Set the password (required)
 
-CPU usage has been optimized across several parts of the audio engine, particularly:
+**You must set exactly one of the two options below, otherwise the server will not start.** There is no default password and no auto-generated password.
 
-* Equalizer processing
-* Audio effects
-* Multi-room playback
-* Playback speed and pitch processing
-* Audio buffering and packet handling
+| Mode | Variable | Best for | Notes |
+|---|---|---|---|
+| 1. Plain text | `AW_PASSWORD` | Quick start | Works like Lavalink's `password:` setting. Empty, spaces-only and `youshallnotpass` are refused. |
+| 2. Argon2id hash | `AW_PASSWORD_HASH` | Safer storage | The server keeps only the hash, never the real password. |
 
-CPU Benchmark
+- If both are set, `AW_PASSWORD_HASH` is used and `AW_PASSWORD` is ignored (with a warning in the log).
+- `AW_PEPPER` (optional, mode 2 only) must be 16+ characters and must be the same value used when the hash was created. Changing it later makes every login fail, so create a new hash.
+- Hashes that are not `argon2id` or are too weak (memory < 19 MiB or iterations < 2) are rejected.
+- A random password of 20+ characters is recommended.
 
-The following results represent CPU usage as a percentage of one CPU core, measured on a test machine. Actual results may vary depending on hardware and workload.
+**Create a hash (mode 2):**
 
-Scenario	Before	After	After + Eco
-No filters (per room)	0.70%	0.80%	0.48%
-15-band EQ (per room)	1.02%	0.85%	0.65%
-Heavy effects (per room)	1.72%	1.43%	1.17%
-Buffer waiting overhead (100 rooms)	13.6%	1.8%	Not measured
+```bash
+printf '%s' 'your-long-random-password-here' | aw-server --make-hash
+# with a pepper:
+printf '%s' '...' | AW_PEPPER='random-16+-chars' aw-server --make-hash
+```
 
-The no-filter result did not improve. The 0.1 percentage-point difference is likely within measurement variance.
+Put the printed `$argon2id$...` line into `AW_PASSWORD_HASH` (wrap it in single quotes in a shell, because it contains `$`).
 
-Multi-Room Performance
+**No shell (for example phone + Render):** set `AW_SETUP_PASSWORD` (and `AW_PEPPER` if you use one) and deploy. The hash is printed in the log. Copy it into `AW_PASSWORD_HASH`, **delete `AW_SETUP_PASSWORD`**, then redeploy (in this mode the server does not start).
 
-A live playback benchmark with 40 concurrent rooms showed:
+### Installation
 
-Metric	Before	After
-Total CPU usage	34.8%	30.4%
-Buffer configuration	Unchanged	Unchanged
+**1) Get the code with Git**
 
-This represents approximately a 13% reduction in CPU usage under the tested workload.
+```bash
+git clone https://github.com/catlookkas24-beluga/anyawave-native.git
+cd anyawave-native
+```
 
-Tests also verified that the outgoing audio data remained byte-for-byte identical.
+**2) Pick a way to run it**
 
-Playback Speed and Pitch Optimization
+**Docker (recommended)**
 
-The playback speed and pitch processing path was significantly optimized, reducing CPU usage in this specific processing stage by approximately 5–6 times.
+```bash
+docker build -t anyawave .
+docker run -p 10000:10000 -e AW_PASSWORD='your-password' anyawave
+```
 
-Processing Mode	Before	After
-Speed 1.25x	0.49%	0.09%
-Speed 0.8x	0.77%	0.13%
-Pitch 1.2x	0.78%	0.16%
+**Cargo (build it yourself)**
 
-The output audio remained byte-for-byte identical across the tested cases.
+Needs Rust, `build-essential`, `cmake`, `pkg-config`, `libopus-dev`, `clang`, and `ffmpeg` (for hi-fi).
 
+```bash
+cargo build --release -p aw-server
+AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
+```
 
+**Render**
 
-# 2. Audio Quality Improvements
+1. Create a Web Service from this repo (it uses the included `Dockerfile`).
+2. Add the environment variable `AW_PASSWORD` or `AW_PASSWORD_HASH`.
+3. Set the Health Check Path to `/health`.
 
-An existing adaptive encoding issue was discovered during performance testing.
+### Environment variables
 
-Previously, when a track started or playback resumed after seeking, the adaptive quality controller could incorrectly interpret an empty buffer as a processing delay.
+| Variable | Default | Meaning |
+|---|---|---|
+| `AW_PASSWORD` | none | Plain-text password (mode 1) |
+| `AW_PASSWORD_HASH` | none | Argon2id hash (mode 2) |
+| `AW_PEPPER` | unset | Optional pepper for the hash (16+ characters) |
+| `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
+| `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
+| `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
+| `AW_PLUGINS` | `youtube,spotify,applemusic` | Plugins to load (SoundCloud is always on) |
+| `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
-This caused the encoder to immediately reduce quality to its minimum level, then gradually recover over several seconds.
+### Connect your bot
 
-Fix
+Configure your Lavalink client like this:
 
-The adaptive controller now reduces encoding quality only when the buffer has previously filled and subsequently becomes genuinely low.
+- **Host:** your server's domain or IP
+- **Port:** the port you set (for example `443` behind HTTPS on Render)
+- **Password:** the real password you chose (not the hash)
+- **Secure:** `true` when using HTTPS/WSS
 
-Result:
+> ⚠️ Lavalink clients send the password in plain text, so always connect over **HTTPS/WSS**.
 
-* Full encoding quality is maintained at playback startup.
-* Seeking no longer triggers unnecessary quality degradation.
-* Adaptive quality adjustments are based on actual buffer conditions.
+### Known limits
 
-This fixes a hidden audio quality issue rather than simply improving benchmark performance.
+- YouTube and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
+- Spotify does not support `spsearch:`, and playlists/albums return about the first 50 tracks.
+- SoundCloud matching can pick the wrong version (remixes, same-name songs), and preview-only results play 30 seconds.
 
+### Git: the basics
 
+```bash
+git pull                              # get the latest changes
+git checkout -b my-change             # create a new branch
+git add .
+git commit -m "describe what you changed"
+git push -u origin my-change          # push to GitHub, then open a Pull Request
+```
 
-# 3. Buffer and Memory Optimization
+> 🔐 **Never commit passwords** (`AW_PASSWORD`, hashes, pepper or `.env` files). Set them only in your host's environment variables.
 
-The maximum buffer allocation per room was reduced by approximately 50%.
+---
 
-Additional changes include:
+<a id="-español"></a>
+## 🇪🇸 Español
 
-* Grouped buffer waiting to reduce CPU overhead.
-* Reduced frame-mode buffers to approximately 1.3 seconds in both modes, down from 2.5 and 1.9 seconds.
-* Improved buffer handling without changing the tested audio output.
+### ¿Qué es AnyaWave?
 
-RAM Measurements
+AnyaWave es un **servidor de audio compatible con Lavalink v4** escrito en **Rust**. Reproduce música para tu bot de Discord, y el cliente de Lavalink que ya usas puede conectarse. Es ligero y rápido, y encaja en hosts económicos como Render.
 
-Concurrent Rooms	Approximate RAM Usage
-100 rooms	50–52 MB
-Per room	Approximately 0.5 MB
+### Características
 
-Although the maximum buffer allocation was reduced, actual RAM usage remained around 52 MB at 100 rooms.
+- 🔌 **API de Lavalink v4 (4.2.0)**: REST y WebSocket, con soporte de voz DAVE
+- 🎚️ **Filtros de audio**: volume, equalizer, karaoke, timescale, tremolo, vibrato, distortion, rotation, channelMix, lowPass, preamp, parametricEq, stereo, echo, reverb, compressor, limiter, preset
+- 🔀 **Crossfade y gapless**: extras de AnyaWave (envía `crossfade` y `nextTrack` al actualizar un player)
+- 🎧 **Streaming hi-fi** por HTTP (`/hifi/stream`) en varios niveles (`efficient`, `high`, `lossless`, `hires`) como FLAC / ALAC / WAV. Requiere ffmpeg.
+- 🧩 **Sistema de plugins**: un archivo por plugin de fuente, fácil de ampliar
+  - **SoundCloud** siempre activo: audio y metadatos (enlaces, listas, `scsearch:`)
+  - **YouTube / Spotify / Apple Music** solo metadatos; el motor busca la mejor coincidencia en SoundCloud y reproduce ese audio
+- 🛡️ **Seguridad**: dos modos de contraseña, bloqueo tras varias contraseñas incorrectas (HTTP 429), nunca imprime secretos en los logs
+- 📋 **Log de arranque legible** con líneas `[ OK ]`, `[WARN]` y `[FAIL]` y una pista "How to fix" en cada fallo
+- ♻️ **Apagado ordenado**: con SIGTERM cierra primero las conexiones de voz (ideal para despliegues en Render)
 
-Therefore, a significant real-world RAM reduction has not yet been demonstrated.
+### Configura la contraseña (obligatorio)
 
+**Debes definir una de las dos opciones; si no, el servidor no arranca.** No hay contraseña por defecto ni se genera una automáticamente.
 
+| Modo | Variable | Ideal para | Notas |
+|---|---|---|---|
+| 1. Texto plano | `AW_PASSWORD` | Empezar rápido | Funciona como el `password:` de Lavalink. Se rechazan vacío, solo espacios y `youshallnotpass`. |
+| 2. Hash Argon2id | `AW_PASSWORD_HASH` | Más seguro | El servidor guarda solo el hash, nunca la contraseña real. |
 
-# 4. Audio Encoding Optimization
+- Si defines ambas, se usa `AW_PASSWORD_HASH` y se ignora `AW_PASSWORD` (con una advertencia en el log).
+- `AW_PEPPER` (opcional, solo modo 2) debe tener 16+ caracteres y ser el mismo valor con el que se creó el hash. Si lo cambias después, todos los inicios de sesión fallarán: crea un hash nuevo.
+- Se rechazan los hashes que no sean `argon2id` o que sean demasiado débiles (memoria < 19 MiB o iteraciones < 2).
+- Se recomienda una contraseña aleatoria de 20+ caracteres.
 
-Opus encoding remains one of the largest CPU consumers during normal playback, accounting for more than half of the remaining CPU workload.
+**Crear un hash (modo 2):**
 
-An optional lower-complexity configuration is available:
+```bash
+printf '%s' 'tu-contraseña-larga-y-aleatoria' | aw-server --make-hash
+# con pepper:
+printf '%s' '...' | AW_PEPPER='aleatorio-de-16+-caracteres' aw-server --make-hash
+```
 
-AW_COMPLEXITY=4
+Pon la línea `$argon2id$...` que se imprime en `AW_PASSWORD_HASH` (en una shell, enciérrala entre comillas simples porque contiene `$`).
 
-In a previous benchmark, this reduced CPU usage from approximately 0.47% to 0.38% per room, representing roughly a 20% reduction while maintaining the same bitrate.
+**Sin shell (por ejemplo, móvil + Render):** define `AW_SETUP_PASSWORD` (y `AW_PEPPER` si lo usas) y despliega. El hash aparece en el log. Cópialo en `AW_PASSWORD_HASH`, **borra `AW_SETUP_PASSWORD`** y vuelve a desplegar (en este modo el servidor no arranca).
 
-The AW_QUALITY=eco configuration provides another option:
+### Instalación
 
-* Reduces bitrate from 128 kbps to 64 kbps.
-* Reduces CPU usage in the tested scenarios.
-* Trades some audio quality for lower resource consumption.
+**1) Obtén el código con Git**
 
-These settings can be configured through Render environment variables.
+```bash
+git clone https://github.com/catlookkas24-beluga/anyawave-native.git
+cd anyawave-native
+```
 
-Opus Library Evaluation
+**2) Elige cómo ejecutarlo**
 
-libopus 1.5.2 was tested but provided only approximately 5% improvement, which was within the measurement uncertainty.
+**Docker (recomendado)**
 
-It was therefore not adopted to avoid adding unnecessary Docker complexity.
+```bash
+docker build -t anyawave .
+docker run -p 10000:10000 -e AW_PASSWORD='tu-contraseña' anyawave
+```
 
+**Cargo (compilar tú mismo)**
 
+Necesitas Rust, `build-essential`, `cmake`, `pkg-config`, `libopus-dev`, `clang` y `ffmpeg` (para hi-fi).
 
-# 5. Audio Frame Mode Optimization
+```bash
+cargo build --release -p aw-server
+AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
+```
 
-Additional changes were made to improve frame-mode handling.
+**Render**
 
-Changes
+1. Crea un Web Service desde este repositorio (usa el `Dockerfile` incluido).
+2. Añade la variable de entorno `AW_PASSWORD` o `AW_PASSWORD_HASH`.
+3. Pon el Health Check Path en `/health`.
 
-* Reduced buffer duration to approximately 1.3 seconds in both modes.
-* Updated bench.rs to measure elapsed time rather than assuming a fixed 20 ms interval.
-* Updated main.rs to log the active frame mode during startup.
-* Included grouped buffer waiting and adaptive quality fixes from previous optimization work.
+### Variables de entorno
 
-Benchmark Results
+| Variable | Por defecto | Significado |
+|---|---|---|
+| `AW_PASSWORD` | ninguna | Contraseña en texto plano (modo 1) |
+| `AW_PASSWORD_HASH` | ninguna | Hash Argon2id (modo 2) |
+| `AW_PEPPER` | sin definir | Pepper opcional para el hash (16+ caracteres) |
+| `PORT` | `2333` (Docker: `10000`) | Puerto en el que escucha el servidor |
+| `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
+| `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
+| `AW_PLUGINS` | `youtube,spotify,applemusic` | Plugins que se cargan (SoundCloud siempre activo) |
+| `AW_APPLE_COUNTRY` | `us` | Tienda (storefront) de Apple Music |
 
-CPU usage per room with no filters, using an MP3 source:
+### Conectar tu bot
 
-Metric	20 ms Mode	10 ms Mode
-Audio production	0.48–0.62%	0.55–0.67%
-Packet sending	0.006%	0.011%
+Configura tu cliente de Lavalink así:
 
-The 10 ms mode costs approximately 8–15% more CPU in audio production.
+- **Host:** el dominio o la IP de tu servidor
+- **Puerto:** el que definiste (por ejemplo `443` detrás de HTTPS en Render)
+- **Contraseña:** la contraseña real que elegiste (no el hash)
+- **Secure:** `true` si usas HTTPS/WSS
 
-Most of this difference comes from the intentionally increased bitrate through AW_10MS_BOOST, which adds approximately 15%.
+> ⚠️ Los clientes de Lavalink envían la contraseña en texto plano, así que conéctate siempre por **HTTPS/WSS**.
 
-Packet-sending overhead remains very small.
+### Límites conocidos
 
-AVX2 Evaluation
+- YouTube y Spotify leen páginas públicas (no oficial), por lo que pueden fallar si cambia el diseño del sitio, y la IP de tu host podría ser bloqueada.
+- Spotify no admite `spsearch:`, y las listas y álbumes devuelven aproximadamente las primeras 50 canciones.
+- La coincidencia en SoundCloud puede elegir una versión equivocada (remixes, canciones con el mismo nombre), y los resultados solo de vista previa duran 30 segundos.
 
-AVX2 compilation was tested but provided no measurable performance improvement and could introduce compatibility issues on some hosting environments.
+### Git: lo básico
 
-It was therefore excluded.
+```bash
+git pull                              # obtener los últimos cambios
+git checkout -b mi-cambio             # crear una rama nueva
+git add .
+git commit -m "describe lo que cambiaste"
+git push -u origin mi-cambio          # subir a GitHub y abrir un Pull Request
+```
 
-
-
-# 6. Discord Voice Gateway Fix
-
-A connection issue was identified in the latest New-Update branch, commit c652039.
-
-Root Cause
-
-The previous implementation preserved the port from the Discord voice endpoint when constructing the WebSocket URL.
-
-However, the supplied endpoint port is not necessarily the WebSocket connection port.
-
-Other implementations, such as discord.py, remove the supplied port and connect through port 443.
-
-The previous implementation also validated endpoint strings too strictly, rejecting values containing trailing slashes, query parameters, or whitespace.
-
-A previous workaround that removed everything after the hostname also discarded potentially important endpoint information.
-
-Fixes
-
-The endpoint handling and connection logic were revised to:
-
-* Normalize endpoint values before constructing the WebSocket URL.
-* Remove the supplied port when constructing the connection URL.
-* Accept a wider range of endpoint formats.
-* Improve validation and diagnostic logging.
-* Report invalid endpoint values directly in the logs.
-
-If a connection fails, logs now provide the attempted URL and the server response.
-
-Invalid endpoint values are reported in the following format:
-
-invalid voice endpoint: "..."
-
-This makes future connection failures easier to diagnose.
-
-
-
-# 7. Testing and Validation
-
-The following validation work was completed:
-
-* Primary test suite passed.
-* 33 core tests passed.
-* Audio output integrity tests passed.
-* Multi-room performance tests completed.
-* Buffer and frame-mode benchmarks completed.
-* Voice Gateway endpoint tests passed.
-* Full server compilation succeeded.
-
-Important: The latest Voice Gateway fix has passed compilation and automated tests, but has not yet been verified through a real Discord connection.
-
-
-
-# 8. Known Trade-offs and Remaining Work
-
-Some optimizations were intentionally not adopted because their benefits were too small or required unnecessary complexity.
-
-* AVX2 provided no measurable improvement.
-* libopus 1.5.2 provided only approximately 5% improvement.
-* Further Opus CPU reductions require lowering encoding complexity or bitrate.
-* RAM improvements have not yet demonstrated a significant reduction in actual measured usage.
-
-Disk space was also exhausted by multiple build directories. Unused build artifacts are being cleaned up before running additional tests.
-
-
-
-# Summary
-
-This update delivers improvements across CPU efficiency, multi-room scalability, audio processing, buffer management, and Discord Voice Gateway reliability.
-
-The most significant results include:
-
-* Approximately 13% lower CPU usage with 40 concurrent rooms.
-* Approximately 5–6x lower CPU usage in the optimized speed and pitch processing stage.
-* Approximately 87% lower buffer-waiting overhead in the 100-room benchmark.
-* Improved adaptive encoding behavior at playback startup and after seeking.
-* Reduced maximum buffer allocation.
-* Improved endpoint validation and connection diagnostics.
-
-The focus remains on measurable performance improvements while preserving audio output integrity and maintaining compatibility with the existing architecture.
-
-# Note: This release is currently in beta and may contain bugs or unexpected issues.
+> 🔐 **Nunca subas contraseñas** (`AW_PASSWORD`, hashes, pepper ni archivos `.env`) al repositorio. Defínelas solo en las variables de entorno de tu host.
+>anyawave
