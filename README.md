@@ -28,6 +28,13 @@
 
 AnyaWave คือเซิร์ฟเวอร์เสียงที่เข้ากันได้กับ **Lavalink v4** เขียนด้วย **Rust** ใช้เป็นตัวส่งเพลงให้บอทดิสคอร์ด (Lavalink client เดิมที่คุณใช้อยู่ต่อได้เลย) เบาและเร็ว เหมาะกับโฮสต์ราคาประหยัดอย่าง Render
 
+### ใหม่ใน v.1.3
+
+- 🆕 **AnyaWave API v.1.3** (preview, อยู่ที่ `/v5`) ใช้คู่กับ v4 ได้ มีคิวเพลง, undo, sleep timer, snapshot และ WebSocket ที่รับอีเวนต์และส่งคำสั่งได้ ดู [docs/api-v5.md](docs/api-v5.md)
+- 🔌 **ปลั๊กอินภายนอก** เขียนด้วยภาษาอะไรก็ได้ ดู [docs/plugin-protocol.md](docs/plugin-protocol.md)
+- 🎵 แหล่งเพลงเพิ่ม: Deezer, Tidal, Audius, Bandcamp, QQ Music, JOOX, Amazon Music, วิทยุ และ Mixcloud
+- 📝 ล็อกแบบละเอียด ดู [docs/changelog-1.3.md](docs/changelog-1.3.md)
+
 ### ความสามารถ
 
 - 🔌 **Lavalink v4 API (4.2.0)** ทั้ง REST และ WebSocket รองรับ voice แบบ DAVE
@@ -72,7 +79,7 @@ printf '%s' '...' | AW_PEPPER='ค่าสุ่มอย่างน้อย1
 **1) ดึงโค้ดด้วย Git**
 
 ```bash
-git clone https://github.com/catlookkas24-beluga/anyawave-native.git
+git clone https://github.com/AnyaWave-Team/anyawave-native.git
 cd anyawave-native
 ```
 
@@ -110,7 +117,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
 | `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
-| `AW_PLUGINS` | `youtube,spotify,applemusic` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
+| `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -127,7 +134,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 ### ข้อจำกัดที่ควรรู้
 
 - YouTube และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
-- Spotify ไม่รองรับ `spsearch:` และเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
+- `spsearch:` ของ Spotify ต้องตั้ง `AW_SPOTIFY_CLIENT_ID` และ `AW_SPOTIFY_CLIENT_SECRET` ส่วนเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
 - การจับคู่บน SoundCloud อาจได้เวอร์ชันผิด (รีมิกซ์ หรือเพลงชื่อซ้ำ) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
 
 ### Git: ใช้งานพื้นฐาน
@@ -150,6 +157,13 @@ git push -u origin my-change          # ส่งขึ้น GitHub แล้�
 ### What is AnyaWave?
 
 AnyaWave is a **Lavalink v4-compatible audio server** written in **Rust**. It plays music for your Discord bot, and the Lavalink client you already use can connect to it. It is light and fast, and fits low-cost hosts such as Render.
+
+### New in v.1.3
+
+- 🆕 **AnyaWave API v.1.3** (preview, served under `/v5`), alongside v4: server-side queue, undo, sleep timer, snapshots, and a WebSocket for events and commands. See [docs/api-v5.md](docs/api-v5.md).
+- 🔌 **Remote plugins** in any language. See [docs/plugin-protocol.md](docs/plugin-protocol.md).
+- 🎵 More sources: Deezer, Tidal, Audius, Bandcamp, QQ Music, JOOX, Amazon Music, radio and Mixcloud.
+- 📝 Detailed logging. See [docs/changelog-1.3.md](docs/changelog-1.3.md).
 
 ### Features
 
@@ -195,7 +209,7 @@ Put the printed `$argon2id$...` line into `AW_PASSWORD_HASH` (wrap it in single 
 **1) Get the code with Git**
 
 ```bash
-git clone https://github.com/catlookkas24-beluga/anyawave-native.git
+git clone https://github.com/AnyaWave-Team/anyawave-native.git
 cd anyawave-native
 ```
 
@@ -233,7 +247,7 @@ AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
 | `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
 | `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
-| `AW_PLUGINS` | `youtube,spotify,applemusic` | Plugins to load (SoundCloud is always on) |
+| `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot
@@ -250,7 +264,7 @@ Configure your Lavalink client like this:
 ### Known limits
 
 - YouTube and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
-- Spotify does not support `spsearch:`, and playlists/albums return about the first 50 tracks.
+- Spotify `spsearch:` needs `AW_SPOTIFY_CLIENT_ID` and `AW_SPOTIFY_CLIENT_SECRET`; playlists/albums return about the first 50 tracks.
 - SoundCloud matching can pick the wrong version (remixes, same-name songs), and preview-only results play 30 seconds.
 
 ### Git: the basics
@@ -273,6 +287,13 @@ git push -u origin my-change          # push to GitHub, then open a Pull Request
 ### ¿Qué es AnyaWave?
 
 AnyaWave es un **servidor de audio compatible con Lavalink v4** escrito en **Rust**. Reproduce música para tu bot de Discord, y el cliente de Lavalink que ya usas puede conectarse. Es ligero y rápido, y encaja en hosts económicos como Render.
+
+### Novedades de v.1.3
+
+- 🆕 **AnyaWave API v.1.3** (preview, en `/v5`), junto a v4: cola en el servidor, deshacer, temporizador de apagado, snapshots y un WebSocket para eventos y comandos. Ver [docs/api-v5.md](docs/api-v5.md).
+- 🔌 **Plugins externos** en cualquier lenguaje. Ver [docs/plugin-protocol.md](docs/plugin-protocol.md).
+- 🎵 Más fuentes: Deezer, Tidal, Audius, Bandcamp, QQ Music, JOOX, Amazon Music, radio y Mixcloud.
+- 📝 Logs detallados. Ver [docs/changelog-1.3.md](docs/changelog-1.3.md).
 
 ### Características
 
@@ -318,7 +339,7 @@ Pon la línea `$argon2id$...` que se imprime en `AW_PASSWORD_HASH` (en una shell
 **1) Obtén el código con Git**
 
 ```bash
-git clone https://github.com/catlookkas24-beluga/anyawave-native.git
+git clone https://github.com/AnyaWave-Team/anyawave-native.git
 cd anyawave-native
 ```
 
@@ -356,7 +377,7 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `PORT` | `2333` (Docker: `10000`) | Puerto en el que escucha el servidor |
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
 | `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
-| `AW_PLUGINS` | `youtube,spotify,applemusic` | Plugins que se cargan (SoundCloud siempre activo) |
+| `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins que se cargan (SoundCloud siempre activo) |
 | `AW_APPLE_COUNTRY` | `us` | Tienda (storefront) de Apple Music |
 
 ### Conectar tu bot
@@ -373,7 +394,7 @@ Configura tu cliente de Lavalink así:
 ### Límites conocidos
 
 - YouTube y Spotify leen páginas públicas (no oficial), por lo que pueden fallar si cambia el diseño del sitio, y la IP de tu host podría ser bloqueada.
-- Spotify no admite `spsearch:`, y las listas y álbumes devuelven aproximadamente las primeras 50 canciones.
+- `spsearch:` de Spotify necesita `AW_SPOTIFY_CLIENT_ID` y `AW_SPOTIFY_CLIENT_SECRET`; las listas y álbumes devuelven aproximadamente las primeras 50 canciones.
 - La coincidencia en SoundCloud puede elegir una versión equivocada (remixes, canciones con el mismo nombre), y los resultados solo de vista previa duran 30 segundos.
 
 ### Git: lo básico
