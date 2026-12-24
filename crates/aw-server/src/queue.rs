@@ -176,6 +176,7 @@ pub fn with_player(app: &App, h: &HeaderMap, sid: &str, gid: &str, create: bool,
     let Ok(n) = gid.parse::<u64>() else { return fail(StatusCode::BAD_REQUEST, "bad guildId") };
     let full = create && app.max_players > 0 && crate::count_players(app) >= app.max_players;
     let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::is_open(app, sid) { return fail(StatusCode::NOT_FOUND, "session not found"); }
     if !ps.contains_key(gid) {
         if !create { return fail(StatusCode::NOT_FOUND, "player not found"); }
         if full { return fail(StatusCode::SERVICE_UNAVAILABLE, "node is full"); }

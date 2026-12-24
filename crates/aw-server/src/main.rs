@@ -506,6 +506,9 @@ fn refresh_chain(p: &Player) {
     if let Ok(mut c) = p.chain.lock() { filters::apply(&mut c, &p.filters, p.volume); }
 }
 
+/// False once the session was closed. A request can outlive it (a slow lookup): check this while holding the
+/// session's player lock before creating a player, or the player would play on with nobody left to stop it.
+fn is_open(app: &App, sid: &str) -> bool { app.sessions.lock().unwrap_or_else(|e| e.into_inner()).contains_key(sid) }
 fn get_session(app: &App, sid: &str) -> Option<Arc<Session>> { app.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(sid).cloned() }
 
 async fn list_players(State(app): State<Arc<App>>, h: HeaderMap, Path(sid): Path<String>) -> (StatusCode, Json<Value>) {
@@ -578,6 +581,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     }
 
     let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_open(&app, &sid) { return (StatusCode::NOT_FOUND, Json(json!({"error":"session not found"}))); }
     let p = ps.entry(gid.clone()).or_insert_with(|| new_player(&sess, gid_n));
 
     // 1) voice server info -> (re)connect voice gateway

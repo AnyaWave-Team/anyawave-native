@@ -2,7 +2,7 @@
 //! Commands can be sent here too: a `request` runs through the same router as REST, so both behave alike. The session is the same kind v4 uses, so attach, resume and clean-up are shared.
 use super::*;
 use axum::{body::Body, extract::ws::{Message, WebSocket, WebSocketUpgrade}};
-use tokio::{sync::{mpsc, Semaphore}, task::JoinHandle};
+use tokio::{sync::{mpsc, OwnedSemaphorePermit, Semaphore}, task::JoinHandle};
 use tower::ServiceExt;
 
 const TICK: Duration = Duration::from_millis(500);
@@ -140,8 +140,11 @@ async fn call(router: Router, sid: &str, auth: HeaderValue, r: Request) -> Value
     }
 }
 
+/// an answer keeps its slot until it has been sent, so a slow reader cannot pile them up
+type Answer = (Value, OwnedSemaphorePermit);
+
 /// the requests of one socket that are running
-struct Calls { router: Router, sid: String, auth: HeaderValue, slots: Arc<Semaphore>, lanes: HashMap<String, JoinHandle<()>>, done: mpsc::UnboundedSender<Value> }
+struct Calls { router: Router, sid: String, auth: HeaderValue, slots: Arc<Semaphore>, lanes: HashMap<String, JoinHandle<()>>, done: mpsc::UnboundedSender<Answer> }
 
 impl Calls {
     /// Some(message) when the request cannot be run at all
@@ -157,8 +160,7 @@ impl Calls {
         // not aborted when the socket goes: a command that was accepted is carried out
         self.lanes.insert(key, tokio::spawn(async move {
             if let Some(h) = before { let _ = h.await; }
-            let _ = done.send(call(router, &sid, auth, r).await);
-            drop(slot);
+            let _ = done.send((call(router, &sid, auth, r).await, slot));
         }));
         None
     }
@@ -233,7 +235,7 @@ async fn run(app: Arc<App>, uid: u64, wanted: Option<String>, auth: HeaderValue,
                     if let Message::Text(t) = m { if let Some(v) = calls.start(&t) { alive = send(&mut s, &v).await; } }
                 }
             },
-            Some(v) = answers.recv() => {
+            Some((v, _slot)) = answers.recv() => {
                 alive = send(&mut s, &v).await;
                 tick.reset_immediately(); // show what the request changed without waiting
             }
