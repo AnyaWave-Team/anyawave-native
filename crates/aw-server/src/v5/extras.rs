@@ -267,7 +267,7 @@ async fn sleep_cancel(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)
 
 // ------------------------------------------------------------------ events (server-sent)
 /// the view without the values that change all the time, to tell whether anything happened
-fn steady(mut v: Value) -> Value {
+pub(super) fn steady(mut v: Value) -> Value {
     v["positionMs"] = Value::Null;
     v["voice"]["pingMs"] = Value::Null;
     if let Some(s) = v["sleep"].as_object_mut() { s.remove("remainingMs"); }

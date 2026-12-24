@@ -1,7 +1,7 @@
 # AnyaWave API v5 (preview)
 
-Runs next to the Lavalink v4 API and drives the same players. Use v4's WebSocket (`/v4/websocket`) to get a
-`sessionId` and events. Every request needs `Authorization: <password>`. The shapes may still change.
+Runs next to the Lavalink v4 API and drives the same players. Connect to `/v5/websocket` to get a `sessionId`
+and events (v4's WebSocket also works). Every request needs `Authorization: <password>`. The shapes may still change.
 
 ## Errors
 ```json
@@ -18,6 +18,8 @@ Unknown body fields are refused, also inside `filters` and `crossfade`. Bodies a
 | Method and path | Body |
 |---|---|
 | `GET /v5`, `GET /v5/node` | |
+| `GET /v5/websocket` | headers `User-Id`, optional `Session-Id` |
+| `PATCH /v5/sessions/{sessionId}` | `{"resuming":true,"timeoutSeconds":60}` |
 | `GET /v5/tracks?query=` | |
 | `GET /v5/sessions/{sessionId}/players` | |
 | `GET P`, `DELETE P` | |
@@ -40,6 +42,30 @@ Unknown body fields are refused, also inside `filters` and `crossfade`. Bodies a
 | `GET P/queue/timeline` | |
 | `GET P/snapshot` | |
 | `PUT P/snapshot` | the body `GET P/snapshot` returned (up to 2 MiB) |
+
+## WebSocket
+`GET /v5/websocket` with `Authorization` and `User-Id` (the bot's user id). It only sends: commands go over REST.
+Every message is a JSON object with a `type`.
+
+| `type` | Fields |
+|---|---|
+| `ready` | `sessionId`, `resumed`, `resuming`, `timeoutSeconds`, `players` (guild ids) |
+| `player` | `guildId`, `player`: like `GET P`, but `queue` is only `{length, repeat, revision}` |
+| `playerDestroyed` | `guildId` |
+| `trackStart` | `guildId`, `track` |
+| `trackEnd` | `guildId`, `track`, `reason` |
+| `trackException` | `guildId`, `track`, `error{message,severity}` |
+| `trackStuck` | `guildId`, `track`, `thresholdMs` |
+| `queueEnd` | `guildId` |
+| `voiceClosed` | `guildId`, `code`, `reason`, `byRemote` |
+| `stats` | like `GET /v5/node`, plus `frameStats` (once a minute) |
+
+`player` is sent for every player on connect, then on each change (checked twice a second) and every 10 s while
+playing. Read the queue over REST when `revision` changes.
+
+Without resuming, the session and its players are destroyed when the socket closes. To keep them, send
+`PATCH /v5/sessions/{sessionId}` with `resuming: true`, then reconnect within `timeoutSeconds` with the header
+`Session-Id`. Events from the gap are delivered after `ready`.
 
 ## Editing the queue safely
 `GET P` and the queue answers carry `revision` (also sent as `ETag`). Send it back as `If-Match` on a queue edit:

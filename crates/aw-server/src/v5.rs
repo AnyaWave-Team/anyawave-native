@@ -4,6 +4,7 @@
 //! come back in one answer, queue edits can be guarded with `If-Match`, and POSTs can be retried safely with
 //! `Idempotency-Key`.
 mod extras;
+mod socket;
 pub use extras::Sleep;
 
 use crate::{self as v4, get_session, queue, stop_track, App, Player, Session};
@@ -45,6 +46,7 @@ pub fn router(app: Arc<App>) -> Router<Arc<App>> {
         .route(&format!("{P}/queue/move"), post(queue_move))
         .route(&format!("{P}/queue/shuffle"), post(queue_shuffle))
         .merge(extras::routes(P))
+        .merge(socket::routes())
         .route_layer(axum::middleware::from_fn_with_state(app, crate::require_auth))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -240,13 +242,15 @@ fn check_crossfade(v: &Value) -> Result<(), String> {
 async fn index() -> Json<Value> {
     Json(json!({"api": "v5", "stability": "preview",
         "limits": {"bodyBytes": MAX_BODY, "queueTracks": queue::MAX_QUEUE, "queriesPerAdd": queue::MAX_ADD_IDENTIFIERS, "idempotencyKeySeconds": KEY_TTL.as_secs()},
-        "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets", "fairQueue", "queueTimeline", "snapshot"]}))
+        "features": ["queueRevision", "idempotencyKey", "relativeSeek", "events", "queueUndo", "queueJump", "queueDedupe", "sleepTimer", "presets", "fairQueue", "queueTimeline", "snapshot", "websocket"]}))
 }
 
-async fn node(State(app): State<Arc<App>>) -> Json<Value> {
-    let s = v4::stats_json(&app);
-    Json(json!({"uptimeMs": s["uptime"], "players": s["players"], "playingPlayers": s["playingPlayers"],
-        "maxPlayers": app.max_players, "memory": s["memory"], "cpu": s["cpu"], "frames": s["anyawave"]["frames"], "hifi": s["hifi"]}))
+async fn node(State(app): State<Arc<App>>) -> Json<Value> { Json(node_json(&app)) }
+
+fn node_json(app: &App) -> Value {
+    let s = v4::stats_json(app);
+    json!({"uptimeMs": s["uptime"], "players": s["players"], "playingPlayers": s["playingPlayers"],
+        "maxPlayers": app.max_players, "memory": s["memory"], "cpu": s["cpu"], "frames": s["anyawave"]["frames"], "hifi": s["hifi"]})
 }
 
 #[derive(Deserialize)]
