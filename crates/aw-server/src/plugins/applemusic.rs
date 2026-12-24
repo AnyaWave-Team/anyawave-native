@@ -84,11 +84,55 @@ fn ld_blocks(html: &str) -> Vec<Value> {
     out
 }
 
+/// Playlists that people made themselves (`pl.u-...`) have no ld+json block; their songs are only in the
+/// page's `serialized-server-data`. Returns the playlist name and its songs (only the track list, not the
+/// recommendations further down the page).
+fn server_data_playlist(html: &str) -> Option<(String, Vec<Meta>)> {
+    let tag = html.find("id=\"serialized-server-data\"")?;
+    let after = html.get(tag..)?;
+    let body = after.get(after.find('>')? + 1..)?;
+    let data: Value = serde_json::from_str(body.get(..body.find("</script>")?)?).ok()?;
+    let pages = data.get("data").unwrap_or(&data);
+    let sections = pages[0]["data"]["sections"].as_array()?;
+    let mut name = "Apple Music playlist".to_string();
+    let mut songs = Vec::new();
+    for s in sections {
+        let items = s["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if s["itemKind"] == "containerDetailHeaderLockup" {
+            if let Some(t) = items.first().and_then(|i| i["title"].as_str()) { name = t.to_string(); }
+        }
+        if s["itemKind"] != "trackLockup" || !s["id"].as_str().is_some_and(|id| id.starts_with("track-list")) { continue; }
+        songs.extend(items.iter().filter_map(server_data_song));
+    }
+    (!songs.is_empty()).then_some((name, songs))
+}
+
+fn server_data_song(i: &Value) -> Option<Meta> {
+    let d = &i["contentDescriptor"];
+    if d["kind"] != "song" { return None; }
+    let id = d["identifiers"]["storeAdamID"].as_str().filter(|id| numeric(id))?;
+    let artwork = i["artwork"]["dictionary"]["url"].as_str()
+        .map(|u| u.replace("{w}", "600").replace("{h}", "600").replace("{f}", "jpg"));
+    Some(Meta {
+        identifier: id.to_string(),
+        title: i["title"].as_str().filter(|t| !t.is_empty())?.to_string(),
+        author: i["artistName"].as_str().or_else(|| i["subtitleLinks"][0]["title"].as_str()).unwrap_or("Unknown").to_string(),
+        length_ms: i["duration"].as_u64().unwrap_or(0),
+        uri: d["url"].as_str().unwrap_or("").to_string(),
+        artwork,
+        isrc: None,
+    })
+}
+
 /// `page_url` must already be a checked https://music.apple.com/... URL (see `load`)
 fn playlist(a: &ureq::Agent, page_url: &str, cc: &str) -> Result<Loaded, String> {
     let html = get(a, page_url, &[("Accept-Language", "en-US,en;q=0.9")])?;
-    let block = ld_blocks(&html).into_iter().find(|b| b["@type"] == "MusicPlaylist")
-        .ok_or("apple music: playlist page not readable (private playlist or layout changed)")?;
+    let Some(block) = ld_blocks(&html).into_iter().find(|b| b["@type"] == "MusicPlaylist") else {
+        let (name, songs) = server_data_playlist(&html)
+            .ok_or("apple music: playlist page not readable (not shared publicly, empty, or the layout changed)")?;
+        let tracks = songs.iter().take(300).map(|m| meta_track("applemusic", m)).collect();
+        return Ok(Loaded::Playlist { name, tracks });
+    };
     let name = block["name"].as_str().unwrap_or("Apple Music playlist").to_string();
     let mut ids: Vec<String> = Vec::new();
     for t in block["track"].as_array().cloned().unwrap_or_default().iter().take(100) {
@@ -169,6 +213,23 @@ mod tests {
         assert_eq!(storefront("TH"), "th");
         assert_eq!(storefront("../x"), "us");
         assert_eq!(storefront(""), "us");
+    }
+
+    #[test]
+    fn user_playlists_are_read_from_the_server_data() {
+        let song = |id: &str, kind: &str| serde_json::json!({"title": "Song", "artistName": "Artist", "duration": 1000,
+            "contentDescriptor": {"kind": kind, "identifiers": {"storeAdamID": id}, "url": "https://music.apple.com/th/album/x/1?i=2"},
+            "artwork": {"dictionary": {"url": "https://example.invalid/{w}x{h}bb.{f}"}}});
+        let data = serde_json::json!({"data": [{"data": {"sections": [
+            {"itemKind": "containerDetailHeaderLockup", "id": "playlist-detail-header", "items": [{"title": "Mine"}]},
+            {"itemKind": "trackLockup", "id": "track-list - pl.u-x", "items": [song("2", "song"), song("3", "musicVideo"), song("bad", "song")]},
+            {"itemKind": "trackLockup", "id": "recommended", "items": [song("4", "song")]}]}}]});
+        let html = format!("<script type=\"application/json\" id=\"serialized-server-data\">{data}</script>");
+        let (name, songs) = server_data_playlist(&html).unwrap();
+        assert_eq!((name.as_str(), songs.len()), ("Mine", 1));
+        assert_eq!((songs[0].identifier.as_str(), songs[0].author.as_str()), ("2", "Artist"));
+        assert_eq!(songs[0].artwork.as_deref(), Some("https://example.invalid/600x600bb.jpg"));
+        assert!(server_data_playlist("<html></html>").is_none());
     }
 
     #[test]
