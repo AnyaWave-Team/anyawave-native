@@ -25,6 +25,8 @@ const BUDGET: Duration = Duration::from_secs(8);
 /// minimum score (title 40, artist 25, length up to 30): Audius (more remixes / bootlegs) is stricter
 const MIN_SC: i32 = 50;
 const MIN_AUDIUS: i32 = 55;
+/// results read per search: famous songs have dozens of remixes in front of the plain upload (still one request)
+const SEARCH_RESULTS: usize = 100;
 /// title, artist and length agree: take it without trying other phrasings
 const SURE: i32 = 90;
 
@@ -216,7 +218,9 @@ fn is_noise(group: &str) -> bool {
     let g = norm(group);
     NOISE.iter().any(|n| has_word(&g, n)) || g.split(' ').any(|w| w.starts_with("official"))
 }
-const BAD: [&str; 33] = ["inst", "インスト", "hard mix", "pop punk", "remix", "rework", "edit", "mashup", "blend", "bootleg", "hardstyle", "amapiano", "techno", "salsa", "afro house",
+const BAD: [&str; 67] = ["versao", "free dl", "free download", "reroll", "reggae", "festival mix", "club mix", "jersey", "rebuild", "remake", "refix", "rmx", "flip", "mash", "restructured", "ballad", "orchestra", "orchestral", "chipmunk", "chipmunks",
+    "16d", "slow", "earrape", "parody", "acapella", "acappella", "koplo", "dubstep", "drill", "รีมิกซ์", "แดนซ์", "สายย่อ", "3ช่า", "บรรเลง",
+    "inst", "インスト", "hard mix", "pop punk", "remix", "rework", "edit", "mashup", "blend", "bootleg", "hardstyle", "amapiano", "techno", "salsa", "afro house",
     "cover", "karaoke", "instrumental", "sped up", "speed up", "slowed", "nightcore", "8d", "8bit", "reverb", "bass boosted", "live",
     "acoustic", "piano", "tribute", "reaction", "คัฟเวอร์", "คาราโอเกะ"];
 /// endings that are not part of a song name ("Song - Artist Official Music Video")
@@ -398,6 +402,24 @@ fn nameless_match(title: &str, song_n: &str, art_n: &str) -> bool {
     rest.trim().is_empty() || unspaced(&rest) != unspaced(art_n)
 }
 
+/// words an upload's title may hold besides the song and the artist without being another version
+const FILLER: [&str; 40] = ["the", "a", "and", "by", "with", "of", "from", "x", "official", "video", "audio", "lyric", "lyrics", "mv", "m", "v", "hd", "hq", "4k", "music", "song",
+    "original", "full", "clean", "explicit", "remaster", "remastered", "version", "album", "single", "new", "mp3", "mp4", "com", "www", "kbps", "320kbps", "128kbps", "youtube", "visualizer"];
+
+/// How many words of an upload's title are neither in the wanted track's own data nor filler. They usually name whoever
+/// made another version ("KONSTRUKT REBUILD"). Guests after "feat." do not
+/// count unless the wanted title names its own guests, nor do numbers and unspaced scripts.
+fn extra_words(title: &str, full: &str) -> usize {
+    const FEAT: [&str; 3] = ["feat", "ft", "featuring"];
+    let guests_known = FEAT.iter().any(|w| has_word(full, w));
+    title.split(['(', ')', '[', ']', '{', '}', '-', '\u{2013}', '\u{2014}', '|', ',']).map(|part| {
+        let part = norm(part);
+        part.split(' ').take_while(|w| guests_known || !FEAT.contains(w))
+            .filter(|w| !w.is_empty() && !FEAT.contains(w) && !unspaced(w) && !w.chars().all(|c| c.is_ascii_digit()) && !FILLER.contains(w) && !has_word(full, w))
+            .count()
+    }).sum()
+}
+
 /// None = this is not the song. A candidate needs the song's name in its title, and then either the artist or
 /// (within a few seconds) the same length: the artist or the length alone says nothing about which song it is.
 fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<i32> {
@@ -436,6 +458,7 @@ fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<
         s += if d <= 3_000 { 30 } else if d <= 8_000 { 20 } else if d <= 20_000 { 8 } else if d > 60_000 { -20 } else { 0 };
     }
     if c.preview_only { s -= 60; }
+    s -= 20 * extra_words(&c.title, full).min(3) as i32;
     Some(s)
 }
 
@@ -483,7 +506,7 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<(Stri
     let mut found: Option<(i32, String)> = None;
     for q in &qs {
         if t0.elapsed() > BUDGET { transient = true; break; }
-        match sc::search_streamable(q, 20) {
+        match sc::search_streamable(q, SEARCH_RESULTS) {
             Ok(v) => {
                 let cands: Vec<Cand> = v.iter().map(from_sc).collect();
                 if let Some((s, c)) = best(&cands, &pairs, &full, len_ms, MIN_SC) {
@@ -606,6 +629,24 @@ mod tests {
         assert!(get("แสงสุดท้าย - บอดี้สแลม", "แสงสุดท้าย", "Bodyslam").is_some(), "the artist in another script");
         assert!(get("แสง สุดท้าย", "แสงสุดท้าย", "บอดี้สแลม").is_some(), "spaces do not matter in Thai");
         assert_eq!(get("แสงสุดท้าย - วงอื่น", "แสงสุดท้าย", "บอดี้สแลม"), None);
+    }
+
+    #[test]
+    fn versions_that_name_their_maker_are_not_the_song() {
+        let get = |title: &str, song: &str, full: &str, ms| {
+            let c = Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: "u".into() };
+            score(&c, song, "Justin Bieber", &norm(full), 227_000).filter(|s| *s >= MIN_SC)
+        };
+        let beat = "Beauty and a Beat (feat. Nicki Minaj) Justin Bieber";
+        for t in ["Justin Bieber, Nicki Minaj - Beauty And A Beat (KONSTRUKT REBUILD)", "Beauty And A Beat BALLAD - Justin bieber", "Justin Bieber - Beauty And A Beat (Some Body)", "Justin Bieber - Beauty And A Beat [FREE DL]"] {
+            assert_eq!(get(t, "Beauty and a Beat", beat, 232_000), None, "{t}");
+        }
+        for t in ["Justin Bieber ft. Nicki Minaj - Beauty And A Beat (Official Video) HD", "01 Beauty And A Beat - Justin Bieber (mp3)"] {
+            assert!(get(t, "Beauty and a Beat", beat, 228_000).is_some_and(|s| s >= SURE), "{t}");
+        }
+        assert_eq!(extra_words("Justin Bieber - Baby ft. Ludacris (Knight Club Mix)", "baby justin bieber"), 3, "the guest is not counted");
+        assert_eq!(extra_words("The Weeknd - Starboy ft. Daft Punk Somebody Else", "starboy feat daft punk the weeknd"), 2, "known guests: the rest counts");
+        assert_eq!(extra_words("แสงสุดท้าย - บอดี้สแลม [Official MV]", "แสงสุดท้าย bodyslam"), 0);
     }
 
     #[test]
