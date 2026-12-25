@@ -1,11 +1,11 @@
 //! Producer: source -> demux/decode -> stereo f32 48 kHz -> filters -> Opus 20 ms packets -> SPSC ring.
 //!
-//! * Frame mode (see `framemode.rs`): packets are 20 ms (basic, default) or 10 ms (AW_FRAME_MS=10). In 10 ms mode
-//!   the encoder is fed 480-sample blocks. Every `Packet` says how long it is (`samples` = 480 or 960) so the voice
-//!   sender can keep RTP time exact even when 20 ms passthrough packets and 10 ms packets are mixed.
+//! * Frame mode (see `framemode.rs`): packets are 20 ms (basic, default), 10 ms or 5 ms (AW_FRAME_MS). In the short modes
+//!   the encoder is fed 480- or 240-sample blocks. Every `Packet` says how long it is (`samples`) so the voice
+//!   sender can keep RTP time exact even when 20 ms passthrough packets and short packets are mixed.
 //! * Opus sources (webm/ogg) with NO active filter and 20 ms stereo packets are forwarded untouched
-//!   (`passthrough = true`): zero decode, zero encode, zero resample. In 10 ms mode this shortcut is off unless
-//!   AW_10MS_PASSTHROUGH=1 (otherwise the packets would not be 10 ms).
+//!   (`passthrough = true`): zero decode, zero encode, zero resample. In the short modes this shortcut is off
+//!   unless AW_10MS_PASSTHROUGH=1 / AW_5MS_PASSTHROUGH=1 (otherwise the packets would not be short).
 //! * Everything else: symphonia decode (or libopus decode for Opus) -> rubato resample -> C++ filter
 //!   chain -> libopus encode (128 kbps VBR, music).
 //! * Seek: producer bumps `Control::epoch`; the consumer drops packets whose epoch is stale, so the
@@ -42,13 +42,13 @@ use symphonia::core::units::Time;
 
 pub const MAX_PACKET: usize = 1275;
 pub const FRAME_SAMPLES: usize = 960; // per channel, 20 ms @ 48 kHz
-pub const RING_FRAMES: usize = framemode::RING_20; // capacity in 20 ms mode (about 1.3 s); 10 ms mode: framemode::RING_10 (same duration). Actual fill target = AW_BUFFER_MS
+pub const RING_FRAMES: usize = framemode::RING_20; // capacity in 20 ms mode (about 1.3 s); the short modes have more slots (same duration). Actual fill target = AW_BUFFER_MS
 pub const BASE_COMPLEXITY: i32 = 6;
 
 /// Runtime tuning (env vars) so one binary fits both a 0.1-vCPU free host and a big VPS.
-///   AW_FRAME_MS   20 (default, basic) or 10 (low-latency): length of every Opus packet sent to Discord
+///   AW_FRAME_MS   20 (default, basic), 10 (low-latency) or 5 (ultra-low-latency): length of every Opus packet sent to Discord
 ///   AW_BITRATE    Opus bitrate in bit/s, 6000..510000 (default 128000). Opus is the ONLY codec Discord voice accepts.
-///                 In 10 ms mode the preset bitrate gets AW_10MS_BOOST percent more (default 15); an explicit AW_BITRATE is used as is.
+///                 In the short modes the preset bitrate gets AW_10MS_BOOST / AW_5MS_BOOST percent more (default 15 / 40); an explicit AW_BITRATE is used as is.
 ///   AW_BUFFER_MS  how far ahead the producer fills the ring (default 1000). Bigger = survives CPU throttling.
 ///   AW_ADAPTIVE   1 (default) = lower Opus complexity automatically while the buffer is draining.
 ///   AW_CROSSFADE_MS    default crossfade length for new players, 0 = off (default 0). Max 12000.
@@ -69,8 +69,7 @@ pub fn cfg() -> &'static Config {
       let fm = framemode::settings();
       let bitrate = match std::env::var("AW_BITRATE").ok().and_then(|v| v.parse::<i64>().ok()) {
           Some(b) => b,                                                   // explicit: used exactly as given
-          None if fm.frame_ms == 10 => br * (100 + fm.boost_pct as i64) / 100, // short frames: pay back the extra side info
-          None => br,
+          None => br * (100 + framemode::boost_pct() as i64) / 100,       // short frames: pay back the extra side info
       };
       let ta = ((env_i("AW_BUFFER_MS", 1000) / fm.frame_ms as i64).clamp(5, (framemode::ring_frames() - 2) as i64)) as usize;
       Config {
@@ -110,7 +109,7 @@ pub struct Packet {
     pub epoch: u32,
     pub len: u16,
     pub passthrough: bool,
-    pub samples: u16,            // length of this packet in samples per channel @ 48 kHz: 960 = 20 ms, 480 = 10 ms
+    pub samples: u16,            // length of this packet in samples per channel @ 48 kHz: 960 = 20 ms, 480 = 10 ms, 240 = 5 ms
     pub pos_ms: u64,             // media position of this packet (for playerUpdate)
     pub data: [u8; MAX_PACKET],
 }
@@ -267,7 +266,7 @@ impl OpusEnc {
         Ok(Self(p))
     }
     fn set_complexity(&mut self, c: i32) { unsafe { opus::opus_encoder_ctl(self.0, OPUS_SET_COMPLEXITY, c); } }
-    /// `pcm` holds exactly `frame` stereo frames (960 = 20 ms, 480 = 10 ms)
+    /// `pcm` holds exactly `frame` stereo frames (960 = 20 ms, 480 = 10 ms, 240 = 5 ms)
     fn encode(&mut self, pcm: &[f32], frame: usize, out: &mut [u8]) -> i32 {
         debug_assert_eq!(pcm.len(), frame * 2);
         unsafe { opus::opus_encode_float(self.0, pcm.as_ptr(), frame as i32, out.as_mut_ptr(), out.len() as i32) }
@@ -321,8 +320,8 @@ struct Pipe {
     chain: Arc<Mutex<crate::dsp::FilterChain>>,
     enc: OpusEnc,
     acc: Vec<f32>,                 // pending interleaved stereo 48 kHz
-    fs: usize,                     // encoder frame in samples per channel: 960 (20 ms) or 480 (10 ms)
-    fbuf: [f32; FRAME_SAMPLES * 2],   // big enough for either frame size; only the first fs*2 values are used
+    fs: usize,                     // encoder frame in samples per channel: 960 (20 ms), 480 (10 ms) or 240 (5 ms)
+    fbuf: [f32; FRAME_SAMPLES * 2],   // big enough for every frame size; only the first fs*2 values are used
     tx: Producer<Packet>,
     ctl: Arc<Control>,
     throttle: bool,
@@ -363,7 +362,7 @@ impl Pipe {
         }
     }
 
-    /// `samples` = length of this packet per channel: 960 (20 ms) or 480 (10 ms)
+    /// `samples` = length of this packet per channel: 960 (20 ms), 480 (10 ms) or 240 (5 ms)
     fn emit(&mut self, data: &[u8], passthrough: bool, samples: usize) -> bool {
         let mut p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, samples: samples as u16, pos_ms: self.ctl.position_ms.load(Relaxed), data: [0; MAX_PACKET] };
         p.data[..data.len()].copy_from_slice(data);
@@ -392,7 +391,7 @@ impl Pipe {
             }
         } else if occ + cfg().burst + 1 >= t {
             self.healthy += 1;
-            // 3 seconds of a full buffer (150 packets at 20 ms, 300 at 10 ms)
+            // 3 seconds of a full buffer (150 packets at 20 ms, 600 at 5 ms)
             if self.healthy >= 3000 / framemode::frame_ms() && self.cx < cfg().complexity {
                 self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0;
                 tracing::debug!("adaptive quality: buffer healthy again, Opus complexity raised to {} (max {})", self.cx, cfg().complexity);
@@ -402,7 +401,7 @@ impl Pipe {
 
     fn identity(&self) -> bool { self.chain.lock().map(|c| c.is_identity()).unwrap_or(false) }
 
-    /// feed stereo 48 kHz PCM; encodes as many whole 20 ms frames as available
+    /// feed stereo 48 kHz PCM; encodes as many whole frames as available
     fn feed(&mut self, stereo48: &[f32]) -> bool {
         // variable-length pre-stage (speed / pitch / rate); bypassed when inactive
         let mut tmp = std::mem::take(&mut self.tsbuf);

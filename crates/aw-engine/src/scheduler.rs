@@ -1,10 +1,10 @@
 //! One tick thread drives MANY players (sharded). Absolute-deadline clock (no drift): one tick every 20 ms in the
-//! basic mode, one tick every 10 ms when AW_FRAME_MS=10 (see framemode.rs).
+//! basic mode, every 10 or 5 ms when AW_FRAME_MS=10 or 5 (see framemode.rs).
 //! Tuned for starved CPUs (e.g. a 0.1 vCPU free host):
 //!   AW_SPIN_US        busy-wait before each deadline, default 0 (spinning burns ~1.5% of a core all the time;
 //!                     on a 0.1 vCPU quota that is 15% of everything you own). Set 300 on a real VPS.
 //!   AW_CATCHUP_FRAMES if a stall (CPU throttling / VM pause) makes us late, send the missed frames back-to-back
-//!                     up to this many 20 ms units (default 10 = 200 ms, in 10 ms mode that is 20 ticks);
+//!                     up to this many 20 ms units (default 10 = 200 ms, in 5 ms mode that is 40 ticks);
 //!                     beyond that, resync instead of bursting.
 //! Logging (see vlog.rs): a shard that wakes up very late or needs longer than one tick for its players warns at once
 //! (at most every 10 s); with AW_LOG_VERBOSE a stats line per shard is logged every AW_LOG_STATS_SECS seconds
@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 /// basic frame (kept for compatibility); the real tick of the shards is `tick_period()`
 pub const FRAME: Duration = Duration::from_millis(20);
 
-/// 20 ms (basic) or 10 ms (AW_FRAME_MS=10)
+/// 20 ms (basic), 10 ms or 5 ms (AW_FRAME_MS)
 pub fn tick_period() -> Duration { Duration::from_millis(crate::framemode::frame_ms() as u64) }
 
-/// Implemented by a voice connection. Called once per tick (20 ms basic, 10 ms low-latency mode).
+/// Implemented by a voice connection. Called once per tick (20 ms basic, 10 or 5 ms in the short modes).
 pub trait Tickable: Send {
     /// Return false to be removed from the shard.
     fn tick(&mut self, now: Instant) -> bool;
@@ -64,6 +64,8 @@ fn env_u(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().
 
 /// how often an empty shard looks at its stop flag
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+/// a tick has to be this late, and 3 ticks, before it is worth a warning: less than that nobody hears
+const WARN_LATE: Duration = Duration::from_millis(30);
 
 pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
     let (tx, rx) = channel::<Box<dyn Tickable>>();
@@ -106,7 +108,7 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
             if players.len() != before { tracing::debug!("shard {nm}: {} player(s) removed (ended, closed or crashed), {} left", before - players.len(), players.len()); }
             let work = t.elapsed();
             win.add(late, work, players.len());
-            if late >= period * 3 && !players.is_empty() && warn_late.ready(Duration::from_secs(10)) {
+            if late >= (period * 3).max(WARN_LATE) && !players.is_empty() && warn_late.ready(Duration::from_secs(10)) {
                 tracing::warn!("shard {nm}: a tick started {} ms late (limit for one tick: {period_ms} ms): CPU throttling or a paused VM? Audio may stutter. (AW_SPIN_US / AW_CATCHUP_FRAMES tune this)", late.as_millis());
             }
             if work > period && warn_work.ready(Duration::from_secs(10)) {

@@ -120,3 +120,21 @@ fn equalizer_reaches_its_gain() {
     let db = 20.0 * (level(&y[24_000..], 1000.0) / 0.2).log10();
     assert!((db - 6.0).abs() < 0.2, "{db:.2} dB");
 }
+
+#[test]
+fn the_block_length_of_the_frame_mode_does_not_change_the_sound() {
+    // 5 ms mode hands the chain 240 samples at a time instead of 960: every effect must come out the same
+    for kv in [vec![("gain.volume", 0.7)], vec![("geq.3", 6.0)], vec![("echo.time", 0.2), ("echo.mix", 0.4), ("echo.feedback", 0.3)], vec![("reverb.wet", 0.4), ("reverb.room", 0.6)], vec![("tremolo.freq", 4.0), ("tremolo.depth", 0.6)], vec![("rotation.hz", 0.2)], vec![("vibrato.freq", 5.0), ("vibrato.depth", 0.5)]] {
+        let x: Vec<f32> = sine(440.0, 0.4, 0, 96_000).iter().zip(sine(3_000.0, 0.2, 0, 96_000)).map(|(a, b)| a + b).collect();
+        let out = |block: usize| {
+            let mut c = FilterChain::new(48_000);
+            c.reset_params();
+            for (k, v) in &kv { assert!(c.set(k, *v), "unknown key {k}"); }
+            c.commit();
+            x.chunks(block * 2).flat_map(|b| { let mut v = b.to_vec(); c.process(&mut v); v }).collect::<Vec<f32>>()
+        };
+        let (a, b) = (out(960), out(240));
+        let off = a.iter().zip(&b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        assert!(off < 1e-3, "{kv:?}: up to {off} apart");
+    }
+}

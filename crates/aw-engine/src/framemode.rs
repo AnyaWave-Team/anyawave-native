@@ -2,36 +2,45 @@
 //!
 //!   AW_FRAME_MS=20   BASIC (default). One 20 ms packet every 20 ms. This is the format Discord documents.
 //!   AW_FRAME_MS=10   LOW-LATENCY. One 10 ms packet every 10 ms (RTP timestamp +480 per packet).
+//!   AW_FRAME_MS=5    ULTRA-LOW-LATENCY. One 5 ms packet every 5 ms (RTP timestamp +240 per packet). A lost packet
+//!                    costs only 5 ms of sound, but there are 200 packets a second, each with its own headers.
 //!
-//! Extra knobs, they only matter in 10 ms mode:
-//!   AW_10MS_BOOST        percent added to the Opus bitrate of the quality preset (default 15, 0..100).
-//!                        10 ms frames carry twice as much side information per second, so the same bitrate
-//!                        sounds a little worse; the boost pays that back. An explicit AW_BITRATE is never boosted.
-//!   AW_10MS_PASSTHROUGH  1 = keep the zero-CPU "forward the original Opus packet" shortcut. Those packets are the
-//!                        source's own 20 ms packets, so they go out as 20 ms (nothing is re-encoded, no quality
-//!                        loss, no CPU). 0 (default) = always decode + re-encode so that EVERY packet is 10 ms.
-//!   AW_10MS_LOWDELAY     1 = libopus "restricted low-delay" application (CELT only, 2.5 ms less encoder look-ahead).
-//!                        Default 0: the normal audio application, best for music.
+//! Extra knobs of the short modes. Each mode has its own: AW_10MS_... count in 10 ms mode, AW_5MS_... in 5 ms mode.
+//!   AW_10MS_BOOST, AW_5MS_BOOST
+//!       percent added to the Opus bitrate of the quality preset (0..100, default 15 and 40). Short frames carry more side
+//!       information per second and compress tones less well, so the same bitrate sounds a little worse; the boost pays that
+//!       back (40: measured on music, the piece that suffers most from 5 ms frames is then as clean as with 20 ms frames).
+//!       An explicit AW_BITRATE is never boosted.
+//!   AW_10MS_PASSTHROUGH, AW_5MS_PASSTHROUGH
+//!       1 = keep the zero-CPU "forward the original Opus packet" shortcut. Those packets are the source's own 20 ms
+//!       packets, so they go out as 20 ms (nothing is re-encoded, no quality loss, no CPU). 0 (default) = always decode +
+//!       re-encode so that EVERY packet is short.
+//!   AW_10MS_LOWDELAY, AW_5MS_LOWDELAY
+//!       1 = libopus "restricted low-delay" application (CELT only, 4 ms less encoder look-ahead). Default 0 in 10 ms mode:
+//!       the normal audio application, best for music. Default 1 in 5 ms mode: libopus only uses CELT for frames this short,
+//!       so it sounds the same and only the delay is gone.
 //!
 //! The values are read once, when first needed, and never change while the server runs.
 use std::sync::OnceLock;
 
-/// packets the producer -> sender ring can hold: about 1.3 s in both modes (the fill target AW_BUFFER_MS is 1 s)
+/// packets the producer -> sender ring can hold: about 1.3 s in every mode (the fill target AW_BUFFER_MS is 1 s)
 pub const RING_20: usize = 64;
 pub const RING_10: usize = 128;
+pub const RING_5: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// 20 or 10
+    /// 20, 10 or 5
     pub frame_ms: u32,
-    pub passthrough_10: bool,
+    /// the knobs of the chosen short mode; without effect in 20 ms mode
+    pub passthrough: bool,
     pub boost_pct: u32,
-    pub lowdelay_10: bool,
+    pub lowdelay: bool,
     /// set when a value could not be understood and a default was used instead
     pub warning: Option<String>,
 }
 
-fn flag(v: Option<&str>, default: bool, name: &str, warn: &mut Vec<String>) -> bool {
+fn flag(v: Option<String>, default: bool, name: &str, warn: &mut Vec<String>) -> bool {
     match v.map(|s| s.trim().to_ascii_lowercase()) {
         None => default,
         Some(s) if s.is_empty() => default,
@@ -43,56 +52,63 @@ fn flag(v: Option<&str>, default: bool, name: &str, warn: &mut Vec<String>) -> b
     }
 }
 
-/// Pure parser (the environment is read by `settings()`), so it can be tested.
-pub fn parse(frame: Option<&str>, passthrough: Option<&str>, boost: Option<&str>, lowdelay: Option<&str>) -> Settings {
+/// Pure parser: `get` looks a variable up (`settings()` passes the environment), so it can be tested.
+pub fn parse(get: impl Fn(&str) -> Option<String>) -> Settings {
     let mut warn: Vec<String> = Vec::new();
-    let frame_ms = match frame.map(|s| s.trim().to_ascii_lowercase()) {
+    let frame_ms = match get("AW_FRAME_MS").map(|s| s.trim().to_ascii_lowercase()) {
         None => 20,
         Some(s) if s.is_empty() => 20,
         Some(s) => match s.as_str() {
             "20" | "20ms" | "basic" => 20,
             "10" | "10ms" | "lowlatency" | "low-latency" => 10,
-            _ => { warn.push(format!("AW_FRAME_MS='{s}' is not 20 or 10, using 20")); 20 }
+            "5" | "5ms" | "ultra" | "ultra-low-latency" => 5,
+            _ => { warn.push(format!("AW_FRAME_MS='{s}' is not 20, 10 or 5, using 20")); 20 }
         },
     };
-    let boost_pct = match boost.map(|s| s.trim()) {
-        None | Some("") => 15,
+    let (mode, boost_default, lowdelay_default) = if frame_ms == 5 { ("AW_5MS", 40, true) } else { ("AW_10MS", 15, false) };
+    let name = |knob: &str| format!("{mode}_{knob}");
+    let boost_pct = match get(&name("BOOST")).as_deref().map(str::trim) {
+        None | Some("") => boost_default,
         Some(s) => match s.parse::<u32>() {
             Ok(v) if v <= 100 => v,
-            _ => { warn.push(format!("AW_10MS_BOOST='{s}' is not a number from 0 to 100, using 15")); 15 }
+            _ => { warn.push(format!("{}='{s}' is not a number from 0 to 100, using {boost_default}", name("BOOST"))); boost_default }
         },
     };
-    let passthrough_10 = flag(passthrough, false, "AW_10MS_PASSTHROUGH", &mut warn);
-    let lowdelay_10 = flag(lowdelay, false, "AW_10MS_LOWDELAY", &mut warn);
-    Settings { frame_ms, passthrough_10, boost_pct, lowdelay_10, warning: if warn.is_empty() { None } else { Some(warn.join("; ")) } }
+    let passthrough = flag(get(&name("PASSTHROUGH")), false, &name("PASSTHROUGH"), &mut warn);
+    let lowdelay = flag(get(&name("LOWDELAY")), lowdelay_default, &name("LOWDELAY"), &mut warn);
+    Settings { frame_ms, passthrough, boost_pct, lowdelay, warning: if warn.is_empty() { None } else { Some(warn.join("; ")) } }
 }
 
 pub fn settings() -> &'static Settings {
     static S: OnceLock<Settings> = OnceLock::new();
-    S.get_or_init(|| {
-        let g = |k: &str| std::env::var(k).ok();
-        parse(g("AW_FRAME_MS").as_deref(), g("AW_10MS_PASSTHROUGH").as_deref(), g("AW_10MS_BOOST").as_deref(), g("AW_10MS_LOWDELAY").as_deref())
-    })
+    S.get_or_init(|| parse(|k| std::env::var(k).ok()))
 }
 
-/// 20 or 10
+/// 20, 10 or 5
 pub fn frame_ms() -> u32 { settings().frame_ms }
-pub fn is_10ms() -> bool { frame_ms() == 10 }
-/// samples per channel in one encoded packet at 48 kHz: 960 or 480
+/// 10 or 5 ms: packets shorter than the ones Discord documents
+pub fn is_short() -> bool { frame_ms() < 20 }
+/// samples per channel in one encoded packet at 48 kHz: 960, 480 or 240
 pub fn frame_samples() -> usize { frame_ms() as usize * 48 }
-pub fn ring_frames() -> usize { if is_10ms() { RING_10 } else { RING_20 } }
+pub fn ring_frames() -> usize { match frame_ms() { 5 => RING_5, 10 => RING_10, _ => RING_20 } }
 /// may the producer forward the source's own (20 ms) Opus packets untouched?
-pub fn allow_passthrough() -> bool { !is_10ms() || settings().passthrough_10 }
-/// libopus restricted low-delay application (only in 10 ms mode)
-pub fn lowdelay() -> bool { is_10ms() && settings().lowdelay_10 }
+pub fn allow_passthrough() -> bool { !is_short() || settings().passthrough }
+/// libopus restricted low-delay application (only in the short modes)
+pub fn lowdelay() -> bool { is_short() && settings().lowdelay }
+/// percent added to the bitrate of a quality preset
+pub fn boost_pct() -> u32 { if is_short() { settings().boost_pct } else { 0 } }
 
 /// (is everything fine, text for the startup log)
-pub fn describe() -> (bool, String) {
-    let s = settings();
-    let text = if s.frame_ms == 10 {
-        format!("10 ms low-latency mode (+{}% bitrate, passthrough {}, low-delay {})",
-                s.boost_pct, if s.passthrough_10 { "on: untouched source packets stay 20 ms" } else { "off: every packet is 10 ms" },
-                if s.lowdelay_10 { "on" } else { "off" })
+pub fn describe() -> (bool, String) { describe_settings(settings()) }
+
+fn describe_settings(s: &Settings) -> (bool, String) {
+    let ms = s.frame_ms;
+    let text = if ms < 20 {
+        format!("{ms} ms {} mode (+{}% bitrate, passthrough {}, low-delay {}){}",
+                if ms == 5 { "ultra-low-latency" } else { "low-latency" }, s.boost_pct,
+                if s.passthrough { "on: untouched source packets stay 20 ms".to_string() } else { format!("off: every packet is {ms} ms") },
+                if s.lowdelay { "on" } else { "off" },
+                if ms == 5 { ", 200 packets/s per player: experimental, Discord documents 20 ms" } else { "" })
     } else {
         "20 ms basic mode (Discord's documented format)".to_string()
     };
@@ -106,35 +122,49 @@ pub fn describe() -> (bool, String) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn defaults_are_basic_20ms() {
-        let s = parse(None, None, None, None);
-        assert_eq!((s.frame_ms, s.passthrough_10, s.boost_pct, s.lowdelay_10), (20, false, 15, false));
-        assert!(s.warning.is_none());
-        assert_eq!(parse(Some(""), Some(""), Some(""), Some("")), s);
+    fn with(vars: &[(&str, &str)]) -> Settings {
+        parse(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
     }
 
     #[test]
-    fn accepts_10ms_spellings() {
-        for v in ["10", " 10 ", "10ms", "10MS", "low-latency", "lowlatency"] {
-            assert_eq!(parse(Some(v), None, None, None).frame_ms, 10, "{v}");
-        }
-        for v in ["20", "20ms", "basic"] {
-            assert_eq!(parse(Some(v), None, None, None).frame_ms, 20, "{v}");
+    fn defaults_are_basic_20ms() {
+        let s = with(&[]);
+        assert_eq!((s.frame_ms, s.passthrough, s.boost_pct, s.lowdelay), (20, false, 15, false));
+        assert!(s.warning.is_none());
+        assert_eq!(with(&[("AW_FRAME_MS", ""), ("AW_10MS_PASSTHROUGH", ""), ("AW_10MS_BOOST", ""), ("AW_10MS_LOWDELAY", "")]), s);
+    }
+
+    #[test]
+    fn accepts_the_spellings_of_every_mode() {
+        for (ms, names) in [(10, vec!["10", " 10 ", "10ms", "10MS", "low-latency", "lowlatency"]), (20, vec!["20", "20ms", "basic"]), (5, vec!["5", " 5 ", "5ms", "5MS", "ultra"])] {
+            for v in names { assert_eq!(with(&[("AW_FRAME_MS", v)]).frame_ms, ms, "{v}"); }
         }
     }
 
     #[test]
     fn bad_values_fall_back_with_a_warning() {
-        let s = parse(Some("15"), Some("maybe"), Some("500"), Some("2"));
-        assert_eq!((s.frame_ms, s.passthrough_10, s.boost_pct, s.lowdelay_10), (20, false, 15, false));
+        let s = with(&[("AW_FRAME_MS", "15"), ("AW_10MS_PASSTHROUGH", "maybe"), ("AW_10MS_BOOST", "500"), ("AW_10MS_LOWDELAY", "2")]);
+        assert_eq!((s.frame_ms, s.passthrough, s.boost_pct, s.lowdelay), (20, false, 15, false));
         let w = s.warning.unwrap();
         assert!(w.contains("AW_FRAME_MS") && w.contains("AW_10MS_PASSTHROUGH") && w.contains("AW_10MS_BOOST") && w.contains("AW_10MS_LOWDELAY"), "{w}");
+        let s = with(&[("AW_FRAME_MS", "5"), ("AW_5MS_BOOST", "-1")]);
+        assert_eq!(s.boost_pct, 40);
+        assert!(s.warning.unwrap().contains("AW_5MS_BOOST"));
     }
 
     #[test]
     fn flags_and_boost() {
-        let s = parse(Some("10"), Some("yes"), Some("0"), Some("on"));
-        assert!(s.passthrough_10 && s.lowdelay_10 && s.boost_pct == 0 && s.warning.is_none());
+        let s = with(&[("AW_FRAME_MS", "10"), ("AW_10MS_PASSTHROUGH", "yes"), ("AW_10MS_BOOST", "0"), ("AW_10MS_LOWDELAY", "on")]);
+        assert!(s.passthrough && s.lowdelay && s.boost_pct == 0 && s.warning.is_none());
+    }
+
+    #[test]
+    fn each_short_mode_has_its_own_knobs() {
+        let s = with(&[("AW_FRAME_MS", "5"), ("AW_10MS_BOOST", "3"), ("AW_10MS_PASSTHROUGH", "1"), ("AW_10MS_LOWDELAY", "0")]);
+        assert_eq!((s.passthrough, s.boost_pct, s.lowdelay), (false, 40, true), "the 10 ms knobs do not count in 5 ms mode");
+        let s = with(&[("AW_FRAME_MS", "5"), ("AW_5MS_BOOST", "60"), ("AW_5MS_PASSTHROUGH", "1"), ("AW_5MS_LOWDELAY", "0")]);
+        assert_eq!((s.passthrough, s.boost_pct, s.lowdelay), (true, 60, false));
+        let (fine, text) = describe_settings(&s);
+        assert!(fine && text.contains("5 ms ultra") && text.contains("+60%") && text.contains("200 packets/s"), "{text}");
     }
 }

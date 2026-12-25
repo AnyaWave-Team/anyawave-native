@@ -77,6 +77,9 @@ if [ -f "$CONFIG" ]; then
       audio.ten_ms_boost)       set_default AW_10MS_BOOST "$val" ;;
       audio.ten_ms_passthrough) set_default AW_10MS_PASSTHROUGH "$val" ;;
       audio.ten_ms_lowdelay)    set_default AW_10MS_LOWDELAY "$val" ;;
+      audio.five_ms_boost)       set_default AW_5MS_BOOST "$val" ;;
+      audio.five_ms_passthrough) set_default AW_5MS_PASSTHROUGH "$val" ;;
+      audio.five_ms_lowdelay)    set_default AW_5MS_LOWDELAY "$val" ;;
       env.*)                  set_default "${key#env.}" "$val" ;;
     esac
   done < <(awk "$AWK_PROG" "$CONFIG")

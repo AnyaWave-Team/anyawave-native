@@ -3,7 +3,7 @@ pub const SAMPLES_PER_FRAME: u32 = 960; // 20 ms @ 48 kHz
 
 pub struct Rtp { pub seq: u16, pub ts: u32, pub ssrc: u32 }
 impl Rtp {
-    /// header for one packet that holds `samples` samples per channel (960 = 20 ms, 480 = 10 ms);
+    /// header for one packet that holds `samples` samples per channel (960 = 20 ms, 480 = 10 ms, 240 = 5 ms);
     /// the RTP timestamp moves on by exactly that many samples
     pub fn header_n(&mut self, samples: u32) -> [u8; 12] {
         let mut h = [0u8; 12];

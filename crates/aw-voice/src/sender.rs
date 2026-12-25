@@ -1,8 +1,8 @@
-//! Runs on a scheduler shard thread, once per shard tick (20 ms basic mode, 10 ms low-latency mode) per voice connection:
+//! Runs on a scheduler shard thread, once per shard tick (20 ms basic mode, 10 or 5 ms in the short modes) per voice connection:
 //! pop Opus packet -> DAVE E2EE -> RTP header -> AEAD transport -> UDP.
 //!
-//! Every packet carries its own length (`Packet::samples`: 960 = 20 ms, 480 = 10 ms). The RTP timestamp moves on by
-//! exactly that length and the sender waits that many ticks before the next pop, so a 10 ms shard can also carry
+//! Every packet carries its own length (`Packet::samples`: 960 = 20 ms, 480 = 10 ms, 240 = 5 ms). The RTP timestamp moves on by
+//! exactly that length and the sender waits that many ticks before the next pop, so a short shard can also carry
 //! 20 ms packets (untouched source Opus, the 20 ms end-of-track silence) with perfect timing.
 //!
 //! Stall watchdog: if the producer delivers NO audio for AW_STALL_SECS seconds in a row while the player is
@@ -64,7 +64,7 @@ pub struct VoiceSender {
     closed: Arc<AtomicBool>,
     buf: Vec<u8>,
     enc: Vec<u8>,
-    tick_ms: u32,        // shard tick: 20 (basic) or 10 (low-latency)
+    tick_ms: u32,        // shard tick: 20 (basic), 10 or 5
     stall_limit: u32,    // AW_STALL_SECS in ticks
     wait: u32,           // ticks still to skip because the last packet was longer than one tick
     playing: bool,
@@ -90,7 +90,7 @@ impl VoiceSender {
         Self::with_tick(sock, transport, rtp, dave, slot, events, stats, closed, aw_engine::framemode::frame_ms())
     }
 
-    /// `tick_ms` must be the period of the shard this sender runs on (20 or 10)
+    /// `tick_ms` must be the period of the shard this sender runs on (20, 10 or 5)
     #[allow(clippy::too_many_arguments)]
     pub fn with_tick(sock: UdpSocket, transport: Transport, rtp: Rtp, dave: Arc<Mutex<DaveCtx>>, slot: Arc<PlayerSlot>,
                events: UnboundedSender<VoiceEvent>, stats: Arc<FrameStats>, closed: Arc<AtomicBool>, tick_ms: u32) -> Self {
@@ -107,7 +107,7 @@ impl VoiceSender {
     pub fn set_label(&mut self, label: impl Into<String>) { self.label = label.into(); }
     fn who(&self) -> &str { if self.label.is_empty() { "?" } else { &self.label } }
 
-    /// `samples` = length of this packet per channel (960 = 20 ms, 480 = 10 ms): the RTP timestamp moves by that much
+    /// `samples` = length of this packet per channel (960 = 20 ms, 480 = 10 ms, 240 = 5 ms): the RTP timestamp moves by that much
     fn send_opus(&mut self, opus: &[u8], samples: u32) {
         let res = self.dave.lock().unwrap_or_else(|e| e.into_inner()).encrypt(opus, &mut self.enc);
         let header = self.rtp.header_n(samples);
@@ -144,7 +144,7 @@ impl Tickable for VoiceSender {
                 self.who(), self.stats.sent.load(Relaxed), self.stats.nulled.load(Relaxed), self.stats.deficit.load(Relaxed), self.stats.encrypt_failed.load(Relaxed),
                 self.last_fill, self.last_fill as u32 * self.tick_ms, self.last_pos, self.playing);
         }
-        // the packet sent a moment ago still covers this tick (a 20 ms packet in a 10 ms shard)
+        // the packet sent a moment ago still covers this tick (a 20 ms packet in a 10 or 5 ms shard)
         if self.wait > 0 { self.wait -= 1; return true; }
 
         let limit = self.stall_limit;
@@ -243,7 +243,7 @@ impl Tickable for VoiceSender {
                 self.silence_left = 5;
             }
             if self.silence_left > 0 {
-                // the standard 20 ms silence frame in both modes (DAVE leaves exactly this frame unencrypted)
+                // the standard 20 ms silence frame in every mode (DAVE leaves exactly this frame unencrypted)
                 self.silence_left -= 1;
                 self.send_opus(&OPUS_SILENCE, SAMPLES_20MS);
                 self.wait = ticks_for(SAMPLES_20MS, self.tick_ms) - 1;
@@ -356,6 +356,28 @@ mod tests {
         assert_eq!(pattern, vec![true, true, true, false, true, true, false, true, false]);
         assert_eq!(r.stats.sent.load(Relaxed), 6);
         assert_eq!(r.stats.deficit.load(Relaxed), 0); // the waiting ticks are not underruns
+    }
+
+    #[test]
+    fn five_ms_shard_sends_a_240_sample_packet_per_tick_and_waits_out_long_ones() {
+        let mut r = rig(5);
+        for s in [240u16, 240, 960, 240] { r.prod.push(pkt(s)).ok().unwrap(); }
+        r.ctl.finished.store(true, std::sync::atomic::Ordering::Release);
+        let (mut got, mut at) = (Vec::new(), Vec::new());
+        for t in 0..40 {
+            assert!(r.sender.tick(Instant::now()));
+            let d = drain(&r.rx);
+            assert!(d.len() <= 1, "never two packets in one tick");
+            if !d.is_empty() { at.push(t); }
+            got.extend(d);
+        }
+        // 240 | 240 | 960 . . . | 240 | then five silence frames of 20 ms
+        assert_eq!(at, [0, 1, 2, 6, 7, 11, 15, 19, 23]);
+        // the RTP clock (48 samples per ms) agrees with the tick every packet went out in
+        for (t, g) in at.iter().zip(&got) { assert_eq!(g.1, 5000 + t * 240); }
+        for w in got.windows(2) { assert_eq!(w[1].0, w[0].0 + 1); }
+        assert_eq!(r.stats.deficit.load(Relaxed), 0);
+        assert_eq!(stall_limit_ticks(5), 30 * 200);
     }
 
     #[test]

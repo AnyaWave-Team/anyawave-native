@@ -1,7 +1,7 @@
 //! Antutu benchmark room: the SAME audio path a real player runs, packaged so thousands of rooms can share a
 //! few worker threads (the production path uses one OS thread per playing track, which cannot reach 100,000).
 //!
-//! Per 20 ms (or 10 ms, AW_FRAME_MS) packet every room really does:
+//! Per 20 ms (or 10 / 5 ms, AW_FRAME_MS) packet every room really does:
 //!   1. decode      Opus source -> libopus decoder        |  44.1 kHz WAV source -> symphonia + rubato resampler
 //!   2. crossfade   two sources decoded and mixed with the production `crossfade::mix_block` near the end of a track
 //!   3. DSP         time-scale pre-stage + the C++ filter chain (EQ, reverb, echo, compressor, limiter ...)

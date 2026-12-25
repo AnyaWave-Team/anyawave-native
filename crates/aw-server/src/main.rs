@@ -983,7 +983,7 @@ fn probe(url: String, secs: u64) -> Value {
         }
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.001);
-    let audio_s = audio_ms as f64 / 1000.0;   // packets are 20 ms or 10 ms: add up what each one says
+    let audio_s = audio_ms as f64 / 1000.0;   // packets are 20, 10 or 5 ms: add up what each one says
     match h.join() {
         Ok(Ok(st)) => json!({"ok":true,"codec":st.codec,"source_rate":st.source_rate,"frames":frames,"audio_seconds":audio_s,
             "passthrough_frames":pass,"avg_kbps": if audio_s > 0.0 { bytes as f64 * 8.0 / audio_s / 1000.0 } else { 0.0 },

@@ -121,6 +121,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | จำนวนเพลงสูงสุดต่อ YouTube playlist (ไม่เกิน 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = ลิงก์ `watch?v=..&list=..` ให้แค่วิดีโอเดียว ไม่เปิดทั้ง playlist |
 | `AW_SOUND_CHECK` | `on` | เทียบเสียงกับตัวอย่างทางการ 30 วิ เพื่อเลือกไฟล์ที่ตรงต้นฉบับ `off` = ดูแค่ชื่อ, `strict` = ไม่เล่นถ้าเจอแต่เวอร์ชันอื่น |
+| `AW_FRAME_MS` | `20` | ความยาวแพ็กเก็ตเสียงที่ส่งไป Discord: `20`, `10` หรือ `5` มิลลิวินาที (`10` และ `5` เป็นโหมดทดลอง ใช้เน็ตและ CPU มากขึ้น ดู `application.yml`) |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -254,6 +255,7 @@ AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | Most tracks taken from one YouTube playlist (up to 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = a `watch?v=..&list=..` link gives only the video, not its playlist |
 | `AW_SOUND_CHECK` | `on` | Compares uploads with the official 30 s preview to pick a true copy. `off` = by name only, `strict` = play nothing when only other versions are found |
+| `AW_FRAME_MS` | `20` | Length of the voice packets sent to Discord: `20`, `10` or `5` ms (`10` and `5` are experimental and use more network and CPU, see `application.yml`) |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot
