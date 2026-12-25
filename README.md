@@ -139,7 +139,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 
 - YouTube และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
 - `spsearch:` ของ Spotify ต้องตั้ง `AW_SPOTIFY_CLIENT_ID` และ `AW_SPOTIFY_CLIENT_SECRET` ส่วนเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
-- ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
+- ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่เสียงใกล้ที่สุด ถ้าไม่มีก็เล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
 
 ### Git: ใช้งานพื้นฐาน
 
@@ -273,7 +273,7 @@ Configure your Lavalink client like this:
 
 - YouTube and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
 - Spotify `spsearch:` needs `AW_SPOTIFY_CLIENT_ID` and `AW_SPOTIFY_CLIENT_SECRET`; playlists/albums return about the first 50 tracks.
-- When neither SoundCloud nor Audius has a true copy, the closest name plays, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), and preview-only results play 30 seconds.
+- When neither SoundCloud nor Audius has a true copy, the upload that sounds closest plays, then the closest name, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), and preview-only results play 30 seconds.
 
 ### Git: the basics
 

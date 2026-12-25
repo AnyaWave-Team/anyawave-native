@@ -441,7 +441,7 @@ fn ext_of(s: &str) -> Option<String> {
     std::path::Path::new(s).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
 }
 
-fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint), String> {
+fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint, u64), String> {
     let t0 = Instant::now();
     let mut hint = Hint::new();
     let (shown, ext) = match input {
@@ -449,16 +449,16 @@ fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint), String> {
         Input::File(p) => (p.display().to_string(), p.to_str().and_then(ext_of)),
     };
     tracing::debug!("open: opening {shown}");
-    let res: Result<(Box<dyn MediaSource>, Option<String>), String> = match input {
-        Input::Url(u) => crate::sources::open_url(u),
-        Input::File(p) => std::fs::File::open(p).map(|f| (Box::new(f) as Box<dyn MediaSource>, ext.clone())).map_err(|e| format!("file: {e}")),
+    let res: Result<crate::sources::Opened, String> = match input {
+        Input::Url(u) => crate::sources::open_track(u),
+        Input::File(p) => std::fs::File::open(p).map(|f| (Box::new(f) as Box<dyn MediaSource>, ext.clone(), 0)).map_err(|e| format!("file: {e}")),
     };
     match res {
-        Ok((src, ext)) => {
+        Ok((src, ext, skip_ms)) => {
             tracing::debug!("open: source ready in {} ms (format hint {:?}, seekable={}, size {})", t0.elapsed().as_millis(), ext, src.is_seekable(),
                 src.byte_len().map(vlog::bytes).unwrap_or_else(|| "unknown".into()));
             if let Some(e) = ext { hint.with_extension(&e); }
-            Ok((src, hint))
+            Ok((src, hint, skip_ms))
         }
         Err(e) => { tracing::debug!("open: {shown} failed after {} ms: {e}", t0.elapsed().as_millis()); Err(e) }
     }
@@ -652,6 +652,7 @@ struct Track {
     codec: String,
     source_rate: u32,
     len_ms: Option<u64>,
+    skip_ms: u64,         // this much at the start of the file is not part of the track (every time here is without it)
     start_ms: u64,
     frames: u64,          // 48 kHz frames decoded so far (source time)
     pre: Vec<f32>,        // already-decoded lead-in (incoming tracks only)
@@ -690,7 +691,7 @@ impl Track {
     fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, (String, bool)> {
         let t_open = Instant::now();
         let label = Track::shown(input);
-        let (src, hint) = open(input).map_err(|e| (e, false))?;
+        let (src, hint, skip_ms) = open(input).map_err(|e| (e, false))?;
         let head = Arc::new(Mutex::new(Head::new()));
         let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone(), label: label.clone(), slow: vlog::Throttle::new() });
         let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -720,7 +721,7 @@ impl Track {
                 .map_err(|e| (format!("decoder: {e}"), false))?);
         }
         let len_ms = match (track.codec_params.n_frames, track.codec_params.sample_rate) {
-            (Some(n), Some(sr)) if sr > 0 => Some(n * 1000 / sr as u64),
+            (Some(n), Some(sr)) if sr > 0 => Some((n * 1000 / sr as u64).saturating_sub(skip_ms)),
             _ => None,
         }.or(len_hint);
         let mut t = Track {
@@ -728,14 +729,14 @@ impl Track {
             pcm_opus: vec![0f32; 5760 * 2],
             codec: if is_opus { "opus".into() } else { format!("{:?}", track.codec_params.codec) },
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
-            len_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
+            len_ms, skip_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false,
             label: label.clone(), decode_errors: 0, inelig_logged: false,
         };
         tracing::debug!("track ready: {label}: codec={} source_rate={} Hz length={:?} ms, opened in {} ms", codec_name(track.codec_params.codec), t.source_rate, t.len_ms, t_open.elapsed().as_millis());
-        if start_ms > 0 {
+        if start_ms > 0 || skip_ms > 0 {
             let t_seek = Instant::now();
-            match t.seek_to(start_ms) {
+            match t.seek_to(start_ms.max(0)) {
                 Ok(()) => tracing::debug!("track {label}: start offset {start_ms} ms reached in {} ms", t_seek.elapsed().as_millis()),
                 Err(e) => {
                     tracing::warn!("cannot start at {start_ms} ms, playing from the beginning: {e}");
@@ -748,7 +749,8 @@ impl Track {
     }
 
     fn seek_to(&mut self, ms: i64) -> Result<(), String> {
-        let time = Time::new((ms / 1000) as u64, (ms % 1000) as f64 / 1000.0);
+        let ms = ms.max(0) as u64 + self.skip_ms;
+        let time = Time::new(ms / 1000, (ms % 1000) as f64 / 1000.0);
         self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }).map(|_| ()).map_err(|e| format!("seek: {e}"))
     }
 
@@ -1210,6 +1212,58 @@ pub fn spawn(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         // out of threads: fail this track only
         *c.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("cannot start decoder: {e}"));
         c.finished.store(true, SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// a mono WAV whose sample value says in which second it lies, served with range requests
+    fn serve(seconds: u32) -> String {
+        const RATE: u32 = 48_000;
+        let n = seconds * RATE * 2;
+        let mut f = b"RIFF".to_vec();
+        f.extend((36 + n).to_le_bytes());
+        f.extend(b"WAVEfmt ");
+        for v in [16u32, 0x0001_0001, RATE, RATE * 2, 0x0010_0002] { f.extend(v.to_le_bytes()); }
+        f.extend(b"data");
+        f.extend(n.to_le_bytes());
+        for i in 0..seconds * RATE { f.extend(((i / RATE) as i16 * 1000).to_le_bytes()); }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
+            let mut b = [0u8; 4096];
+            let k = s.read(&mut b).unwrap_or(0);
+            let req = String::from_utf8_lossy(&b[..k]).to_ascii_lowercase();
+            let from = req.split("bytes=").nth(1).and_then(|r| r.split('-').next()?.parse::<usize>().ok()).unwrap_or(0).min(f.len() - 1);
+            let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", f.len() - 1, f.len(), f.len() - from);
+            let _ = s.write_all(&f[from..]);
+        });
+        format!("http://127.0.0.1:{port}/x.wav")
+    }
+
+    fn second_heard(t: &mut Track) -> i32 {
+        let Ok(Item::Pcm(v)) = t.next(Mode::Decode) else { panic!("no audio") };
+        (v[v.len() - 1] * 32.768).round() as i32
+    }
+
+    #[test]
+    fn the_track_begins_after_the_part_left_out() {
+        let url = serve(12);
+        let mut t = Track::open(&Input::Url(format!("{url}{}4000", crate::sources::SKIP_MARK)), 0, None).unwrap();
+        assert_eq!((second_heard(&mut t), t.len_ms), (4, Some(8_000)));
+        assert!(t.pos_ms() < 500, "the position does not count it: {}", t.pos_ms());
+        t.seek(3_000).unwrap();
+        assert_eq!(second_heard(&mut t), 7);
+        assert!((3_000..3_500).contains(&t.pos_ms()));
+        t.seek(0).unwrap();
+        assert_eq!(second_heard(&mut t), 4);
+        let mut t = Track::open(&Input::Url(format!("{url}{}4000", crate::sources::SKIP_MARK)), 2_000, None).unwrap();
+        assert_eq!(second_heard(&mut t), 6);
+        let mut t = Track::open(&Input::Url(url), 0, None).unwrap();
+        assert_eq!((second_heard(&mut t), t.len_ms), (0, Some(12_000)));
     }
 }
 

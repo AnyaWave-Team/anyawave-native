@@ -2,12 +2,15 @@
 //! resolve.rs are compared with the official 30 s preview that Deezer (or Apple's iTunes search) offers to everyone.
 //! The preview is only listened to here, it is not played.
 //!
-//! AW_SOUND_CHECK=on (default) prefers a true copy and plays the match by name when there is none;
-//! =strict then plays nothing (tracks without an official preview still play); =off matches by name only.
+//! A true copy is as long as the song. The sound of a music video is longer: it plays from where the song begins, when
+//! the preview tells where that is, and does not count otherwise.
+//!
+//! AW_SOUND_CHECK=on (default) prefers a true copy, then the upload that sounds most like the song, then the match by
+//! name; =strict plays true copies only (tracks without an official preview still play); =off matches by name only.
 //!
 //! Measured on 36 well-known songs: true copies differ from the preview in 3 to 16 % of the bits, covers and
 //! instrumentals of the same song in 23 % and more, unrelated audio in 46 % and more.
-use super::{resolve::{best, Cand}, util};
+use super::{resolve::{best, Cand, AUDIUS_API}, util};
 use aw_engine::{sources::soundcloud as sc, soundprint::{self, Limits, Match, Print}};
 use std::{
     sync::{atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}, Mutex, OnceLock},
@@ -37,6 +40,13 @@ const HIGH_DB: f32 = 8.0;
 const MIN_PREVIEW: i32 = 65;
 /// Deezer's previews begin 30 to 65 s into the song. Apple's begin anywhere.
 const DEEZER_START_S: f64 = 65.0;
+/// where nearly all of Deezer's previews begin (measured: 47.6 to 48.5 s in 13 of 15 songs, 0 and 31 s in the others)
+const DEEZER_START_MS: i64 = 48_000;
+/// a true copy is this much longer or shorter than the song at most (silence, another fade-out)
+const LENGTH_MS: i64 = 6_000;
+/// an altered copy of the recording: still the song, for want of a better one (unrelated audio starts at 0.40)
+const NEAR: f32 = 0.33;
+const NEAR_BASS_DB: f32 = 12.0;
 /// time for one song, all candidates together
 const BUDGET: Duration = Duration::from_secs(12);
 /// candidates heard at once
@@ -120,29 +130,59 @@ fn true_copy(m: &Match) -> bool {
     m.distance <= SAME && m.bass_db.abs() <= BASS_DB && m.presence_db.abs() <= HIGH_DB && m.treble_db.abs() <= HIGH_DB
 }
 
+/// How many ms at the start of an upload are not the song. None: it is not the song as it was released, or nobody can
+/// tell where it begins. `longer_ms`: how much longer than the song the upload is.
+fn lead_ms(m: &Match, longer_ms: i64, deezer: bool, seekable: bool) -> Option<u64> {
+    if longer_ms.abs() <= LENGTH_MS { return Some(0); }
+    if longer_ms < 0 || !deezer { return None; }
+    let late = (m.at_s * 1000.0) as i64 - DEEZER_START_MS;
+    // everything that was added comes after the song
+    if late.abs() <= 1_500 { return Some(0); }
+    // half a second early, rather than cutting into the first note
+    (late > 0 && late <= longer_ms + 2_000 && seekable).then_some((late - 500) as u64)
+}
+
+/// what listening to the candidates gave
+#[derive(Default)]
+pub struct Heard<'a> {
+    /// the best true copy, and how many ms to leave out at its start
+    pub copy: Option<(&'a Cand, Match, u64)>,
+    /// the upload that sounds most like the song otherwise; the number is lower for a better one
+    pub near: Option<(f32, &'a Cand, Match)>,
+}
+
 /// lower is better: closeness first, then balance, then a length like the wanted one
 fn cost(m: &Match, off_ms: u64) -> f32 {
     m.distance + (m.bass_db.abs() + m.presence_db.abs() + m.treble_db.abs()) / 100.0 + (off_ms.min(30_000) as f32 / 1000.0) / 100.0
 }
 
-/// The best true copy among `cands`. Some(None): all were heard and none is one. None: too many could not be heard to say.
-pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Option<(&'a Cand, Match)>> {
+/// Listens to `cands`. None: there is no true copy, but too many could not be heard to be sure.
+pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Heard<'a>> {
     let (next, stop, failed) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicUsize::new(0));
-    let good: Mutex<Vec<(f32, &Cand, Match)>> = Mutex::new(Vec::new());
+    let good: Mutex<Vec<(f32, &Cand, Match, u64)>> = Mutex::new(Vec::new());
+    let near: Mutex<Vec<(f32, &Cand, Match)>> = Mutex::new(Vec::new());
     let deadline = Instant::now() + BUDGET;
     std::thread::scope(|s| for _ in 0..LISTENERS.min(cands.len()) {
         s.spawn(|| while let Some(c) = cands.get(next.fetch_add(1, Relaxed)) {
             if stop.load(Relaxed) { return; }
-            let off = if len_ms > 0 && c.duration_ms > 0 { c.duration_ms.abs_diff(len_ms) } else { 0 };
+            let longer = if len_ms > 0 && c.duration_ms > 0 { c.duration_ms as i64 - len_ms as i64 } else { 0 };
+            let off = longer.unsigned_abs();
             // a longer upload may have a longer start
             let late = off as f64 / 1000.0;
             let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
             match soundprint::compare(&r.print, &c.url, &Limits { clear: CLEAR, max_s, give_up_s, deadline, stop: &stop }) {
                 Ok(m) => {
                     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
-                    if !true_copy(&m) { continue; }
+                    let lead = if true_copy(&m) { lead_ms(&m, longer, r.starts_by.is_some(), c.url.starts_with(AUDIUS_API)) } else { None };
+                    let Some(lead) = lead else {
+                        // a long start would be heard before the song
+                        if m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB && (-30_000..=12_000).contains(&longer) {
+                            if let Ok(mut g) = near.lock() { g.push((cost(&m, off), c, m)); }
+                        }
+                        continue;
+                    };
                     if m.distance <= CLEAR && off <= 3_000 { stop.store(true, Relaxed); }
-                    if let Ok(mut g) = good.lock() { g.push((cost(&m, off), c, m)); }
+                    if let Ok(mut g) = good.lock() { g.push((cost(&m, off), c, m, lead)); }
                 }
                 Err(e) => {
                     tracing::debug!("resolve: \"{}\" could not be compared: {e}", c.title);
@@ -151,9 +191,10 @@ pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Option<
             }
         });
     });
-    let won = good.into_inner().unwrap_or_default().into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c, m)| (c, m));
-    if won.is_none() && failed.into_inner() * 2 > cands.len() { return None; }
-    Some(won)
+    let copy = good.into_inner().unwrap_or_default().into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c, m, lead)| (c, m, lead));
+    if copy.is_none() && failed.into_inner() * 2 > cands.len() { return None; }
+    let near = near.into_inner().unwrap_or_default().into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
+    Some(Heard { copy, near })
 }
 
 #[cfg(test)]
@@ -168,6 +209,21 @@ mod tests {
         // measured: "Baby" without its bass, the voice of "アイドル" alone, instrumentals and covers
         for x in [m(0.119, -52.8, -2.4, -2.7), m(0.197, -45.1, -3.5, -5.6), m(0.269, 5.7, 1.6, -5.1), m(0.303, 4.1, -2.0, 0.8), m(0.46, -0.3, 0.4, -3.8)] { assert!(!true_copy(&x), "{x:?}"); }
         assert!(cost(&m(0.05, 0.0, 0.0, 0.0), 0) < cost(&m(0.04, 0.0, 0.0, 0.0), 8_000), "a longer upload has something added");
+    }
+
+    #[test]
+    fn a_music_video_plays_from_where_the_song_begins() {
+        let at = |at_s| Match { distance: 0.05, at_s, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0 };
+        // measured: "Starboy", "Dance Monkey" (more is added at its end)
+        assert_eq!(lead_ms(&at(89.32), 43_000, true, true), Some(40_820));
+        assert_eq!(lead_ms(&at(63.2), 27_000, true, true), Some(14_700));
+        assert_eq!(lead_ms(&at(48.3), 20_000, true, false), Some(0), "all of it comes after the song");
+        assert_eq!(lead_ms(&at(31.2), 1_000, true, false), Some(0), "as long as the song: it begins with it");
+        assert_eq!(lead_ms(&at(89.32), 43_000, true, false), None, "a stream that cannot be entered later");
+        assert_eq!(lead_ms(&at(89.32), 43_000, false, true), None, "Apple's previews begin anywhere");
+        assert_eq!(lead_ms(&at(89.32), 20_000, true, true), None, "more start than was added");
+        assert_eq!(lead_ms(&at(20.0), 20_000, true, true), None);
+        assert_eq!(lead_ms(&at(48.0), -20_000, true, true), None, "a part of the song");
     }
 
     #[test]

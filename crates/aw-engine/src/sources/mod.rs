@@ -31,6 +31,17 @@ pub fn set_open_failed(f: fn(&str)) {
 /// stream. The suffix is a URL fragment, so it is never sent to the server.
 pub const LIVE_MARK: &str = "#aw-live";
 
+/// A resolver marks a file whose first part is not the song (the opening scene of a music video) with this suffix and
+/// the milliseconds to leave out: `<url>#aw-skip=41000`. For the player the track begins there.
+pub const SKIP_MARK: &str = "#aw-skip=";
+
+fn split_skip(u: &str) -> (&str, u64) {
+    u.rsplit_once(SKIP_MARK).and_then(|(base, ms)| Some((base, ms.parse().ok()?))).unwrap_or((u, 0))
+}
+
+/// what `open_url` gives, and how many ms at the start of the file are not part of the track
+pub type Opened = (Box<dyn MediaSource>, Option<String>, u64);
+
 fn ext_of_url(u: &str) -> Option<String> {
     let path = u.split('?').next().unwrap_or(u);
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
@@ -39,6 +50,11 @@ fn ext_of_url(u: &str) -> Option<String> {
 /// Open anything the player may be asked to play. Returns the byte source and a format hint (file extension).
 /// Blocking: runs on the producer thread.
 pub fn open_url(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
+    open_track(u).map(|(src, ext, _)| (src, ext))
+}
+
+/// Like `open_url`, for who plays the track: it has to begin after the part to leave out.
+pub fn open_track(u: &str) -> Result<Opened, String> {
     match RESOLVER.get().and_then(|f| f(u)) {
         Some(Ok(r)) => open_resolved(&r).inspect_err(|_| if let Some(f) = OPEN_FAILED.get() { f(u) }),
         Some(Err(e)) => Err(e),
@@ -46,7 +62,12 @@ pub fn open_url(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), Strin
     }
 }
 
-fn open_resolved(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
+fn open_resolved(u: &str) -> Result<Opened, String> {
+    let (u, skip_ms) = split_skip(u);
+    open_plain(u).map(|(src, ext)| (src, ext, skip_ms))
+}
+
+fn open_plain(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
     if let Some(base) = u.strip_suffix(LIVE_MARK) {
         return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base)));
     }
@@ -68,6 +89,12 @@ fn open_resolved(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), Stri
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn the_part_to_leave_out_is_read_from_the_address() {
+        assert_eq!(split_skip("https://a.b/c?d=e#aw-skip=41000"), ("https://a.b/c?d=e", 41_000));
+        for u in ["https://a.b/c", "https://a.b/c#aw-skip=", "https://a.b/c#aw-skip=-5", "https://a.b/c#aw-live"] { assert_eq!(split_skip(u), (u, 0)); }
+    }
 
     /// a radio address must reach `LiveSource`: only that one understands the SHOUTcast 1 "ICY 200 OK" answer
     #[test]

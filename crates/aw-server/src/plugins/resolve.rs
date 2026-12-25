@@ -6,7 +6,7 @@
 //! Runs on the producer thread (blocking). A match is reused for some hours, or until it cannot be opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
 use super::{soundcheck::{self, Mode, Verdict}, util};
-use aw_engine::sources::soundcloud::{self as sc, ScTrack};
+use aw_engine::sources::{soundcloud::{self as sc, ScTrack}, SKIP_MARK};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
@@ -57,7 +57,7 @@ const SEARCH_RESULTS: usize = 100;
 /// title, artist and length agree: take it without trying other phrasings
 const SURE: i32 = 90;
 
-const AUDIUS_API: &str = "https://api.audius.co/v1";
+pub(super) const AUDIUS_API: &str = "https://api.audius.co/v1";
 const AUDIUS_APP: &str = "AnyaWave";
 /// matches kept in memory (several long playlists fit)
 const CACHE_MAX: usize = 5000;
@@ -160,7 +160,7 @@ fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
 // ------------------------------------------------------------------ matching by sound
 /// longest wait for the comparison when a track is played; after that the match by name plays and the comparison
 /// finishes for the next time
-const SOUND_WAIT: Duration = Duration::from_secs(4);
+const SOUND_WAIT: Duration = Duration::from_secs(7);
 /// strict mode would rather wait than play another version
 const SOUND_WAIT_STRICT: Duration = Duration::from_secs(12);
 /// comparisons at once, and how many of them may be for tracks nobody waits for
@@ -219,9 +219,14 @@ fn compare_sound(run: Running, named: mpsc::Receiver<Vec<Cand>>) {
     let full = norm(&format!("{} {}", want.title, want.author));
     let list = |cands: &[Cand], n| ranked(cands, &pairs, &full, want.len_ms, n);
     let (reference, audius) = std::thread::scope(|s| {
-        let audius = s.spawn(|| match (fallback_enabled(), queries(&pairs).first()) {
-            (true, Some(q)) => audius_search(q).map(|c| list(&c, FROM_AUDIUS)),
-            _ => Ok(Vec::new()),
+        let audius = s.spawn(|| {
+            let mut found: Vec<Cand> = Vec::new();
+            if !fallback_enabled() { return Ok(found); }
+            // artist and song, then the song alone: many uploads leave the artist out
+            for q in queries(&pairs).iter().take(2) {
+                for c in audius_search(q)? { if !found.iter().any(|f| f.url == c.url) { found.push(c); } }
+            }
+            Ok(list(&found, FROM_AUDIUS))
         });
         (soundcheck::reference(&pairs, &full, want.len_ms), audius.join().unwrap_or_else(|_| Err("audius: the search ended early".to_string())))
     });
@@ -231,6 +236,7 @@ fn compare_sound(run: Running, named: mpsc::Receiver<Vec<Cand>>) {
         Err(e) => { tracing::debug!("resolve: no preview to compare \"{}\" with: {e}", want.title); return }
     };
     let (mut sound, mut url, mut heard) = (Verdict::NoPreview, None, 0);
+    let mut near: Option<(f32, String)> = None;
     if let Some(r) = reference {
         // the search by name may still be running: hear what is there first, it often settles the matter
         let mut unsure = audius.is_err();
@@ -242,18 +248,24 @@ fn compare_sound(run: Running, named: mpsc::Receiver<Vec<Cand>>) {
             heard += cands.len();
             match soundcheck::pick(&r, &cands, want.len_ms) {
                 None => unsure = true,
-                Some(None) => {}
-                Some(Some((c, m))) => {
-                    tracing::info!("resolve: \"{}\": true copy \"{}\" (difference {:.2})", want.title, c.title, m.distance);
-                    url = Some(c.url.clone());
-                    break;
+                Some(h) => {
+                    if let Some((c, m, lead)) = h.copy {
+                        let from = if lead > 0 { format!(", the song begins at {:.1} s", lead as f32 / 1000.0) } else { String::new() };
+                        tracing::info!("resolve: \"{}\": true copy \"{}\" (difference {:.2}{from})", want.title, c.title, m.distance);
+                        url = Some(if lead > 0 { format!("{}{SKIP_MARK}{lead}", c.url) } else { c.url.clone() });
+                        break;
+                    }
+                    if let Some((cost, c, m)) = h.near.filter(|(cost, ..)| near.as_ref().is_none_or(|(old, _)| cost < old)) {
+                        tracing::info!("resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, c.title, m.distance);
+                        near = Some((cost, c.url.clone()));
+                    }
                 }
             }
         }
         if url.is_none() && unsure { return; }
         sound = if url.is_some() { Verdict::TrueCopy } else { Verdict::NoTrueCopy };
     }
-    let url = url.or_else(|| {
+    let url = url.or(near.map(|(_, u)| u)).or_else(|| {
         let _ = named.recv();       // the sender is gone once the match by name is in the cache
         CACHE.lock().ok().and_then(|g| Some(g.as_ref()?.get(token)?.url.clone()))
     });

@@ -14,7 +14,7 @@
 //! the ordinary 24-bit "core" it contains; there is no MQA unfold/render.
 use crate::dsp::FilterChain;
 use crate::mqa;
-use crate::sources::open_url;
+use crate::sources::{open_track, open_url};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -182,7 +182,7 @@ fn process_block(samples: &[f32], ch: usize, filtered: bool, chain: &mut FilterC
 /// Returns when the source ends or the sink fails (client disconnected).
 pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info, String> {
     if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
-    let (src, ext) = open_url(url)?;
+    let (src, ext, skip_ms) = open_track(url)?;
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
     let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -195,8 +195,9 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("decoder: {e}"))?;
     let track_id = track.id;
-    if opts.start_ms > 0 {
-        let time = Time::new((opts.start_ms / 1000) as u64, (opts.start_ms % 1000) as f64 / 1000.0);
+    let from_ms = opts.start_ms.max(0) as u64 + skip_ms;
+    if from_ms > 0 {
+        let time = Time::new(from_ms / 1000, (from_ms % 1000) as f64 / 1000.0);
         let _ = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) });
         dec.reset();
     }
@@ -212,7 +213,7 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
 
     // MQA sync-word scan on the RAW decoded samples (before any filter). Only meaningful for stereo sources.
     // Skipped when seeking (the sync word is near the start of the file). Finishes as soon as it has an answer.
-    let mut det = (ch == 2 && opts.start_ms <= 0).then(mqa::Detector::new);
+    let mut det = (ch == 2 && from_ms == 0).then(mqa::Detector::new);
     let mut mqa_report: Option<mqa::Report> = None;
     if let Some(d) = det.as_mut() {
         if d.push(&first, ch) { mqa_report = det.take().map(|d| d.finish()); }
