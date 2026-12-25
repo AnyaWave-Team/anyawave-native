@@ -18,7 +18,7 @@
 //! their own streams; bandcamp stores a hidden `aw-bandcamp:` token and reads the real MP3 URL when the track starts). Each track keeps the ORIGINAL title, artist,
 //! cover art and link, and carries a hidden "play" URL (`aw-resolve:...`). When the player opens the track, the engine
 //! calls `resolve::resolve_play_url`, which finds the best audio match at that moment (so nothing expires):
-//! SoundCloud first, then Audius (see resolve.rs).
+//! by name on SoundCloud first, then Audius (resolve.rs), and by sound on both (soundcheck.rs).
 //!
 //! Remote plugins (any language, separate process, no recompiling): see remote.rs and docs/plugin-protocol.md.
 //!
@@ -29,6 +29,7 @@
 //!           ,radio,mixcloud (default: all twelve; soundcloud is always on).
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
 //!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
+//!           AW_SOUND_CHECK=on (compare uploads with the official 30 s preview; off, or strict = never play another version)
 //!           AW_PREFETCH=16 (searches at once when a playlist is loaded, to have its audio ready; 0 = off)
 //!           AW_PLUGIN_TIMEOUT_SECONDS=30 (a load that takes longer gives an error; 0 = no deadline)
 //!           AW_PLUGIN_MAX_PARALLEL=16 (loads running at the same time; more get "busy"; 0 = no limit)
@@ -55,6 +56,7 @@ mod qqmusic;
 mod radio;
 mod remote;
 mod resolve;
+mod soundcheck;
 mod soundcloud;
 mod spotify;
 mod tidal;
@@ -307,7 +309,13 @@ pub fn load(id: &str) -> Option<Value> {
     };
     if matches!(out["loadType"].as_str(), Some("track") | Some("playlist") | Some("search")) { cache_put(id, &out); }
     // find the audio of a whole playlist now, so that each track starts without a search
-    if let Some(tracks) = out["data"]["tracks"].as_array() { resolve::prefetch(tracks.iter().map(play_url_of_track)); }
+    if let Some(tracks) = out["data"]["tracks"].as_array() {
+        let urls: Vec<String> = tracks.iter().map(play_url_of_track).collect();
+        resolve::prepare_list(&urls);
+        resolve::prefetch(urls);
+    } else if out["loadType"] == "track" {
+        resolve::prepare(&play_url_of_track(&out["data"]));
+    }
     Some(out)
 }
 

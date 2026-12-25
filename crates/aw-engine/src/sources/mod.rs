@@ -50,7 +50,9 @@ fn open_resolved(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), Stri
     if let Some(base) = u.strip_suffix(LIVE_MARK) {
         return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base)));
     }
-    let agent = soundcloud::agent();
+    // Audius answers in 1 to 2 s or, now and then, not at all: ask again soon (the reader resumes where it stopped)
+    let audius = soundcloud::host_of(u).is_some_and(|h| h == "api.audius.co");
+    let agent = soundcloud::agent_waiting(if audius { 6 } else { 20 });
     if soundcloud::is_soundcloud(u) {
         match soundcloud::stream_for_permalink(&agent, u)? {
             Stream::Progressive(url) => Ok((Box::new(http::HttpSource::open(agent, &url)?), Some("mp3".into()))),

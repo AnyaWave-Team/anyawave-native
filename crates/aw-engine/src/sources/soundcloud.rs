@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 static CID: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
-pub fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent { agent_waiting(20) }
+
+/// the same, giving up on a silent server after `read_s` seconds
+pub fn agent_waiting(read_s: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
+        .timeout_connect(Duration::from_secs(10.min(read_s)))
+        .timeout_read(Duration::from_secs(read_s))
         .user_agent(UA)
         .redirects(5)
         .resolver(super::net::resolve)

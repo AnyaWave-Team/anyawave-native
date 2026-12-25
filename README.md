@@ -120,6 +120,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | จำนวนเพลงสูงสุดต่อ YouTube playlist (ไม่เกิน 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = ลิงก์ `watch?v=..&list=..` ให้แค่วิดีโอเดียว ไม่เปิดทั้ง playlist |
+| `AW_SOUND_CHECK` | `on` | เทียบเสียงกับตัวอย่างทางการ 30 วิ เพื่อเลือกไฟล์ที่ตรงต้นฉบับ `off` = ดูแค่ชื่อ, `strict` = ไม่เล่นถ้าเจอแต่เวอร์ชันอื่น |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -137,7 +138,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 
 - YouTube และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
 - `spsearch:` ของ Spotify ต้องตั้ง `AW_SPOTIFY_CLIENT_ID` และ `AW_SPOTIFY_CLIENT_SECRET` ส่วนเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
-- การจับคู่บน SoundCloud อาจได้เวอร์ชันผิด (รีมิกซ์ หรือเพลงชื่อซ้ำ) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
+- ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
 
 ### Git: ใช้งานพื้นฐาน
 
@@ -252,6 +253,7 @@ AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
 | `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | Most tracks taken from one YouTube playlist (up to 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = a `watch?v=..&list=..` link gives only the video, not its playlist |
+| `AW_SOUND_CHECK` | `on` | Compares uploads with the official 30 s preview to pick a true copy. `off` = by name only, `strict` = play nothing when only other versions are found |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot
@@ -269,7 +271,7 @@ Configure your Lavalink client like this:
 
 - YouTube and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
 - Spotify `spsearch:` needs `AW_SPOTIFY_CLIENT_ID` and `AW_SPOTIFY_CLIENT_SECRET`; playlists/albums return about the first 50 tracks.
-- SoundCloud matching can pick the wrong version (remixes, same-name songs), and preview-only results play 30 seconds.
+- When neither SoundCloud nor Audius has a true copy, the closest name plays, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), and preview-only results play 30 seconds.
 
 ### Git: the basics
 

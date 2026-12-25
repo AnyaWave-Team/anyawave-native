@@ -12,6 +12,7 @@ serde_json.workspace = true
 audiopus_sys = "0.2"      # libopus (C)
 symphonia = { version = "0.5", features = ["mp3", "aac", "alac", "flac", "ogg", "vorbis", "wav", "isomp4", "mkv"] }
 rubato = "0.15"
+realfft = "3"               # soundprint (already used by rubato)
 ureq = "2"                # blocking HTTP (rustls) for the producer thread / sources
 
 [build-dependencies]

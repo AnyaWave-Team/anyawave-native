@@ -7,5 +7,6 @@ pub mod mqa;
 pub mod player;
 pub mod producer;
 pub mod scheduler;
+pub mod soundprint;
 pub mod sources;
 pub mod vlog;

@@ -143,9 +143,16 @@ pub struct HttpSource {
     url: String,
     len: Option<u64>,
     seekable: bool,
+    /// position in the file; the reader is told positions that start after `skip`
     pos: u64,
+    /// bytes left out at the start of the file
+    skip: u64,
     ahead: Option<Ahead>,
 }
+
+/// An ID3v2 header that announces zero bytes of tags. Deezer's previews start with one and symphonia gives up on it
+/// ("out of bounds"), so it is left out.
+fn empty_id3(head: &[u8]) -> bool { head.len() == 10 && head.starts_with(b"ID3") && head[6..] == [0; 4] }
 
 impl HttpSource {
     pub fn open(agent: ureq::Agent, url: &str) -> Result<Self, String> {
@@ -157,17 +164,21 @@ impl HttpSource {
         } else {
             (resp.header("Content-Length").and_then(|h| h.trim().parse::<u64>().ok()), false)
         };
-        let body = resp.into_reader();
-        let ahead = spawn_ahead(agent.clone(), url.to_string(), len, seekable, 0, Some(body))
+        let mut body = resp.into_reader();
+        let mut head = Vec::with_capacity(10);
+        body.by_ref().take(10).read_to_end(&mut head).map_err(|e| format!("http: {e}"))?;
+        let skip = if empty_id3(&head) { head.len() as u64 } else { 0 };
+        let body: Body = if skip > 0 { body } else { Box::new(io::Cursor::new(head).chain(body)) };
+        let ahead = spawn_ahead(agent.clone(), url.to_string(), len, seekable, skip, Some(body))
             .map_err(|e| format!("http: cannot start the download thread: {e}"))?;
-        Ok(Self { agent, url: url.to_string(), len, seekable, pos: 0, ahead: Some(ahead) })
+        Ok(Self { agent, url: url.to_string(), len, seekable, pos: skip, skip, ahead: Some(ahead) })
     }
 }
 
 impl Read for HttpSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.ahead.is_none() {
-            if !self.seekable && self.pos > 0 { return Ok(0); }
+            if !self.seekable && self.pos > self.skip { return Ok(0); }
             if let Some(l) = self.len { if self.pos >= l { return Ok(0); } }
             self.ahead = Some(spawn_ahead(self.agent.clone(), self.url.clone(), self.len, self.seekable, self.pos, None)?);
         }
@@ -182,17 +193,17 @@ impl Seek for HttpSource {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         if !self.seekable { return Err(io::Error::new(io::ErrorKind::Unsupported, "source is not seekable")); }
         let len = self.len.unwrap_or(0) as i64;
-        let target = match to { SeekFrom::Start(p) => p as i64, SeekFrom::Current(d) => self.pos as i64 + d, SeekFrom::End(d) => len + d };
-        if target < 0 { return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek")); }
+        let target = match to { SeekFrom::Start(p) => (p + self.skip) as i64, SeekFrom::Current(d) => self.pos as i64 + d, SeekFrom::End(d) => len + d };
+        if target < self.skip as i64 { return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek")); }
         let t = target as u64;
         if t != self.pos { self.ahead = None; self.pos = t; }   // dropping `ahead` stops its download thread
-        Ok(self.pos)
+        Ok(self.pos - self.skip)
     }
 }
 
 impl MediaSource for HttpSource {
     fn is_seekable(&self) -> bool { self.seekable }
-    fn byte_len(&self) -> Option<u64> { self.len }
+    fn byte_len(&self) -> Option<u64> { self.len.map(|l| l.saturating_sub(self.skip)) }
 }
 
 // ------------------------------------------------------------------ live radio streams
@@ -417,6 +428,22 @@ mod live_tests {
             out.extend_from_slice(&buf[..k]);
         }
         out
+    }
+
+    #[test]
+    fn an_empty_id3_tag_is_left_out() {
+        let open = |file: &[u8]| {
+            let answer = |from: usize| [format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len() - 1, file.len(), file.len() - from).as_bytes(), &file[from..]].concat();
+            let port = serve(vec![answer(0), answer(12)]);
+            HttpSource::open(super::super::soundcloud::agent(), &format!("http://127.0.0.1:{port}/x.mp3")).unwrap()
+        };
+        let all = |s: &mut HttpSource| { let mut v = Vec::new(); s.read_to_end(&mut v).unwrap(); v };
+        let mut s = open(b"ID3\x04\0\0\0\0\0\0ABCDEFGH");
+        assert_eq!(s.byte_len(), Some(8));
+        assert_eq!(all(&mut s), b"ABCDEFGH");
+        assert_eq!(s.seek(SeekFrom::Start(2)).unwrap(), 2);
+        assert_eq!(all(&mut s), b"CDEFGH");
+        for file in [&b"ID3\x04\0\0\0\0\0\x01ABCDEFGH"[..], b"\xff\xfb\x92\x64ABCDEFGHIJ", b"short"] { assert_eq!(all(&mut open(&[file, b"0123456789"].concat())), [file, b"0123456789"].concat()); }
     }
 
     #[test]

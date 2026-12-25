@@ -91,5 +91,6 @@ env:
   # RUST_LOG: info
   # AW_SOMETHING: value
   # AW_YOUTUBE_LINK_LIST: off  # watch?v=..&list=.. gives only the video, not its playlist
+  # AW_SOUND_CHECK: strict     # never play a cover or remake when no true copy is found (on = default, off = match by name only)
   # AW_SP_SEARCH_FALLBACK: off # spsearch: without Spotify keys gives an error instead of Deezer results
   # AW_MIXCLOUD_AUDIO: 1       # play Mixcloud shows through yt-dlp (against Mixcloud's terms; search and titles work without)

@@ -103,6 +103,7 @@ dependencies = [
  "audiopus_sys",
  "cc",
  "libc",
+ "realfft",
  "rtrb",
  "rubato",
  "serde_json",

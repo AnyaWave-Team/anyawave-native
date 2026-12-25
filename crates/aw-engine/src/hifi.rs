@@ -129,7 +129,7 @@ pub struct Info {
 
 type Block = (Vec<f32>, u32, usize);
 
-fn next_block(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn Decoder>, track_id: u32, sbuf: &mut Option<SampleBuffer<f32>>) -> Result<Option<Block>, String> {
+pub(crate) fn next_block(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn Decoder>, track_id: u32, sbuf: &mut Option<SampleBuffer<f32>>) -> Result<Option<Block>, String> {
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
