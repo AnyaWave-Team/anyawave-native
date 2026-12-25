@@ -101,6 +101,7 @@ struct Player {
     // crossfade
     next_track: Option<Value>,   // queued track (sent to the producer via Control::set_next)
     next_manual: bool,           // the queued track comes from a "replace" request (skip), not from nextTrack
+    incoming: Option<queue::Incoming>,   // the producer is already fading into this one, whatever `next_track` became since
     xfade_ms: u32,               // 0 = off
     xfade_smart: bool,
     end_time: Option<u64>,        // Lavalink endTime (ms)
@@ -430,7 +431,7 @@ fn player_json(p: &Player) -> Value {
     json!({"guildId":p.gid.to_string(),"track":p.track,"volume":p.volume,"paused":p.paused,
         "state":{"time":now_ms(),"position":pos,"connected":connected,"ping":ping},
         "voice":{"token":"","endpoint":vi["endpoint"],"sessionId":vi["sessionId"],"channelId":vi["channelId"]},"filters":p.filters,
-        "crossfade":{"durationMs":p.xfade_ms,"mode":xfade::mode_name(p)},"nextTrack":p.next_track})
+        "crossfade":{"durationMs":p.xfade_ms,"mode":xfade::mode_name(p)},"nextTrack":p.incoming.as_ref().map(|i| &i.track).or(p.next_track.as_ref())})
 }
 
 fn new_player(sess: &Arc<Session>, gid: u64) -> Player {
@@ -439,7 +440,7 @@ fn new_player(sess: &Arc<Session>, gid: u64) -> Player {
     Player { gid, voice: None, voice_info: None, slot: Arc::new(PlayerSlot::default()),
         chain: Arc::new(Mutex::new(FilterChain::new(48000))), ctl: None, track: None, volume: 100, paused: false,
         filters: json!({}), vtx,
-        next_track: None, next_manual: false, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart(),
+        next_track: None, next_manual: false, incoming: None, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart(),
         end_time: None, queue: Default::default(), sleep: None, last_pos: 0, last_move: Instant::now(), stuck_sent: false }
 }
 
@@ -449,13 +450,13 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
         while let Some(ev) = vrx.recv().await {
             match ev {
                 VoiceEvent::Connected => {}
-                VoiceEvent::TrackEnded { error } => {
+                VoiceEvent::TrackEnded { ctl, error } => {
                     let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(p) = ps.get_mut(&gid) else { continue };
-                    queue::disarm(p);
+                    // a request replaced or stopped that track before this event was read
+                    if !p.ctl.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctl)) { continue; }
                     p.ctl = None;
-                    p.next_track = None;
-                    p.next_manual = false;
+                    queue::release(p);
                     let Some(t) = p.track.take() else { continue };
                     let reason = if error.is_some() { "loadFailed" } else { "finished" };
                     if let Some(e) = &error {
@@ -479,11 +480,9 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
 }
 
 fn stop_track(p: &mut Player, sess: &Session, reason: &str) {
-    queue::disarm(p);
     if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
     *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    p.next_track = None;
-    p.next_manual = false;
+    queue::release(p);
     p.end_time = None;
     if let Some(t) = p.track.take() {
         if reason != "cleanup" { p.queue.remember(t.clone()); }

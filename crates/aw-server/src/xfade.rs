@@ -53,7 +53,7 @@ fn next_of(track: &Value, start_ms: i64) -> Option<NextTrack> {
 /// (call BEFORE the producer thread is spawned: it reads the length hint when it starts)
 pub fn attach(p: &Player, sess: &Arc<Session>, ctl: &Arc<aw_engine::producer::Control>, track: &Value) {
     ctl.set_crossfade(p.xfade_ms, p.xfade_smart);
-    ctl.set_on_handoff(Some(make_cb(sess, p.gid.to_string())));
+    ctl.set_on_handoff(Some(make_cb(sess, ctl, p.gid.to_string())));
     if let Some(l) = len_of(track) { ctl.len_hint_ms.store(l, Relaxed); }
 }
 
@@ -63,6 +63,7 @@ pub fn try_crossfade(p: &mut Player, track: &Value, start_ms: i64) -> bool {
     let Some(ctl) = p.ctl.clone() else { return false };
     if ctl.finished.load(Relaxed) { return false; }
     let Some(nt) = next_of(track, start_ms) else { return false };
+    crate::queue::detach(p);
     ctl.set_next(Some(nt));
     p.next_track = Some(track.clone());
     p.next_manual = true;
@@ -73,6 +74,7 @@ pub fn try_crossfade(p: &mut Player, track: &Value, start_ms: i64) -> bool {
 /// body["nextTrack"]: {"encoded": ...} queues, null / anything else clears
 pub fn queue_next(p: &mut Player, sess: &Session, v: &Value) {
     if p.next_manual { return; } // a skip is in flight; do not disturb it
+    crate::queue::detach(p);
     let info = v.get("encoded").and_then(|e| e.as_str())
         .and_then(crate::codec::decode);
     match info {
@@ -94,19 +96,24 @@ pub fn queue_next(p: &mut Player, sess: &Session, v: &Value) {
     }
 }
 
-fn make_cb(sess: &Arc<Session>, gid: String) -> HandoffCb {
-    let weak = Arc::downgrade(sess);
+fn make_cb(sess: &Arc<Session>, ctl: &Arc<aw_engine::producer::Control>, gid: String) -> HandoffCb {
+    let (weak, ctl) = (Arc::downgrade(sess), Arc::downgrade(ctl));
     Arc::new(move |h: Handoff| {
         let Some(sess) = weak.upgrade() else { return };
         let mut ps = match sess.players.lock() { Ok(g) => g, Err(e) => e.into_inner() };
         let Some(p) = ps.get_mut(&gid) else { return };
+        // a request replaced this producer while it was reporting
+        if !p.ctl.as_ref().is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), ctl.as_ptr())) { return; }
+        // which track this is about: the claimed one, even if something else was queued after it
+        let (next, from, manual) = match p.incoming.take() {
+            Some(i) => (Some(i.track), i.from, i.manual),
+            None => (p.next_track.take(), p.queue.armed.take(), std::mem::take(&mut p.next_manual)),
+        };
         match &h {
             Handoff::Natural | Handoff::Manual => {
                 let reason = if matches!(&h, Handoff::Manual) { "replaced" } else { "finished" };
                 let old = p.track.take();
-                p.track = p.next_track.take();
-                p.next_manual = false;
-                let from = p.queue.armed.take();
+                p.track = next;
                 if let Some(t) = old {
                     p.queue.retire(t.clone(), from);
                     emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":t,"reason":reason}));
@@ -117,10 +124,7 @@ fn make_cb(sess: &Arc<Session>, gid: String) -> HandoffCb {
                 crate::queue::arm(p, &sess);
             }
             Handoff::Failed(msg) => {
-                let was_queued = p.queue.armed.take().is_some();
-                let manual = p.next_manual;
-                p.next_manual = false;
-                if let Some(t) = p.next_track.take() {
+                if let Some(t) = next {
                     emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
                         "exception":{"message":msg,"severity":"common","cause":msg}}));
                     if manual {
@@ -129,7 +133,11 @@ fn make_cb(sess: &Arc<Session>, gid: String) -> HandoffCb {
                     }
                 }
                 // the broken item is gone; prepare the one after it
-                if was_queued { crate::queue::arm(p, &sess); }
+                crate::queue::arm(p, &sess);
+            }
+            Handoff::Dropped => {
+                if let (Some(t), Some(crate::queue::From_::Items)) = (next, from) { p.queue.items.push_front(t); }
+                crate::queue::arm(p, &sess);
             }
         }
     })

@@ -137,6 +137,8 @@ pub enum Handoff {
     Manual,
     /// the queued track could not be opened; it was dropped, the current track keeps playing
     Failed(String),
+    /// a seek ended the fade into a track that the owner had already taken back: it will not play now
+    Dropped,
 }
 pub type HandoffCb = Arc<dyn Fn(Handoff) + Send + Sync>;
 
@@ -153,6 +155,7 @@ pub struct Control {
     // ---- crossfade / gapless
     pub next: Mutex<Option<NextTrack>>,
     pub next_id: AtomicU32,        // bumped on every change of `next`
+    held: AtomicBool,              // the owner is editing: `next` may not be claimed right now (changed under `next`'s lock)
     pub xfade_ms: AtomicU32,       // 0 = no mixing (still gapless)
     pub xfade_smart: AtomicBool,
     pub skip_fade: AtomicBool,     // crossfade into `next` right now
@@ -169,32 +172,68 @@ impl Control {
             stop: AtomicBool::new(false), paused: AtomicBool::new(false), seek_ms: AtomicI64::new(-1),
             epoch: AtomicU32::new(0), position_ms: AtomicU64::new(0), played_ms: AtomicU64::new(0), finished: AtomicBool::new(false),
             error: Mutex::new(None),
-            next: Mutex::new(None), next_id: AtomicU32::new(0), xfade_ms: AtomicU32::new(ms), xfade_smart: AtomicBool::new(smart),
+            next: Mutex::new(None), next_id: AtomicU32::new(0), held: AtomicBool::new(false), xfade_ms: AtomicU32::new(ms), xfade_smart: AtomicBool::new(smart),
             skip_fade: AtomicBool::new(false), track_seq: AtomicU32::new(0), len_hint_ms: AtomicU64::new(0),
             cur_len_ms: AtomicU64::new(0), on_handoff: Mutex::new(None),
         })
     }
     /// queue (Some) or clear (None) the track that follows the current one
     pub fn set_next(&self, n: Option<NextTrack>) {
-        if let Ok(mut g) = self.next.lock() {
-            let none = n.is_none();
-            *g = n;
-            if none { self.skip_fade.store(false, SeqCst); }
-            self.next_id.fetch_add(1, SeqCst);
-        }
+        let mut g = self.next_slot();
+        if n.is_none() { self.skip_fade.store(false, SeqCst); }
+        *g = n;
+        self.held.store(false, SeqCst);
+        self.next_id.fetch_add(1, SeqCst);
     }
-    /// clear `next` only if nobody replaced it since the producer looked (id = the id it saw)
-    pub fn take_next_if(&self, id: u32) {
-        if let Ok(mut g) = self.next.lock() {
-            if self.next_id.load(SeqCst) == id {
-                *g = None;
-                self.skip_fade.store(false, SeqCst);
-                self.next_id.fetch_add(1, SeqCst);
+    fn next_slot(&self) -> std::sync::MutexGuard<'_, Option<NextTrack>> { self.next.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    // The producer CLAIMS the queued track before it becomes audible (or is given up on). From then on it cannot be
+    // taken back, and exactly one `on_handoff` call about it follows (unless the producer is stopped).
+    /// false = nothing is waiting: the queued track was claimed already
+    pub fn has_next(&self) -> bool { self.next_slot().is_some() }
+    /// Take the queued track back. false = too late, it was claimed.
+    pub fn take_back(&self) -> bool {
+        let mut g = self.next_slot();
+        self.skip_fade.store(false, SeqCst);
+        self.held.store(false, SeqCst);
+        self.next_id.fetch_add(1, SeqCst);
+        g.take().is_some()
+    }
+    /// Keep the queued track from being claimed for a moment, without disturbing its loading. false = too late.
+    /// End it with `release_next`, `set_next` or `take_back`, and never wait for the producer in between.
+    pub fn hold_next(&self) -> bool {
+        let g = self.next_slot();
+        self.held.store(g.is_some(), SeqCst);
+        g.is_some()
+    }
+    pub fn release_next(&self) { let _g = self.next_slot(); self.held.store(false, SeqCst); }
+    /// producer: claim the track it saw under `id`. None = it was replaced or taken back meanwhile.
+    pub fn claim_next(&self, id: u32) -> Option<u32> {
+        for _ in 0..1000 {
+            {
+                let mut g = self.next_slot();
+                if self.next_id.load(SeqCst) != id || self.stop.load(Relaxed) { return None; }
+                if !self.held.load(SeqCst) {
+                    g.take()?;
+                    self.skip_fade.store(false, SeqCst);
+                    return Some(self.next_id.fetch_add(1, SeqCst).wrapping_add(1));
+                }
             }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        None
     }
-    /// crossfade into the queued track now (manual skip). Call `set_next` first.
-    pub fn request_skip(&self) { self.skip_fade.store(true, SeqCst); }
+    /// producer: undo a claim. false = the owner moved on since then.
+    fn unclaim_next(&self, n: NextTrack, claimed: u32, skip: bool) -> bool {
+        let mut g = self.next_slot();
+        if self.next_id.load(SeqCst) != claimed || g.is_some() { return false; }
+        *g = Some(n);
+        self.skip_fade.store(skip, SeqCst);
+        self.next_id.fetch_add(1, SeqCst);
+        true
+    }
+    /// crossfade into the queued track now (manual skip). Call `set_next` first; does nothing when no track waits.
+    pub fn request_skip(&self) { if self.next_slot().is_some() { self.skip_fade.store(true, SeqCst); } }
     /// ms = 0 turns mixing off; `smart` = silence trimming + loudness match + adaptive length
     pub fn set_crossfade(&self, ms: u32, smart: bool) {
         self.xfade_ms.store(ms.min(crossfade::MAX_FADE_MS), Relaxed);
@@ -871,7 +910,7 @@ fn spawn_prefetch(nt: NextTrack, smart: bool) -> mpsc::Receiver<Result<Track, St
 enum FadeEnd {
     Done(Track),   // the incoming track, ready to continue
     Stopped,
-    Aborted,       // a seek arrived: abandon the fade, the current track carries on
+    Aborted,       // a seek arrived in the first half: abandon the fade, the current track carries on
 }
 
 fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, pipe: &mut Pipe, ctl: &Arc<Control>) -> Result<FadeEnd, String> {
@@ -888,7 +927,8 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
 
     while done < total {
         if ctl.stop.load(Relaxed) { return Ok(FadeEnd::Stopped); }
-        if ctl.seek_ms.load(Relaxed) >= 0 { return Ok(FadeEnd::Aborted); }
+        // past the halfway point the new track is the one being played, so the seek is meant for that one
+        if ctl.seek_ms.load(Relaxed) >= 0 { return Ok(if switched { FadeEnd::Done(inc) } else { FadeEnd::Aborted }); }
         let n = FRAME_SAMPLES.min(total - done);
         if !o_eof && qo.len() < n * 2 { o_eof = out.fill(&mut qo, n)?; }
         if !i_eof && qi.len() < n * 2 { i_eof = inc.fill(&mut qi, n)?; }
@@ -969,7 +1009,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
     let mut stat_at = Instant::now();
     let mut last_mode: Option<Mode> = None;
 
-    loop {
+    'play: loop {
         if ctl.stop.load(Relaxed) { break; }
         if let Some(iv) = stat_every {
             if stat_at.elapsed() >= iv {
@@ -1040,11 +1080,9 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         }
         if let Some(e) = failed {
             tracing::warn!("next track could not be loaded: {e}");
-            pref = None;
-            ctl.take_next_if(cached_id);
-            cached_next = None;
-            cached_id = ctl.next_id.load(SeqCst);
-            if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); }
+            // replaced meanwhile: the failure is about a track nobody waits for any more
+            if ctl.claim_next(cached_id).is_some() { if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); } }
+            continue;
         }
 
         // ---- plan the fade (cheap arithmetic) and decide whether it is time
@@ -1065,10 +1103,10 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
             else if smart && quiet.run_ms() >= SILENCE_CUT_MS && remaining_ms.map(|r| r <= SILENCE_WINDOW_MS).unwrap_or(false) { go = Some((false, true)); }
         }
         if let Some((man, sil)) = go {
-            if let Some(inc) = ready.take() {
+            if let (Some(inc), Some(nt)) = (ready.take(), cached_next.clone()) {
+                let Some(claimed) = ctl.claim_next(cached_id) else { continue };   // replaced just now: look again
                 let pl = plan(&PlanIn { requested_ms: xf_eff, smart, manual: man, silence_cut: sil, len_out_ms: cur.len_ms, len_in_ms: inc.len_ms,
                                         rms_out_db: level.db(), rms_in_db: inc.rms_in_db });
-                ctl.skip_fade.store(false, SeqCst);
                 tracing::debug!("crossfade: {} -> {}: {} ms (manual={man}, silence cut={sil}), {:?} ms of the old track left, levels old {:.1} dB / new {:.1} dB, new track gain {:.2}",
                     cur.label, inc.label, pl.frames / 48, remaining_ms, level.db(), inc.rms_in_db, pl.in_gain);
                 let t_fade = Instant::now();
@@ -1079,11 +1117,14 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                         pipe.stats.crossfades += 1;
                         t.force_decode = !hand_back;
                         cur = t;
-                        ctl.take_next_if(cached_id);
                         level.reset(); quiet.reset(); pref = None;
                     }
                     FadeEnd::Stopped => { tracing::debug!("crossfade: stopped after {} ms", t_fade.elapsed().as_millis()); break }
-                    FadeEnd::Aborted => { tracing::debug!("crossfade: aborted after {} ms by a seek", t_fade.elapsed().as_millis()); }   // seek pending: handled at the top of the loop, the next track is loaded again later
+                    // seek pending: handled at the top of the loop, the next track is loaded again later
+                    FadeEnd::Aborted => {
+                        tracing::debug!("crossfade: aborted after {} ms by a seek", t_fade.elapsed().as_millis());
+                        if !ctl.unclaim_next(nt, claimed, man) { if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Dropped); } }
+                    }
                 }
                 continue;
             }
@@ -1120,13 +1161,20 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
             Item::Eof => {
                 // end of this track: gapless hand-off if something is queued, otherwise we are done
                 tracing::debug!("end of {} at {} ms ({} frames decoded), next queued={}, next ready={}", cur.label, cur.pos_ms(), cur.frames, cached_next.is_some(), ready.is_some());
-                let Some(nt) = cached_next.clone() else { break };
-                let loaded = match ready.take() {
-                    Some(t) => Ok(t),
-                    None => Track::open(&nt.input, nt.start_ms, nt.len_ms).and_then(|mut t| {
-                        if smart && nt.start_ms == 0 { t.prepare_lead()?; }
-                        Ok(t)
-                    }),
+                let loaded = loop {
+                    let Some(nt) = cached_next.clone() else { break 'play };
+                    let loaded = match ready.take() {
+                        Some(t) => Ok(t),
+                        None => Track::open(&nt.input, nt.start_ms, nt.len_ms).and_then(|mut t| {
+                            if smart && nt.start_ms == 0 { t.prepare_lead()?; }
+                            Ok(t)
+                        }),
+                    };
+                    if ctl.claim_next(cached_id).is_some() { break loaded; }
+                    // opening takes a while: the owner stopped us or queued something else meanwhile
+                    if ctl.stop.load(Relaxed) { break 'play; }
+                    let g = ctl.next_slot();
+                    (cached_id, cached_next) = (ctl.next_id.load(SeqCst), g.clone());
                 };
                 match loaded {
                     Ok(t) => {
@@ -1137,14 +1185,12 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                         pipe.pos_frac = 0.0;
                         ctl.position_ms.store(cur.pos_ms(), Relaxed);
                         ctl.cur_len_ms.store(cur.len_ms.unwrap_or(0), Relaxed);
-                        ctl.take_next_if(cached_id);
                         ctl.track_seq.fetch_add(1, SeqCst);
                         if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Natural); }
                         level.reset(); quiet.reset(); pref = None;
                     }
                     Err(e) => {
                         tracing::warn!("hand-off to the next track failed: {e}");
-                        ctl.take_next_if(cached_id);
                         if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); }
                         break;
                     }

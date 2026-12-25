@@ -94,7 +94,7 @@ fn revision<'a>(tracks: impl Iterator<Item = &'a Value>, repeat: &str) -> String
 }
 
 fn queue_view(p: &Player) -> Value {
-    let mut v = queue::view(&p.queue, p.next_track.as_ref());
+    let mut v = queue::view(&p.queue, queue::waiting(p));
     let rev = revision(v["tracks"].as_array().into_iter().flatten(), v["repeat"].as_str().unwrap_or(""));
     v["revision"] = json!(rev);
     v

@@ -266,6 +266,7 @@ pub fn init() {
     }
     let _ = REG.set(reg);
     aw_engine::sources::set_url_resolver(resolve_any);
+    aw_engine::sources::set_open_failed(resolve::forget);
 }
 
 /// The one engine hook: Bandcamp tokens first (their MP3 URL is read from the page at play time), then radio

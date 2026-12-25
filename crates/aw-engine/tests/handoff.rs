@@ -1,0 +1,87 @@
+//! The real producer: a queued track that has begun to fade in cannot be taken back, and a seek goes to the track being heard.
+mod common;
+use aw_engine::{dsp::FilterChain, producer::*};
+use std::sync::{atomic::Ordering::SeqCst, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Rig { ctl: Arc<Control>, rx: rtrb::Consumer<Packet>, seen: Arc<Mutex<Vec<String>>>, files: [std::path::PathBuf; 2] }
+
+impl Rig {
+    /// A (30 s) is playing and a manual fade into B (12 s) is asked for
+    fn new(name: &str) -> Rig {
+        let files = ["a", "b"].map(|n| std::env::temp_dir().join(format!("aw-handoff-{}-{name}-{n}.wav", std::process::id())));
+        common::write_sine_wav(&files[0], 48000, 30.0, 440.0, 0.3);
+        common::write_sine_wav(&files[1], 48000, 12.0, 880.0, 0.3);
+        let (ctl, seen) = (Control::new(), Arc::new(Mutex::new(Vec::new())));
+        ctl.set_crossfade(4000, true);
+        let s = seen.clone();
+        ctl.set_on_handoff(Some(Arc::new(move |h| s.lock().unwrap().push(format!("{h:?}")))));
+        ctl.set_next(Some(NextTrack { input: Input::File(files[1].clone()), start_ms: 0, len_ms: Some(12_000) }));
+        ctl.request_skip();
+        let (tx, rx) = packet_ring();
+        spawn(Input::File(files[0].clone()), Arc::new(Mutex::new(FilterChain::new(48000))), tx, ctl.clone(), 0);
+        Rig { ctl, rx, seen, files }
+    }
+    /// play in real time until `done`
+    fn until(&mut self, what: &str, done: impl Fn(&Control) -> bool) {
+        let t = Instant::now();
+        while !done(&self.ctl) {
+            assert!(t.elapsed() < Duration::from_secs(15), "waited too long: {what}");
+            let _ = self.rx.pop();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn seen(&self) -> Vec<String> { self.seen.lock().unwrap().clone() }
+}
+impl Drop for Rig {
+    fn drop(&mut self) { self.ctl.stop.store(true, SeqCst); for f in &self.files { let _ = std::fs::remove_file(f); } }
+}
+
+#[test]
+fn a_track_that_is_fading_in_cannot_be_taken_back() {
+    let mut r = Rig::new("late");
+    assert!(r.ctl.has_next());
+    r.until("the fade starts", |c| !c.has_next());
+    assert!(!r.ctl.take_back());
+    r.until("the hand-off", |c| c.track_seq.load(SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(r.seen(), ["Manual"]);
+}
+
+#[test]
+fn a_seek_early_in_a_fade_keeps_the_next_track() {
+    let mut r = Rig::new("early-seek");
+    r.until("the fade starts", |c| !c.has_next());
+    r.ctl.seek_ms.store(5_000, SeqCst);
+    r.until("the seek and the hand-off", |c| c.seek_ms.load(SeqCst) < 0 && c.track_seq.load(SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(r.seen(), ["Manual"]);
+}
+
+#[test]
+fn a_seek_after_the_hand_off_moves_the_new_track() {
+    let mut r = Rig::new("late-seek");
+    r.until("the hand-off", |c| c.track_seq.load(SeqCst) == 1);
+    r.ctl.seek_ms.store(8_000, SeqCst);
+    r.until("the seek", |c| c.seek_ms.load(SeqCst) < 0);
+    // B has 4 s left from there; A would still have 22 s
+    r.until("the end of B", |c| c.finished.load(SeqCst));
+    assert!(r.ctl.position_ms.load(SeqCst) <= 12_500);
+    assert_eq!(r.seen(), ["Manual"]);
+}
+
+#[test]
+fn a_held_track_is_not_claimed_and_plays_after_the_edit() {
+    let ctl = Control::new();
+    assert!(!ctl.hold_next(), "nothing to hold");
+    ctl.set_next(Some(NextTrack { input: Input::Url("x".into()), start_ms: 0, len_ms: None }));
+    let id = ctl.next_id.load(SeqCst);
+    assert!(ctl.hold_next());
+    let c = ctl.clone();
+    let producer = std::thread::spawn(move || c.claim_next(id).is_some());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(ctl.has_next());
+    ctl.release_next();
+    assert!(producer.join().unwrap());
+    assert!(!ctl.take_back());
+}

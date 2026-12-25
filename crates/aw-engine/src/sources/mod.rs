@@ -20,6 +20,13 @@ pub fn set_url_resolver(f: UrlResolver) {
     let _ = RESOLVER.set(f);
 }
 
+/// told about a URL whose resolved address could not be opened, so that the resolver does not give it again
+static OPEN_FAILED: OnceLock<fn(&str)> = OnceLock::new();
+
+pub fn set_open_failed(f: fn(&str)) {
+    let _ = OPEN_FAILED.set(f);
+}
+
 /// A resolver (plugin) marks a radio station's stream address with this suffix: the engine then opens it as a live
 /// stream. The suffix is a URL fragment, so it is never sent to the server.
 pub const LIVE_MARK: &str = "#aw-live";
@@ -32,12 +39,14 @@ fn ext_of_url(u: &str) -> Option<String> {
 /// Open anything the player may be asked to play. Returns the byte source and a format hint (file extension).
 /// Blocking: runs on the producer thread.
 pub fn open_url(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
-    let resolved: String;
-    let u = match RESOLVER.get().and_then(|f| f(u)) {
-        Some(Ok(r)) => { resolved = r; resolved.as_str() }
-        Some(Err(e)) => return Err(e),
-        None => u,
-    };
+    match RESOLVER.get().and_then(|f| f(u)) {
+        Some(Ok(r)) => open_resolved(&r).inspect_err(|_| if let Some(f) = OPEN_FAILED.get() { f(u) }),
+        Some(Err(e)) => Err(e),
+        None => open_resolved(u),
+    }
+}
+
+fn open_resolved(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
     if let Some(base) = u.strip_suffix(LIVE_MARK) {
         return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base)));
     }

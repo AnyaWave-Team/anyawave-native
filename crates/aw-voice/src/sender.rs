@@ -20,7 +20,7 @@ use aw_engine::scheduler::Tickable;
 use rtrb::Consumer;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed}};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -28,7 +28,8 @@ const SAMPLES_20MS: u32 = 960;
 
 pub enum VoiceEvent {
     Connected,
-    TrackEnded { error: Option<String> },
+    /// `ctl` tells which producer ended: a new track may have started before this event is read
+    TrackEnded { ctl: Arc<Control>, error: Option<String> },
     Closed { code: u16, reason: String },
 }
 
@@ -38,7 +39,7 @@ pub struct Active { pub cons: Consumer<Packet>, pub ctl: Arc<Control> }
 #[derive(Default)]
 pub struct PlayerSlot { pub inner: Mutex<Option<Active>> }
 
-/// `deficit` = ticks where the buffer was empty mid-track (your stutter KPI). `nulled` = silence frames sent.
+/// `deficit` = ticks where the buffer was empty mid-track (your stutter KPI; the wait before a track's first packet is not counted). `nulled` = silence frames sent.
 #[derive(Default)]
 pub struct FrameStats { pub sent: AtomicU64, pub nulled: AtomicU64, pub deficit: AtomicU64, pub encrypt_failed: AtomicU64 }
 
@@ -79,6 +80,7 @@ pub struct VoiceSender {
     last_fill: usize,       // packets waiting in the buffer at the last real tick
     last_pos: u64,
     long_under: aw_engine::vlog::Throttle,
+    heard: Weak<Control>,   // the producer whose audio was sent last
 }
 
 impl VoiceSender {
@@ -98,7 +100,7 @@ impl VoiceSender {
                playing: false, silence_left: 0, stall: 0, enc_fail: 0,
                label: String::new(), ticks: 0,
                stat_ticks: aw_engine::vlog::stats_interval().map(|d| (d.as_millis() as u64 / tick_ms as u64).max(1)).unwrap_or(0),
-               under_ticks: 0, was_paused: false, last_fill: 0, last_pos: 0, long_under: aw_engine::vlog::Throttle::new() }
+               under_ticks: 0, was_paused: false, last_fill: 0, last_pos: 0, long_under: aw_engine::vlog::Throttle::new(), heard: Weak::new() }
     }
 
     /// name used in the log lines of this sender (the connection passes the guild id)
@@ -148,7 +150,8 @@ impl Tickable for VoiceSender {
         let limit = self.stall_limit;
         let mut stall = self.stall;
         let mut frame: Option<Packet> = None;
-        let mut ended: Option<Option<String>> = None;
+        let mut ended: Option<(Arc<Control>, Option<String>)> = None;
+        let mut started = true;   // false = still waiting for the first packet of this track
         let mut underrun = false;
         let mut stale = 0u32;
         let mut paused_now: Option<bool> = None;
@@ -160,6 +163,7 @@ impl Tickable for VoiceSender {
                 paused_now = Some(paused);
                 fill_now = Some(a.cons.slots());
                 if !paused {
+                    started = std::ptr::eq(self.heard.as_ptr(), Arc::as_ptr(&a.ctl));
                     let ep = a.ctl.epoch.load(Relaxed);
                     while let Ok(p) = a.cons.pop() {
                         if p.epoch == ep {
@@ -169,16 +173,17 @@ impl Tickable for VoiceSender {
                         } // else: stale packet from before a seek -> drop
                         stale += 1;
                     }
+                    if frame.is_some() && !started { self.heard = Arc::downgrade(&a.ctl); }
                     if frame.is_none() {
                         if a.ctl.finished.load(Acquire) && a.cons.is_empty() {
-                            ended = Some(a.ctl.error.lock().ok().and_then(|e| e.clone()));
+                            ended = Some((a.ctl.clone(), a.ctl.error.lock().ok().and_then(|e| e.clone())));
                         } else {
                             underrun = true;
                             stall += 1;
                             if limit > 0 && stall >= limit {
                                 // nothing arrived for too long: give up on this track and tell the producer to stop
                                 a.ctl.stop.store(true, Relaxed);
-                                ended = Some(Some(format!("stream stalled: no audio data for {} seconds", limit * self.tick_ms / 1000)));
+                                ended = Some((a.ctl.clone(), Some(format!("stream stalled: no audio data for {} seconds", limit * self.tick_ms / 1000))));
                             }
                         }
                     }
@@ -199,7 +204,7 @@ impl Tickable for VoiceSender {
             }
         }
         if underrun && ended.is_none() {
-            if self.under_ticks == 0 {
+            if self.under_ticks == 0 && started {
                 tracing::debug!("voice[{}] buffer ran empty at {} ms: the producer is not keeping up (network, CPU?)", self.who(), self.last_pos);
             }
             self.under_ticks += 1;
@@ -207,7 +212,9 @@ impl Tickable for VoiceSender {
             let ms = self.under_ticks * self.tick_ms;
             self.under_ticks = 0;
             if frame.is_some() {
-                if ms >= 250 && self.long_under.ready(Duration::from_secs(2)) {
+                if !started {
+                    tracing::debug!("voice[{}] the track took {ms} ms to load", self.who());
+                } else if ms >= 250 && self.long_under.ready(Duration::from_secs(2)) {
                     tracing::warn!("voice[{}] audio stuttered: the buffer was empty for {ms} ms at {} ms (network or CPU too slow? AW_LOG_VERBOSE=1 shows the source and shard timings)", self.who(), self.last_pos);
                 } else {
                     tracing::debug!("voice[{}] buffer filled again after {ms} ms", self.who());
@@ -243,16 +250,16 @@ impl Tickable for VoiceSender {
                 self.stats.nulled.fetch_add(1, Relaxed);
             } else if underrun {
                 self.rtp.skip_n(self.tick_ms * 48);   // one tick of time passes without audio
-                self.stats.deficit.fetch_add(1, Relaxed);
+                if started { self.stats.deficit.fetch_add(1, Relaxed); }
             }
         }
 
-        if let Some(err) = ended {
+        if let Some((ctl, err)) = ended {
             match &err {
                 Some(e) => tracing::debug!("voice[{}] track ended with an error at {} ms: {e}", self.who(), self.last_pos),
                 None => tracing::debug!("voice[{}] track ended normally at {} ms ({} packets sent in total)", self.who(), self.last_pos, self.stats.sent.load(Relaxed)),
             }
-            let _ = self.events.send(VoiceEvent::TrackEnded { error: err });
+            let _ = self.events.send(VoiceEvent::TrackEnded { ctl, error: err });
         }
         true
     }
@@ -382,7 +389,7 @@ mod tests {
         assert_eq!(&spacing[2..], &[spacing[2], spacing[2] + 2, spacing[2] + 4, spacing[2] + 6, spacing[2] + 8]);
         assert_eq!(r.stats.nulled.load(Relaxed), 5);
         let mut ended = 0;
-        while let Ok(e) = r.events.try_recv() { if matches!(e, VoiceEvent::TrackEnded { error: None }) { ended += 1; } }
+        while let Ok(e) = r.events.try_recv() { if matches!(e, VoiceEvent::TrackEnded { error: None, .. }) { ended += 1; } }
         assert_eq!(ended, 1);
     }
 
@@ -398,6 +405,24 @@ mod tests {
         let d = drain(&r.rx);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0], (100 + 1 + 3, 5000 + 480 + 3 * 480));   // time passed, Discord's jitter buffer stays in sync
+    }
+
+    #[test]
+    fn loading_a_track_is_not_a_stutter() {
+        let mut r = rig(20);
+        for _ in 0..5 { tick(&mut r); }
+        assert_eq!(r.stats.deficit.load(Relaxed), 0, "nothing was playing yet");
+        r.prod.push(pkt(960)).ok().unwrap();
+        assert_eq!(tick(&mut r), 1);
+        tick(&mut r);
+        assert_eq!(r.stats.deficit.load(Relaxed), 1);
+        // the next track has its own loading time
+        let (mut prod, cons) = packet_ring();
+        *r.sender.slot.inner.lock().unwrap() = Some(Active { cons, ctl: Control::new() });
+        for _ in 0..5 { tick(&mut r); }
+        assert_eq!(r.stats.deficit.load(Relaxed), 1);
+        prod.push(pkt(960)).ok().unwrap();
+        assert_eq!(tick(&mut r), 1);
     }
 
     #[test]

@@ -166,7 +166,8 @@ async fn snapshot_get(State(app): State<Arc<App>>, Path((sid, gid)): Ids) -> Res
         let entry = |t: &Value| json!({"encoded": t["encoded"], "userData": t["userData"]});
         let v = player_view(p);
         json!({"version": 1, "current": p.track.as_ref().map(entry), "positionMs": v["positionMs"],
-            "queue": v["queue"]["tracks"].as_array().into_iter().flatten().map(entry).collect::<Vec<_>>(),
+            // in the middle of a fade the next track has left the queue but is not the current one yet
+            "queue": queue::leaving(p).into_iter().chain(v["queue"]["tracks"].as_array().into_iter().flatten()).map(entry).collect::<Vec<_>>(),
             "repeat": v["queue"]["repeat"], "volume": p.volume, "paused": p.paused, "filters": p.filters, "crossfade": v["crossfade"]})
     }))
 }

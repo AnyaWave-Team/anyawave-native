@@ -219,7 +219,12 @@ fn open_tracks(a: &ureq::Agent, path: &str, r: &Region, cover: Option<&str>) -> 
     let mut index = 0u64;
     for round in 0..2 {
         let url = format!("{API}/openjoox/v1/{path}/tracks?country={}&lang={}&index={index}&num=50", r.cc, r.lang);
-        let v = api(a, &url)?;
+        let v = match api(a, &url) {
+            Ok(v) => v,
+            // the tracks read so far are still a good answer
+            Err(e) if !out.is_empty() => { tracing::warn!("{path}: stopped after {} tracks ({e})", out.len()); break; }
+            Err(e) => return Err(e),
+        };
         for it in v["tracks"]["items"].as_array().into_iter().flatten() {
             if let Some(m) = open_meta(it, &r.cc, cover) { out.push(meta_track(SRC, &m)); }
         }

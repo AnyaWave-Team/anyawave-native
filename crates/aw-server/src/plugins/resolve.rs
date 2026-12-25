@@ -1,6 +1,6 @@
 //! Finds a playable audio source for a metadata-only track (title, artist, length), at the moment it is played.
 //! Order: SoundCloud (several search phrasings) -> Audius (free, full tracks; can be turned off).
-//! Runs on the producer thread (blocking), so results never expire. Misses are remembered for a few minutes so a
+//! Runs on the producer thread (blocking). A match is reused for some hours, or until it cannot be opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
 use super::util;
 use aw_engine::sources::soundcloud::{self as sc, ScTrack};
@@ -13,9 +13,11 @@ use std::{
 };
 
 pub const PREFIX: &str = "aw-resolve:";
-static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static CACHE: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
 static MISSES: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
 
+/// how long a match is reused
+const HIT_TTL: Duration = Duration::from_secs(6 * 3600);
 /// how long a "no match" answer is remembered
 const MISS_TTL: Duration = Duration::from_secs(300);
 /// stop trying new searches after this long (the player is waiting for audio)
@@ -87,7 +89,7 @@ pub fn resolve_play_url(u: &str) -> Option<Result<String, String>> {
 fn resolve_core(u: &str) -> Option<Result<String, String>> {
     let rest = u.strip_prefix(PREFIX)?;
     if let Ok(g) = CACHE.lock() {
-        if let Some(hit) = g.as_ref().and_then(|m| m.get(rest)) { return Some(Ok(hit.clone())); }
+        if let Some((_, hit)) = g.as_ref().and_then(|m| m.get(rest)).filter(|(t, _)| t.elapsed() < HIT_TTL) { return Some(Ok(hit.clone())); }
     }
     if let Ok(g) = MISSES.lock() {
         if let Some((t, msg)) = g.as_ref().and_then(|m| m.get(rest)) {
@@ -96,11 +98,14 @@ fn resolve_core(u: &str) -> Option<Result<String, String>> {
     }
     let r = decode_and_find(rest);
     match &r {
-        Ok(url) => {
+        // a stand-in found while SoundCloud was not answering: look again next time
+        Ok((_, false)) => {}
+        Ok((url, true)) => {
             if let Ok(mut g) = CACHE.lock() {
                 let m = g.get_or_insert_with(HashMap::new);
+                if m.len() >= CACHE_MAX { m.retain(|_, (t, _)| t.elapsed() < HIT_TTL); }
                 if m.len() >= CACHE_MAX { m.clear(); }
-                m.insert(rest.to_string(), url.clone());
+                m.insert(rest.to_string(), (Instant::now(), url.clone()));
             }
         }
         Err((msg, cacheable)) => {
@@ -114,7 +119,13 @@ fn resolve_core(u: &str) -> Option<Result<String, String>> {
             }
         }
     }
-    Some(r.map_err(|(m, _)| m))
+    Some(r.map(|(url, _)| url).map_err(|(m, _)| m))
+}
+
+/// engine hook: the audio matched for `u` could not be opened (deleted, made private, ...), so search again next time
+pub fn forget(u: &str) {
+    let Some(token) = u.find(PREFIX).map(|i| &u[i + PREFIX.len()..]) else { return };
+    if let Ok(mut g) = CACHE.lock() { if let Some(m) = g.as_mut() { m.remove(token); } }
 }
 
 // ------------------------------------------------------------------ matching ahead of time
@@ -158,7 +169,7 @@ pub fn prefetch(urls: impl IntoIterator<Item = String>) {
 
 /// already matched, or recently found to have no match
 fn known(token: &str) -> bool {
-    CACHE.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.contains_key(token)))
+    CACHE.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(token).is_some_and(|(t, _)| t.elapsed() < HIT_TTL)))
         || MISSES.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(token).is_some_and(|(t, _)| t.elapsed() < MISS_TTL)))
 }
 
@@ -187,8 +198,8 @@ fn prefetch_worker() {
     }
 }
 
-/// Err((message, cacheable)): cacheable = the searches ran fine and simply found nothing (not a network problem)
-fn decode_and_find(token: &str) -> Result<String, (String, bool)> {
+/// Both ways the flag says whether the answer may be remembered: not when a network problem had a part in it.
+fn decode_and_find(token: &str) -> Result<(String, bool), (String, bool)> {
     let bytes = B64.decode(token).map_err(|e| (format!("bad resolve token: {e}"), false))?;
     let j: Value = serde_json::from_slice(&bytes).map_err(|e| (format!("bad resolve token: {e}"), false))?;
     let title = j["t"].as_str().unwrap_or("");
@@ -197,24 +208,30 @@ fn decode_and_find(token: &str) -> Result<String, (String, bool)> {
 }
 
 // ------------------------------------------------------------------ title cleaning
-const NOISE: [&str; 13] = ["official", "video", "audio", "lyric", "visualizer", "mv", "m/v", "hd", "hq", "4k", "explicit", "clip", "music"];
+/// whole words, as `norm` writes them ("m/v" -> "m v")
+const NOISE: [&str; 18] = ["video", "videos", "audio", "lyric", "lyrics", "visualizer", "visualiser", "mv", "m v", "hd", "hq", "4k", "explicit", "clip", "music", "videoclip", "oficial", "musicvideo"];
+
+/// "Official Video", "OfficialMV", "Lyrics", "4K" ... but not "Birthday Remix" (hd) or "Eclipse" (clip)
+fn is_noise(group: &str) -> bool {
+    let g = norm(group);
+    NOISE.iter().any(|n| has_word(&g, n)) || g.split(' ').any(|w| w.starts_with("official"))
+}
 const BAD: [&str; 33] = ["inst", "インスト", "hard mix", "pop punk", "remix", "rework", "edit", "mashup", "blend", "bootleg", "hardstyle", "amapiano", "techno", "salsa", "afro house",
     "cover", "karaoke", "instrumental", "sped up", "speed up", "slowed", "nightcore", "8d", "8bit", "reverb", "bass boosted", "live",
     "acoustic", "piano", "tribute", "reaction", "คัฟเวอร์", "คาราโอเกะ"];
 /// endings that are not part of a song name ("Song - Artist Official Music Video")
 const TAILS: [&str; 7] = ["official music video", "official lyric video", "official video", "official audio", "official visualizer", "lyric video", "lyrics"];
 
-/// drops "(Official Video)", "[Lyrics]", ... but keeps "(feat. X)", "(Remix)"
+/// drops "(Official Video)", "[Lyrics]", "【MV】", ... but keeps "(feat. X)", "(Remix)"
 fn strip_noise(s: &str) -> String {
     let mut out = String::new();
     let mut grp = String::new();
     let mut open: Option<char> = None;
     for ch in s.chars() {
         match (open, ch) {
-            (None, '(') | (None, '[') => { open = Some(ch); grp.clear(); }
-            (Some(o), c) if (o == '(' && c == ')') || (o == '[' && c == ']') => {
-                let g = grp.to_lowercase();
-                if !NOISE.iter().any(|n| g.contains(n)) { out.push(o); out.push_str(&grp); out.push(c); }
+            (None, '(' | '[' | '【') => { open = Some(ch); grp.clear(); }
+            (Some(o), c) if (o == '(' && c == ')') || (o == '[' && c == ']') || (o == '【' && c == '】') => {
+                if !is_noise(&grp) { out.push(o); out.push_str(&grp); out.push(c); }
                 open = None;
             }
             (Some(_), c) => grp.push(c),
@@ -294,6 +311,8 @@ fn first_artist(a: &str) -> String {
 
 fn clean_artist(a: &str) -> String {
     let mut s = a.trim().to_string();
+    // what the plugins write when a page names nobody
+    if s == "Unknown" { return String::new(); }
     for suf in [" - Topic", "VEVO", "Official", " Official"] {
         if let Some(x) = s.strip_suffix(suf) { s = x.trim().to_string(); }
     }
@@ -368,6 +387,17 @@ fn has_phrase(hay_norm: &str, needle_norm: &str) -> bool {
     }
 }
 
+/// Can a candidate that does not name the artist still be the song? Many songs share a name and even a length, so its
+/// title must say nothing else (other names mean another song), or say it in another script ("Bodyslam" / "บอดี้สแลม").
+fn nameless_match(title: &str, song_n: &str, art_n: &str) -> bool {
+    let (mut t, mut song) = (norm(&strip_edition(&cut_tail_noise(&strip_noise(title)))), song_n.to_string());
+    // uploaders add or drop spaces freely in these scripts
+    if unspaced(&song) { (t, song) = (t.replace(' ', ""), song.replace(' ', "")); }
+    if !t.contains(&song) { return false; }
+    let rest = t.replacen(&song, " ", 1);
+    rest.trim().is_empty() || unspaced(&rest) != unspaced(art_n)
+}
+
 /// None = this is not the song. A candidate needs the song's name in its title, and then either the artist or
 /// (within a few seconds) the same length: the artist or the length alone says nothing about which song it is.
 fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<i32> {
@@ -389,7 +419,10 @@ fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<
         && (has_phrase(&ca, &art_n) || has_phrase(&ct, &art_n) || ca.replace(' ', "").contains(&art_n.replace(' ', "")));
     let diff = (len_ms > 0 && c.duration_ms > 0).then(|| len_ms.abs_diff(c.duration_ms));
     if diff.is_some_and(|d| d > 90_000) { return None; }
-    if !art_n.is_empty() && !artist_ok && !diff.is_some_and(|d| d <= 5_000) { return None; }
+    if !artist_ok {
+        let same_length = diff.is_some_and(|d| d <= if art_n.is_empty() { 5_000 } else { 3_000 });
+        if !same_length || !(art_n.is_empty() || nameless_match(&c.title, &song_n, &art_n)) { return None; }
+    }
     // another version of the song is the wrong audio, however well the rest agrees ("radio edit" is the normal one)
     let slug = if c.url.starts_with("https://soundcloud.com/") { norm(c.url.rsplit('/').next().unwrap_or("")) } else { String::new() };
     let version = format!("{ct} | {slug}").replace("radio edit", "");
@@ -438,7 +471,7 @@ fn audius_search(q: &str) -> Result<Vec<Cand>, String> {
 }
 
 // ------------------------------------------------------------------ the search itself
-fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<String, (String, bool)> {
+fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<(String, bool), (String, bool)> {
     let pairs = parse_pairs(src, title, author);
     if pairs.is_empty() { return Err(("resolve: nothing to search for".to_string(), false)); }
     let full = norm(&format!("{title} {author}"));
@@ -454,7 +487,7 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<Strin
             Ok(v) => {
                 let cands: Vec<Cand> = v.iter().map(from_sc).collect();
                 if let Some((s, c)) = best(&cands, &pairs, &full, len_ms, MIN_SC) {
-                    if s >= SURE { return Ok(c.url.clone()); }
+                    if s >= SURE { return Ok((c.url.clone(), true)); }
                     if found.as_ref().is_none_or(|(old, _)| s > *old) { found = Some((s, c.url.clone())); }
                 }
             }
@@ -462,7 +495,7 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<Strin
         }
     }
 
-    if let Some((_, url)) = found { return Ok(url); }
+    if let Some((_, url)) = found { return Ok((url, !transient)); }
 
     // 2) Audius: only the two most specific phrasings, stricter threshold
     let mut tried_audius = false;
@@ -474,7 +507,7 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<Strin
                 Ok(cands) => {
                     if let Some((_, c)) = best(&cands, &pairs, &full, len_ms, MIN_AUDIUS) {
                         tracing::info!("resolve: no SoundCloud match for \"{}\", using Audius \"{}\"", qs[0], c.title);
-                        return Ok(c.url.clone());
+                        return Ok((c.url.clone(), !transient));
                     }
                 }
                 Err(e) => { tracing::debug!("resolve: audius search failed: {e}"); transient = true; }
@@ -545,6 +578,43 @@ mod tests {
         assert!(get(&c("Song", "Uploader", 201_000)).is_some(), "right name and length");
         assert_eq!(get(&c("Song (Some Remix)", "Artist", 200_000)), None);
         assert!(get(&c("Song (Radio Edit)", "Artist", 200_000)).is_some());
+    }
+
+    #[test]
+    fn noise_words_are_whole_words() {
+        for t in ["Song (Official Video)", "Song [Lyrics]", "Song (M/V)", "Song 【OFFICIAL MV】", "Song (OfficialMV)", "Song [4K HD]"] {
+            assert_eq!(strip_noise(t), "Song", "{t}");
+        }
+        for t in ["Song (Birthday Remix)", "Song (Eclipse)", "Song (The Musical)", "Song (feat. X)"] { assert_eq!(strip_noise(t), t); }
+    }
+
+    #[test]
+    fn a_missing_artist_is_not_searched_for() {
+        let p = parse_pairs("youtube", "Some Song", "Unknown");
+        assert_eq!(queries(&p), ["Some Song"]);
+    }
+
+    #[test]
+    fn another_artist_with_the_same_length_is_another_song() {
+        let get = |title: &str, song: &str, artist: &str| {
+            let c = Cand { title: title.into(), author: "Uploader".into(), duration_ms: 201_000, preview_only: false, url: "u".into() };
+            score(&c, song, artist, &norm(&format!("{song} {artist}")), 200_000)
+        };
+        assert_eq!(get("DIE FOR YOU featuring Stevie Rain TRANCE ROCK", "Die For You", "The Weeknd"), None);
+        assert_eq!(get("Somebody - Die For You", "Die For You", "The Weeknd"), None);
+        assert!(get("Die For You (Official Audio)", "Die For You", "The Weeknd").is_some());
+        assert!(get("แสงสุดท้าย - บอดี้สแลม", "แสงสุดท้าย", "Bodyslam").is_some(), "the artist in another script");
+        assert!(get("แสง สุดท้าย", "แสงสุดท้าย", "บอดี้สแลม").is_some(), "spaces do not matter in Thai");
+        assert_eq!(get("แสงสุดท้าย - วงอื่น", "แสงสุดท้าย", "บอดี้สแลม"), None);
+    }
+
+    #[test]
+    fn a_match_that_cannot_be_opened_is_forgotten() {
+        let token = "forget-test";
+        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(token.into(), (Instant::now(), "https://x".into()));
+        assert_eq!(resolve_core(&format!("{PREFIX}{token}")), Some(Ok("https://x".into())));
+        forget(&format!("aw-youtube:dQw4w9WgXcQ:{PREFIX}{token}"));
+        assert!(!known(token));
     }
 
     #[test]
