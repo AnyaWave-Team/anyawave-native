@@ -85,3 +85,37 @@ fn a_held_track_is_not_claimed_and_plays_after_the_edit() {
     assert!(producer.join().unwrap());
     assert!(!ctl.take_back());
 }
+
+/// A (20 s) is followed by B (12 s). How much sound comes out, in ms?
+fn length_of_both(name: &str, fade_ms: u32, smart: bool) -> u64 {
+    let files = ["a", "b"].map(|n| std::env::temp_dir().join(format!("aw-handoff-{}-{name}-{n}.wav", std::process::id())));
+    common::write_sine_wav(&files[0], 48000, 20.0, 440.0, 0.3);
+    common::write_sine_wav(&files[1], 48000, 12.0, 880.0, 0.3);
+    let ctl = Control::new();
+    ctl.set_crossfade(fade_ms, smart);
+    ctl.set_next(Some(NextTrack { input: Input::File(files[1].clone()), start_ms: 0, len_ms: Some(12_000) }));
+    let (tx, mut rx) = packet_ring();
+    let (c, a) = (ctl.clone(), Input::File(files[0].clone()));
+    let h = std::thread::spawn(move || run(a, Arc::new(Mutex::new(FilterChain::new(48000))), tx, c, 0, false));
+    let mut samples = 0u64;
+    loop {
+        match rx.pop() {
+            // slowly enough for the loader to be ready in time, as it is in real life
+            Ok(p) => { samples += p.samples as u64; if samples % 9600 == 0 { std::thread::sleep(Duration::from_millis(10)); } }
+            Err(_) if ctl.finished.load(SeqCst) && rx.is_empty() => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    let st = h.join().unwrap().unwrap();
+    assert_eq!((st.crossfades + st.handoffs, ctl.track_seq.load(SeqCst)), (1, 1));
+    for f in &files { let _ = std::fs::remove_file(f); }
+    samples / 48
+}
+
+#[test]
+fn the_start_of_the_next_track_is_not_lost() {
+    // the loader has decoded the first seconds of B before it is B's turn: they have to be heard too
+    let t = std::thread::scope(|s| [("gapless", 0, true), ("gapless-fixed", 0, false), ("short-fade", 2_000, true)]
+        .map(|(n, ms, smart)| s.spawn(move || (n, length_of_both(n, ms, smart), 32_000 - ms as u64))).map(|h| h.join().unwrap()));
+    for (name, got, want) in t { assert!(got.abs_diff(want) <= 60, "{name}: {got} ms, expected {want}"); }
+}

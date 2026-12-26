@@ -792,6 +792,14 @@ impl Track {
     /// next chunk of audio from the container
     fn next(&mut self, mode: Mode) -> Result<Item, String> {
         self.warm_frames = 0;
+        // the lead-in was taken from the container already: it comes first (in small pieces, a seek may be waiting)
+        if self.pre_pos < self.pre.len() {
+            let end = (self.pre_pos + FRAME_SAMPLES * 2 * 5).min(self.pre.len());
+            let v = self.pre[self.pre_pos..end].to_vec();
+            self.pre_pos = end;
+            if end == self.pre.len() { self.pre = Vec::new(); self.pre_pos = 0; }
+            return Ok(Item::Pcm(v));
+        }
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
@@ -892,15 +900,19 @@ impl Track {
     fn prepare_lead(&mut self) -> Result<(), String> {
         let want = LEAD_SCAN_MS * 48;
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while self.pre.len() / 2 < want && !self.eof {
+        let mut pre = Vec::new();
+        while pre.len() / 2 < want && !self.eof {
             if std::time::Instant::now() > until { return Err("next track is loading too slowly".into()); }
             match self.next(Mode::Decode)? {
-                Item::Pcm(v) => self.pre.extend_from_slice(&v),
+                Item::Pcm(v) => pre.extend_from_slice(&v),
                 Item::Eof => self.eof = true,
                 Item::Opus(_) => {}
             }
         }
-        let skip = leading_silence_frames(&self.pre, crossfade::SILENCE_DB, MAX_TRIM_MS * 48);
+        self.pre = pre;
+        let mut skip = leading_silence_frames(&self.pre, crossfade::SILENCE_DB, MAX_TRIM_MS * 48);
+        // whole packets only: what follows the lead-in can then be forwarded untouched again
+        if self.opus_dec.is_some() { skip -= skip % FRAME_SAMPLES; }
         tracing::debug!("track {}: lead-in analysed: {} ms decoded, {} ms of leading silence {}", self.label, self.pre.len() / 96, skip / 48, if skip > 0 { "trimmed" } else { "(nothing to trim)" });
         if skip > 0 {
             self.pre.drain(..skip * 2);
@@ -1200,6 +1212,9 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     Ok(t) => {
                         tracing::debug!("gapless hand-off to {}", t.label);
                         last_mode = None;
+                        // less than one packet of the old track is left: fill it up, or the encoder would hold samples
+                        // for ever and the packets of the new track could never be forwarded
+                        if t.opus_dec.is_some() && framemode::allow_passthrough() { pipe.flush_tail(); }
                         cur = t;
                         pipe.stats.handoffs += 1;
                         pipe.pos_frac = 0.0;
