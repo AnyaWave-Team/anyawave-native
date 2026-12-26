@@ -5,6 +5,7 @@
 //! redirect that some regions/IPs get can no longer end in "Too Many Redirects", and a failure names the hosts it
 //! passed. If `ytsearch:` still cannot be served, SoundCloud answers the same query (AW_YT_SEARCH_FALLBACK=off
 //! turns that off), so a search never ends in an error just because YouTube refused this server.
+//! music.youtube.com and `ytmsearch:` are taken by youtubemusic.rs; they only come here when that plugin is off.
 use super::util::{clock_ms, collect_key, get, get_follow, json_after, meta_track, path_segments, query_param, text_of, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
@@ -24,14 +25,14 @@ const COOKIE_SETS: [&str; 2] = [
 const PAGE: usize = 100;
 
 /// AW_YOUTUBE_MAX_TRACKS: the most tracks taken from one playlist (default 200, at most 1000 = a full queue)
-fn max_tracks() -> usize {
+pub(super) fn max_tracks() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| std::env::var("AW_YOUTUBE_MAX_TRACKS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(200).min(1000))
 }
 
 /// A video link that also names a playlist (`watch?v=..&list=..`) opens the playlist with that video selected, as
 /// Lavalink does. AW_YOUTUBE_LINK_LIST=off gives only the video.
-fn open_list_of_video() -> bool {
+pub(super) fn open_list_of_video() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("AW_YOUTUBE_LINK_LIST").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")))
 }
@@ -181,7 +182,7 @@ fn playlist_items(data: &Value, owner: &str) -> Vec<Meta> {
 }
 
 /// Token of the page after this one. The first one belongs to the track list; later ones load recommendations.
-fn next_token(data: &Value) -> Option<String> {
+pub(super) fn next_token(data: &Value) -> Option<String> {
     for (key, path) in [("continuationItemViewModel", "/continuationCommand/innertubeCommand/continuationCommand/token"),
                         ("continuationItemRenderer", "/continuationEndpoint/continuationCommand/token")] {
         let mut found = Vec::new();
@@ -318,7 +319,7 @@ fn soundcloud_search(q: &str) -> Result<Vec<Value>, String> {
 }
 
 /// YouTube first; when it errors or finds nothing, SoundCloud answers the same query
-fn search_with_fallback(q: &str) -> Result<Loaded, String> {
+pub(super) fn search_with_fallback(q: &str) -> Result<Loaded, String> {
     if q.is_empty() { return Ok(Loaded::Empty); }
     let q: String = q.chars().take(300).collect();
     let (why, was_error) = match search(&q) {
@@ -338,7 +339,7 @@ fn search_with_fallback(q: &str) -> Result<Loaded, String> {
 }
 
 /// place of the video a link names in the playlist it opened, -1 when there is none
-fn selected(p: &Loaded, id: &str) -> i64 {
+pub(super) fn selected(p: &Loaded, id: &str) -> i64 {
     let (Loaded::Playlist { tracks, .. }, Some(v)) = (p, video_id(id)) else { return -1 };
     tracks.iter().position(|t| t["info"]["identifier"] == v).map_or(-1, |i| i as i64)
 }

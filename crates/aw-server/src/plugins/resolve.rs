@@ -5,7 +5,7 @@
 //! player waits a few seconds for it at most, and it starts early for a loaded track and for the next one of a playlist.
 //! Runs on the producer thread (blocking). A match is reused for some hours, or until it cannot be opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
-use super::{soundcheck::{self, Mode, Verdict}, util};
+use super::{soundcheck::{self, Mode, Verdict}, util, youtubemusic};
 use aw_engine::sources::{soundcloud::{self as sc, ScTrack}, SKIP_MARK};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
@@ -56,6 +56,8 @@ const MIN_AUDIUS: i32 = 55;
 const SEARCH_RESULTS: usize = 100;
 /// title, artist and length agree: take it without trying other phrasings
 const SURE: i32 = 90;
+/// the song's name and the artist agree, and nothing else is named
+const SAME_SONG: i32 = 65;
 
 pub(super) const AUDIUS_API: &str = "https://api.audius.co/v1";
 const AUDIUS_APP: &str = "AnyaWave";
@@ -214,7 +216,7 @@ fn start_comparison(token: &str, max: usize) -> Option<mpsc::Sender<Vec<Cand>>> 
 fn compare_sound(run: Running, named: mpsc::Receiver<Vec<Cand>>) {
     soundcheck::be_nice();
     let token = &run.0;
-    let Ok(want) = decode_token(token) else { return };
+    let Ok(want) = wanted(token) else { return };
     let pairs = parse_pairs(&want.src, &want.title, &want.author);
     let full = norm(&format!("{} {}", want.title, want.author));
     let list = |cands: &[Cand], n| ranked(cands, &pairs, &full, want.len_ms, n);
@@ -434,9 +436,19 @@ fn decode_token(token: &str) -> Result<Want, String> {
     if w.title.is_empty() { Err("resolve: track has no title".to_string()) } else { Ok(w) }
 }
 
+/// The track a token asks for. A music video stands for its song: that has another length, and often a cleaner title.
+fn wanted(token: &str) -> Result<Want, String> {
+    let w = decode_token(token)?;
+    let song = if w.src == youtubemusic::VIDEO { youtubemusic::song_of(&w.title, &w.author) } else { None };
+    Ok(match song {
+        Some(s) => Want { src: "youtubemusic".to_string(), title: s.title, author: s.author, len_ms: s.len_ms },
+        None => w,
+    })
+}
+
 /// Both ways the flag says whether the answer may be remembered: not when a network problem had a part in it.
 fn decode_and_find(token: &str, near: &mut Vec<Cand>) -> Result<(String, bool), (String, bool)> {
-    let w = decode_token(token).map_err(|e| (e, false))?;
+    let w = wanted(token).map_err(|e| (e, false))?;
     find_audio(&w.src, &w.title, &w.author, w.len_ms, near)
 }
 
@@ -568,7 +580,7 @@ fn has_word(hay_norm: &str, w: &str) -> bool {
 fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
     let t = strip_edition(&cut_tail_noise(&strip_noise(title)));
     let mut pairs: Vec<(String, String)> = Vec::new();
-    match (src == "youtube", t.split_once(" - ")) {
+    match (src == "youtube" || src == youtubemusic::VIDEO, t.split_once(" - ")) {
         (true, Some((l, r))) => {
             pairs.push((first_artist(l.trim()), core_song(r.trim())));
             pairs.push((first_artist(r.trim()), core_song(l.trim())));
@@ -701,6 +713,17 @@ pub(super) fn best<'a>(cands: &'a [Cand], pairs: &[(String, String)], full: &str
         // equal scores: keep the search engine's order (its first answer is the popular one)
         .rev()
         .max_by_key(|(s, _)| *s)
+}
+
+/// Which of `cands` is the song of the video `title`, whatever their lengths: neither may name a version that the other does not.
+pub(super) fn same_song<'a>(cands: &'a [Cand], title: &str, author: &str) -> Option<&'a Cand> {
+    let pairs = parse_pairs(youtubemusic::VIDEO, title, author);
+    let full = norm(&format!("{title} {author}"));
+    let video = Cand { title: title.to_string(), author: author.to_string(), duration_ms: 0, preview_only: false, url: String::new() };
+    cands.iter().find(|c| {
+        let named = pairs.iter().any(|(a, s)| !a.is_empty() && score(c, s, a, &full, 0).is_some_and(|n| n >= SAME_SONG));
+        named && parse_pairs("youtubemusic", &c.title, &c.author).iter().any(|(a, s)| score(&video, s, a, &norm(&format!("{} {}", c.title, c.author)), 0).is_some())
+    })
 }
 
 /// uploads of each service that are compared by sound

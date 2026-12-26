@@ -2,6 +2,7 @@
 //!
 //!   soundcloud   stream + metadata   (always on: it is the audio source for the other plugins)
 //!   youtube      metadata            (video / playlist links, ytsearch:)   -> audio is matched on SoundCloud
+//!   youtubemusic metadata            (song / album / playlist / artist / radio links, ytmsearch:) -> audio is matched on SoundCloud
 //!   spotify      metadata            (track / album / playlist / artist links) -> audio is matched on SoundCloud
 //!   applemusic   metadata            (song / album / playlist links, amsearch:) -> audio is matched on SoundCloud
 //!   deezer       metadata            (track / album / playlist / artist links, dzsearch:) -> audio is matched on SoundCloud
@@ -25,8 +26,8 @@
 //! Add a plugin: create `plugins/<name>.rs` with a struct that implements `Plugin`, add `mod <name>;` below and one
 //! line in `init()`. Nothing else in the server changes.
 //!
-//! Settings: AW_PLUGINS=youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic
-//!           ,radio,mixcloud (default: all twelve; soundcloud is always on).
+//! Settings: AW_PLUGINS=youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic
+//!           ,radio,mixcloud (default: all thirteen; soundcloud is always on).
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
 //!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
 //!           AW_SOUND_CHECK=on (compare uploads with the official 30 s preview; off, or strict = never play another version)
@@ -62,6 +63,7 @@ mod spotify;
 mod tidal;
 mod util;
 mod youtube;
+mod youtubemusic;
 mod ytdirect;
 
 pub enum Loaded {
@@ -202,7 +204,7 @@ fn run_with_deadline<T: Send + 'static>(d: Duration, f: impl FnOnce() -> T + Sen
 pub fn init() {
     let want: Vec<String> = match std::env::var("AW_PLUGINS") {
         Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
-        _ => ["youtube", "spotify", "applemusic", "deezer", "tidal", "audius", "bandcamp", "qqmusic", "joox", "amazonmusic", "radio", "mixcloud"].iter().map(|s| s.to_string()).collect(),
+        _ => ["youtube", "youtubemusic", "spotify", "applemusic", "deezer", "tidal", "audius", "bandcamp", "qqmusic", "joox", "amazonmusic", "radio", "mixcloud"].iter().map(|s| s.to_string()).collect(),
     };
     let mut reg: Vec<Box<dyn Plugin>> = vec![Box::new(soundcloud::SoundCloud)];
     let mut seen: Vec<String> = Vec::new();
@@ -211,6 +213,8 @@ pub fn init() {
         seen.push(w.clone());
         match w.as_str() {
             "youtube" => reg.push(Box::new(youtube::YouTube)),
+            // ahead of "youtube", which takes the links of every YouTube host
+            "youtubemusic" | "ytmusic" | "ytm" | "youtube-music" => reg.insert(1, Box::new(youtubemusic::YouTubeMusic)),
             "spotify" => reg.push(Box::new(spotify::Spotify)),
             "applemusic" | "apple" | "apple-music" => reg.push(Box::new(applemusic::AppleMusic)),
             "deezer" => reg.push(Box::new(deezer::Deezer)),

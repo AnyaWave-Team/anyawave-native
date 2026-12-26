@@ -43,7 +43,7 @@ AnyaWave คือเซิร์ฟเวอร์เสียงที่เ�
 - 🎧 **Hi-fi stream** ส่งเสียงคุณภาพสูงผ่าน HTTP (`/hifi/stream`) ได้หลายระดับ (`efficient`, `high`, `lossless`, `hires`) เป็น FLAC / ALAC / WAV ต้องมี ffmpeg
 - 🧩 **ระบบปลั๊กอิน** แหล่งเพลงเป็นไฟล์เดียวต่อหนึ่งปลั๊กอิน เพิ่มใหม่ได้ง่าย
   - **SoundCloud** เปิดเสมอ: เสียงและข้อมูลเพลง (ลิงก์, เพลย์ลิสต์, `scsearch:`)
-  - **YouTube / Spotify / Apple Music** เป็นแบบ metadata เท่านั้น แล้วระบบจะหาเพลงที่ตรงที่สุดบน SoundCloud มาเล่นแทน
+  - **YouTube / YouTube Music / Spotify / Apple Music** เป็นแบบ metadata เท่านั้น แล้วระบบจะหาเพลงที่ตรงที่สุดบน SoundCloud มาเล่นแทน
 - 🛡️ **ความปลอดภัย** รหัสผ่านสองโหมด, ล็อกเมื่อใส่รหัสผิดบ่อย (ตอบ 429), ไม่พิมพ์ความลับลงล็อก
 - 📋 **ล็อกตอนสตาร์ตอ่านง่าย** มี `[ OK ]` `[WARN]` `[FAIL]` และบอกวิธีแก้ทุกบรรทัดที่ผิด
 - ♻️ **ปิดเครื่องอย่างนุ่มนวล** รับ SIGTERM แล้วปิดการเชื่อมต่อเสียงก่อน (เหมาะกับการ deploy บน Render)
@@ -117,7 +117,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
 | `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
-| `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
+| `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | จำนวนเพลงสูงสุดต่อ YouTube playlist (ไม่เกิน 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = ลิงก์ `watch?v=..&list=..` ให้แค่วิดีโอเดียว ไม่เปิดทั้ง playlist |
 | `AW_SOUND_CHECK` | `on` | เทียบเสียงกับตัวอย่างทางการ 30 วิ เพื่อเลือกไฟล์ที่ตรงต้นฉบับ `off` = ดูแค่ชื่อ, `strict` = ไม่เล่นถ้าเจอแต่เวอร์ชันอื่น |
@@ -137,7 +137,8 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 
 ### ข้อจำกัดที่ควรรู้
 
-- YouTube และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
+- YouTube Music เปิดลิงก์เพลง อัลบั้ม playlist ศิลปิน (เพลงยอดนิยม) และวิทยุ (`list=RDAMVM...`) ค้นหาด้วย `ytmsearch:` ถ้าลิงก์เป็น MV จะใช้ความยาวของตัวเพลงตอนหาเสียง
+- YouTube, YouTube Music และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
 - `spsearch:` ของ Spotify ต้องตั้ง `AW_SPOTIFY_CLIENT_ID` และ `AW_SPOTIFY_CLIENT_SECRET` ส่วนเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
 - ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่เสียงใกล้ที่สุด ถ้าไม่มีก็เล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
 
@@ -177,7 +178,7 @@ AnyaWave is a **Lavalink v4-compatible audio server** written in **Rust**. It pl
 - 🎧 **Hi-fi streaming** over HTTP (`/hifi/stream`) in several tiers (`efficient`, `high`, `lossless`, `hires`) as FLAC / ALAC / WAV. Requires ffmpeg.
 - 🧩 **Plugin system**: one file per source plugin, easy to extend
   - **SoundCloud** is always on: audio and metadata (links, playlists, `scsearch:`)
-  - **YouTube / Spotify / Apple Music** are metadata-only; the engine finds the best SoundCloud match and plays that audio
+  - **YouTube / YouTube Music / Spotify / Apple Music** are metadata-only; the engine finds the best SoundCloud match and plays that audio
 - 🛡️ **Security**: two password modes, a lock after repeated wrong passwords (HTTP 429), secrets never printed to logs
 - 📋 **Readable startup log** with `[ OK ]`, `[WARN]` and `[FAIL]` lines and a "How to fix" hint for every failure
 - ♻️ **Graceful shutdown**: on SIGTERM it closes voice connections first (good for Render deploys)
@@ -251,7 +252,7 @@ AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
 | `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
 | `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
-| `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
+| `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | Most tracks taken from one YouTube playlist (up to 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = a `watch?v=..&list=..` link gives only the video, not its playlist |
 | `AW_SOUND_CHECK` | `on` | Compares uploads with the official 30 s preview to pick a true copy. `off` = by name only, `strict` = play nothing when only other versions are found |
@@ -271,7 +272,8 @@ Configure your Lavalink client like this:
 
 ### Known limits
 
-- YouTube and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
+- YouTube Music opens songs, albums, playlists, artists (their top songs) and radios (`list=RDAMVM...`), and searches with `ytmsearch:`. For a music video the length of its song is used to find the audio.
+- YouTube, YouTube Music and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
 - Spotify `spsearch:` needs `AW_SPOTIFY_CLIENT_ID` and `AW_SPOTIFY_CLIENT_SECRET`; playlists/albums return about the first 50 tracks.
 - When neither SoundCloud nor Audius has a true copy, the upload that sounds closest plays, then the closest name, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), and preview-only results play 30 seconds.
 
@@ -311,7 +313,7 @@ AnyaWave es un **servidor de audio compatible con Lavalink v4** escrito en **Rus
 - 🎧 **Streaming hi-fi** por HTTP (`/hifi/stream`) en varios niveles (`efficient`, `high`, `lossless`, `hires`) como FLAC / ALAC / WAV. Requiere ffmpeg.
 - 🧩 **Sistema de plugins**: un archivo por plugin de fuente, fácil de ampliar
   - **SoundCloud** siempre activo: audio y metadatos (enlaces, listas, `scsearch:`)
-  - **YouTube / Spotify / Apple Music** solo metadatos; el motor busca la mejor coincidencia en SoundCloud y reproduce ese audio
+  - **YouTube / YouTube Music / Spotify / Apple Music** solo metadatos; el motor busca la mejor coincidencia en SoundCloud y reproduce ese audio
 - 🛡️ **Seguridad**: dos modos de contraseña, bloqueo tras varias contraseñas incorrectas (HTTP 429), nunca imprime secretos en los logs
 - 📋 **Log de arranque legible** con líneas `[ OK ]`, `[WARN]` y `[FAIL]` y una pista "How to fix" en cada fallo
 - ♻️ **Apagado ordenado**: con SIGTERM cierra primero las conexiones de voz (ideal para despliegues en Render)
@@ -385,7 +387,7 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `PORT` | `2333` (Docker: `10000`) | Puerto en el que escucha el servidor |
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
 | `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
-| `AW_PLUGINS` | `youtube,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins que se cargan (SoundCloud siempre activo) |
+| `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins que se cargan (SoundCloud siempre activo) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | Máximo de pistas por playlist de YouTube (hasta 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = un enlace `watch?v=..&list=..` da solo el vídeo, no su playlist |
 | `AW_APPLE_COUNTRY` | `us` | Tienda (storefront) de Apple Music |
@@ -403,7 +405,8 @@ Configura tu cliente de Lavalink así:
 
 ### Límites conocidos
 
-- YouTube y Spotify leen páginas públicas (no oficial), por lo que pueden fallar si cambia el diseño del sitio, y la IP de tu host podría ser bloqueada.
+- YouTube Music abre canciones, álbumes, playlists, artistas (sus canciones más populares) y radios (`list=RDAMVM...`), y busca con `ytmsearch:`. Para un videoclip se usa la duración de su canción al buscar el audio.
+- YouTube, YouTube Music y Spotify leen páginas públicas (no oficial), por lo que pueden fallar si cambia el diseño del sitio, y la IP de tu host podría ser bloqueada.
 - `spsearch:` de Spotify necesita `AW_SPOTIFY_CLIENT_ID` y `AW_SPOTIFY_CLIENT_SECRET`; las listas y álbumes devuelven aproximadamente las primeras 50 canciones.
 - La coincidencia en SoundCloud puede elegir una versión equivocada (remixes, canciones con el mismo nombre), y los resultados solo de vista previa duran 30 segundos.
 
