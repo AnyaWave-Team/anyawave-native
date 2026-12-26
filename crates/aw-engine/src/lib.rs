@@ -1,4 +1,5 @@
 pub mod bench;
+pub mod cpushare;
 pub mod crossfade;
 pub mod dsp;
 pub mod framemode;

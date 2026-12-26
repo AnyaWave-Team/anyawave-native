@@ -11,7 +11,7 @@
 //! Measured on 36 well-known songs: true copies differ from the preview in 3 to 16 % of the bits, covers and
 //! instrumentals of the same song in 23 % and more, unrelated audio in 46 % and more.
 use super::{resolve::{best, Cand, AUDIUS_API}, util};
-use aw_engine::{sources::soundcloud as sc, soundprint::{self, Limits, Match, Print}};
+use aw_engine::{cpushare, sources::soundcloud as sc, soundprint::{self, Limits, Match, Print}};
 use std::{
     sync::{atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -52,8 +52,12 @@ const NEAR_SHORTER_MS: i64 = 30_000;
 const NEAR_LONGER_MS: i64 = 12_000;
 /// time for one song, all candidates together
 const BUDGET: Duration = Duration::from_secs(12);
+/// on a small host this runs slowly behind the music, and one after the other
+const BUDGET_SMALL: Duration = Duration::from_secs(150);
 /// candidates heard at once
 const LISTENERS: usize = 4;
+/// time to fetch and read the preview
+fn preview_time() -> Duration { Duration::from_secs(if cpushare::small() { 60 } else { 8 }) }
 
 pub fn mode() -> Mode {
     static M: OnceLock<Mode> = OnceLock::new();
@@ -72,6 +76,7 @@ fn parse_mode(v: &str) -> Mode {
 pub fn be_nice() {
     #[cfg(target_os = "linux")]
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10); }
+    cpushare::set_background();
 }
 
 pub struct Reference {
@@ -106,7 +111,7 @@ pub fn reference(pairs: &[(String, String)], full: &str, len_ms: u64) -> Result<
                 let found: Vec<Cand> = v["data"].as_array().into_iter().flatten()
                     .filter_map(|t| cand(&t["title"], &t["artist"]["name"], t["duration"].as_u64()? * 1000, &t["preview"])).collect();
                 if let Some(u) = preview_of(&found, pairs, full, len_ms) {
-                    return soundprint::reference(&u, Duration::from_secs(8)).map(|print| Some(Reference { print, starts_by: Some(DEEZER_START_S) }));
+                    return soundprint::reference(&u, preview_time()).map(|print| Some(Reference { print, starts_by: Some(DEEZER_START_S) }));
                 }
             }
             Ok(_) => trouble = Some("deezer: too many requests".to_string()),
@@ -120,7 +125,7 @@ pub fn reference(pairs: &[(String, String)], full: &str, len_ms: u64) -> Result<
             let found: Vec<Cand> = v["results"].as_array().into_iter().flatten()
                 .filter_map(|t| cand(&t["trackName"], &t["artistName"], t["trackTimeMillis"].as_u64()?, &t["previewUrl"])).collect();
             if let Some(u) = preview_of(&found, pairs, full, len_ms) {
-                return soundprint::reference(&u, Duration::from_secs(8)).map(|print| Some(Reference { print, starts_by: None }));
+                return soundprint::reference(&u, preview_time()).map(|print| Some(Reference { print, starts_by: None }));
             }
         }
         Err(e) => trouble = Some(e),
@@ -168,9 +173,10 @@ pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Heard<'
     let (next, stop, failed) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicUsize::new(0));
     let good: Mutex<Vec<(f32, &Cand, Match, u64)>> = Mutex::new(Vec::new());
     let near: Mutex<Vec<(f32, &Cand, Match)>> = Mutex::new(Vec::new());
-    let deadline = Instant::now() + BUDGET;
-    std::thread::scope(|s| for _ in 0..LISTENERS.min(cands.len()) {
-        s.spawn(|| while let Some(c) = cands.get(next.fetch_add(1, Relaxed)) {
+    let (budget, listeners) = if cpushare::small() { (BUDGET_SMALL, 1) } else { (BUDGET, LISTENERS) };
+    let deadline = Instant::now() + budget;
+    std::thread::scope(|s| for _ in 0..listeners.min(cands.len()) {
+        s.spawn(|| { cpushare::set_background(); while let Some(c) = cands.get(next.fetch_add(1, Relaxed)) {
             if stop.load(Relaxed) { return; }
             let longer = if len_ms > 0 && c.duration_ms > 0 { c.duration_ms as i64 - len_ms as i64 } else { 0 };
             if !length_may_do(longer, r.starts_by.is_some()) { continue; }
@@ -197,7 +203,7 @@ pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Heard<'
                     if !stop.load(Relaxed) { failed.fetch_add(1, Relaxed); }
                 }
             }
-        });
+        } });
     });
     let copy = good.into_inner().unwrap_or_default().into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c, m, lead)| (c, m, lead));
     if copy.is_none() && failed.into_inner() * 2 > cands.len() { return None; }

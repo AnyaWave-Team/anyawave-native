@@ -20,6 +20,7 @@
 //!   window (the Opus decoder is warmed up 2 s earlier so the switch is clean) and resumes afterwards.
 //! * `Control::request_skip` = manual skip: quick fade (<= 2.5 s) into the queued track.
 //! * Hand-offs are reported through `Control::on_handoff`, and `Control::track_seq` counts them.
+use crate::cpushare;
 use crate::framemode;
 use crate::vlog;
 use crate::crossfade::{self, apply_fade_in, leading_silence_frames, mix_block, plan, rms_db, Level, PlanIn, Silence};
@@ -44,6 +45,7 @@ pub const MAX_PACKET: usize = 1275;
 pub const FRAME_SAMPLES: usize = 960; // per channel, 20 ms @ 48 kHz
 pub const RING_FRAMES: usize = framemode::RING_20; // capacity in 20 ms mode (about 1.3 s); the short modes have more slots (same duration). Actual fill target = AW_BUFFER_MS
 pub const BASE_COMPLEXITY: i32 = 6;
+const SMALL_COMPLEXITY: i32 = 4;
 
 /// Runtime tuning (env vars) so one binary fits both a 0.1-vCPU free host and a big VPS.
 ///   AW_FRAME_MS   20 (default, basic), 10 (low-latency) or 5 (ultra-low-latency): length of every Opus packet sent to Discord
@@ -64,7 +66,8 @@ pub fn cfg() -> &'static Config {
           "eco" => (64_000, 4, false),
           "high" => (192_000, 9, false),
           "max" => (320_000, 10, true),
-          _ => (128_000, BASE_COMPLEXITY as i64, false),
+          // a small host: a tenth less work, hardly a difference to hear
+          _ => (128_000, if cpushare::small() { SMALL_COMPLEXITY } else { BASE_COMPLEXITY } as i64, false),
       };
       let fm = framemode::settings();
       let bitrate = match std::env::var("AW_BITRATE").ok().and_then(|v| v.parse::<i64>().ok()) {
@@ -379,10 +382,20 @@ impl Pipe {
         self.push(p)
     }
 
+    /// On a small host: with enough audio in the buffer there is no hurry (see cpushare.rs).
+    fn let_others_go_first(&self) {
+        if !self.throttle { return; }
+        while (framemode::ring_frames() - self.tx.slots()) * 2 >= cfg().target_ahead && !self.ctl.stop.load(Relaxed) {
+            match cpushare::producer_waits() { Some(d) => std::thread::sleep(d), None => return }
+        }
+    }
+
     /// CPU-pressure feedback: buffer draining => cheaper encode; buffer full for a while => restore quality.
     fn adapt(&mut self) {
         if !self.throttle || !cfg().adaptive { return; }
         let t = cfg().target_ahead;
+        let top = if cpushare::crowded(framemode::frame_ms()) { 0 } else { cfg().complexity };
+        if self.cx > top { self.cx = top; self.enc.set_complexity(top); self.healthy = 0; }
         let occ = framemode::ring_frames() - self.tx.slots();
         // An empty buffer right after a start or seek is normal (we produce faster than real time), not
         // overload: only react once the buffer has been full since then and now runs low.
@@ -396,7 +409,7 @@ impl Pipe {
         } else if occ + cfg().burst + 1 >= t {
             self.healthy += 1;
             // 3 seconds of a full buffer (150 packets at 20 ms, 600 at 5 ms)
-            if self.healthy >= 3000 / framemode::frame_ms() && self.cx < cfg().complexity {
+            if self.healthy >= 3000 / framemode::frame_ms() && self.cx < top {
                 self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0;
                 tracing::debug!("adaptive quality: buffer healthy again, Opus complexity raised to {} (max {})", self.cx, cfg().complexity);
             }
@@ -423,6 +436,7 @@ impl Pipe {
             self.fbuf[..n].copy_from_slice(&self.acc[off..off + n]);
             off += n;
             if let Ok(mut c) = self.chain.lock() { c.process(&mut self.fbuf[..n]); }
+            self.let_others_go_first();
             self.adapt();
             let mut out = [0u8; MAX_PACKET];
             let len = self.enc.encode(&self.fbuf[..n], self.fs, &mut out);

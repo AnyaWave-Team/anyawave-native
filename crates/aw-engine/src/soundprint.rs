@@ -246,6 +246,7 @@ fn listen(url: &str, every: usize, max_s: f64, deadline: Instant, mut more: impl
         let (pr, r) = p.get_or_insert_with(|| (Printer::new(rate, every), rate));
         if *r != rate { return Err("the sample rate changes".into()); }
         pr.push(&x, ch);
+        crate::cpushare::pace();
         let s = pr.out.seconds();
         if s >= max_s { break; }
         if s - asked >= 5.0 {

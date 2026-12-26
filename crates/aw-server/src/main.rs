@@ -209,6 +209,7 @@ async fn main() {
     bootlog::abort_if_failed();
     let Some(auth) = auth else { std::process::exit(1) };
 
+    bootlog::ok("CPU share (AW_CPU_LIMIT)", &aw_engine::cpushare::describe());
     let stop = Arc::new(AtomicBool::new(false));
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
     bootlog::ok("Audio shards", &format!("{n} thread(s)"));

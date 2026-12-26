@@ -95,6 +95,7 @@ pub fn body_text(r: ureq::Response) -> Result<String, String> {
     let mut b = Vec::with_capacity(64 * 1024);
     r.into_reader().take(MAX + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
     if b.len() as u64 > MAX { return Err("the answer is too large".into()); }
+    crate::cpushare::pace();
     Ok(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 

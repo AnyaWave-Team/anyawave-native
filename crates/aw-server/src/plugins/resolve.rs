@@ -7,7 +7,7 @@
 //! opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
 use super::{matchfile, soundcheck::{self, Mode, Verdict}, util, youtubemusic};
-use aw_engine::sources::{slimjson, soundcloud::{self as sc, ScTrack}, SKIP_MARK};
+use aw_engine::{cpushare, sources::{slimjson, soundcloud::{self as sc, ScTrack}, SKIP_MARK}};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
@@ -193,6 +193,14 @@ fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
 const SOUND_WAIT: Duration = Duration::from_secs(7);
 /// strict mode would rather wait than play another version
 const SOUND_WAIT_STRICT: Duration = Duration::from_secs(12);
+/// On a small host the comparison takes a minute or so: the match by name plays, and only the next track is compared.
+fn sound_wait() -> Duration {
+    match (soundcheck::mode(), cpushare::small()) {
+        (Mode::Strict, _) => SOUND_WAIT_STRICT,
+        (_, true) => Duration::ZERO,
+        _ => SOUND_WAIT,
+    }
+}
 /// comparisons at once, and how many of them may be for tracks nobody waits for
 const SOUND_JOBS: usize = 4;
 const SOUND_JOBS_AHEAD: usize = 1;
@@ -252,6 +260,7 @@ fn compare_sound(_run: Running, token: &str, named: mpsc::Receiver<Vec<Cand>>) {
     let list = |cands: &[Cand], n| ranked(cands, &pairs, &full, want.len_ms, n);
     let (reference, audius) = std::thread::scope(|s| {
         let audius = s.spawn(|| {
+            cpushare::set_background();
             let mut found: Vec<Cand> = Vec::new();
             if !fallback_enabled() { return Ok(found); }
             // artist and song, then the song alone: many uploads leave the artist out
@@ -316,8 +325,8 @@ fn by_sound(token: &str) -> Result<String, String> {
     if missed(token) { return by_name(token, &mut Vec::new()); }
     let t0 = Instant::now();
     // no room for a comparison, or another player asked for the same track: then only the search by name is ours
-    let named = search_aside(token, start_comparison(token, SOUND_JOBS).unwrap_or_else(|| mpsc::channel().0));
-    let wait = if soundcheck::mode() == Mode::Strict { SOUND_WAIT_STRICT } else { SOUND_WAIT };
+    let named = search_aside(token, if sound_wait().is_zero() { None } else { start_comparison(token, SOUND_JOBS) }.unwrap_or_else(|| mpsc::channel().0), false);
+    let wait = sound_wait();
     if let Ok(g) = RUNNING.lock() {
         let key = key_of(token);
         let _ = FINISHED.wait_timeout_while(g, wait.saturating_sub(t0.elapsed()), |r| r.as_ref().is_some_and(|s| s.contains(&key)));
@@ -328,11 +337,12 @@ fn by_sound(token: &str) -> Result<String, String> {
     }
 }
 
-/// The search by name on its own thread, for the comparison and for the player.
-fn search_aside(token: &str, found: mpsc::Sender<Vec<Cand>>) -> mpsc::Receiver<Result<String, String>> {
+/// The search by name on its own thread, for the comparison and for the player. `ahead`: no player waits.
+fn search_aside(token: &str, found: mpsc::Sender<Vec<Cand>>, ahead: bool) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel();
     let token = token.to_string();
     let _ = std::thread::Builder::new().name("aw-search".to_string()).spawn(move || {
+        if ahead { soundcheck::be_nice(); }
         let mut cands = Vec::new();
         let r = by_name(&token, &mut cands);
         let _ = found.send(cands);
@@ -344,8 +354,8 @@ fn search_aside(token: &str, found: mpsc::Sender<Vec<Cand>>) -> mpsc::Receiver<R
 /// Compare this play URL in the background, so that playing it needs no wait. Never blocks.
 pub fn prepare(url: &str) {
     let Some(token) = url.find(PREFIX).map(|i| url[i + PREFIX.len()..].to_string()) else { return };
-    if soundcheck::mode() == Mode::Off || prefetch_workers() == 0 || missed(&token) || verdict(&token).is_some() { return; }
-    if let Some(tx) = start_comparison(&token, SOUND_JOBS_AHEAD) { search_aside(&token, tx); }
+    if soundcheck::mode() == Mode::Off || !looks_ahead() || missed(&token) || verdict(&token).is_some() { return; }
+    if let Some(tx) = start_comparison(&token, SOUND_JOBS_AHEAD) { search_aside(&token, tx, true); }
 }
 
 fn hash_of(token: &str) -> u64 {
@@ -357,7 +367,7 @@ fn hash_of(token: &str) -> u64 {
 
 /// A playlist was loaded: compare its first track now and remember the order for the rest.
 pub fn prepare_list(urls: &[String]) {
-    if soundcheck::mode() == Mode::Off || prefetch_workers() == 0 { return; }
+    if soundcheck::mode() == Mode::Off || !looks_ahead() { return; }
     let tokens: Vec<&str> = urls.iter().filter_map(|u| u.find(PREFIX).map(|i| &u[i + PREFIX.len()..])).collect();
     if let Ok(mut g) = FOLLOWS.lock() {
         let m = g.get_or_insert_with(HashMap::new);
@@ -443,11 +453,15 @@ struct Prefetch {
 
 static AHEAD: Mutex<Prefetch> = Mutex::new(Prefetch { queue: VecDeque::new(), workers: 0, errors: 0 });
 
-/// AW_PREFETCH = searches running at once (default 16, at most 32, 0 = match only when a track is played)
+/// AW_PREFETCH = searches running at once (default 16, at most 32, 0 = match only when a track is played).
+/// A small host does not search for a whole playlist, only for its next track.
 fn prefetch_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("AW_PREFETCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(PREFETCH_DEFAULT).min(PREFETCH_MAX_WORKERS))
+    *N.get_or_init(|| std::env::var("AW_PREFETCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if cpushare::small() { 0 } else { PREFETCH_DEFAULT }).min(PREFETCH_MAX_WORKERS))
 }
+
+/// may anything be looked for before it is played?
+fn looks_ahead() -> bool { prefetch_workers() > 0 || (cpushare::small() && std::env::var_os("AW_PREFETCH").is_none()) }
 
 /// Match these play URLs in the background so that playing them later needs no search. Never blocks.
 /// Other URLs, and tracks already matched or queued, are skipped.
@@ -474,6 +488,7 @@ fn known(token: &str) -> bool {
 }
 
 fn prefetch_worker() {
+    cpushare::set_background();
     loop {
         let url = {
             let Ok(mut p) = AHEAD.lock() else { return };
