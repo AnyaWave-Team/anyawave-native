@@ -54,17 +54,26 @@ pub const LIVE_MARK: &str = "#aw-live";
 
 /// A resolver marks a file whose first part is not the song (the opening scene of a music video) with this suffix and
 /// the milliseconds to leave out: `<url>#aw-skip=41000`. For the player the track begins there.
+/// `<url>#aw-skip=0+247000`: and it is 247 s long, whatever follows in the file (an album in one piece, a song in a loop).
 pub const SKIP_MARK: &str = "#aw-skip=";
 
 /// its stream addresses redirect twice (see shortcut.rs)
 const AUDIUS_HOST: &str = "api.audius.co";
 
-fn split_skip(u: &str) -> (&str, u64) {
-    u.rsplit_once(SKIP_MARK).and_then(|(base, ms)| Some((base, ms.parse().ok()?))).unwrap_or((u, 0))
+/// which part of the file is the track: how much to leave out, and how long it is when more follows
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Part { pub skip_ms: u64, pub len_ms: Option<u64> }
+
+fn split_part(u: &str) -> (&str, Part) {
+    let read = |v: &str| -> Option<Part> {
+        let (skip, len) = v.split_once('+').map_or((v, None), |(s, l)| (s, Some(l)));
+        Some(Part { skip_ms: skip.parse().ok()?, len_ms: match len { Some(l) => Some(l.parse().ok()?), None => None } })
+    };
+    u.rsplit_once(SKIP_MARK).and_then(|(base, v)| Some((base, read(v)?))).unwrap_or((u, Part::default()))
 }
 
-/// what `open_url` gives, and how many ms at the start of the file are not part of the track
-pub type Opened = (Box<dyn MediaSource>, Option<String>, u64);
+/// what `open_url` gives, and the part of it that is the track
+pub type Opened = (Box<dyn MediaSource>, Option<String>, Part);
 
 fn ext_of_url(u: &str) -> Option<String> {
     let path = u.split('?').next().unwrap_or(u);
@@ -87,8 +96,8 @@ pub fn open_track(u: &str) -> Result<Opened, String> {
 }
 
 fn open_resolved(u: &str) -> Result<Opened, String> {
-    let (u, skip_ms) = split_skip(u);
-    open_plain(u).map(|(src, ext)| (src, ext, skip_ms))
+    let (u, part) = split_part(u);
+    open_plain(u).map(|(src, ext)| (src, ext, part))
 }
 
 fn open_plain(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
@@ -124,8 +133,9 @@ mod tests {
 
     #[test]
     fn the_part_to_leave_out_is_read_from_the_address() {
-        assert_eq!(split_skip("https://a.b/c?d=e#aw-skip=41000"), ("https://a.b/c?d=e", 41_000));
-        for u in ["https://a.b/c", "https://a.b/c#aw-skip=", "https://a.b/c#aw-skip=-5", "https://a.b/c#aw-live"] { assert_eq!(split_skip(u), (u, 0)); }
+        assert_eq!(split_part("https://a.b/c?d=e#aw-skip=41000"), ("https://a.b/c?d=e", Part { skip_ms: 41_000, len_ms: None }));
+        assert_eq!(split_part("https://a.b/c#aw-skip=0+247000"), ("https://a.b/c", Part { skip_ms: 0, len_ms: Some(247_000) }));
+        for u in ["https://a.b/c", "https://a.b/c#aw-skip=", "https://a.b/c#aw-skip=-5", "https://a.b/c#aw-skip=5+", "https://a.b/c#aw-live"] { assert_eq!(split_part(u), (u, Part::default())); }
     }
 
     /// a radio address must reach `LiveSource`: only that one understands the SHOUTcast 1 "ICY 200 OK" answer

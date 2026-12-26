@@ -182,7 +182,7 @@ fn process_block(samples: &[f32], ch: usize, filtered: bool, chain: &mut FilterC
 /// Returns when the source ends or the sink fails (client disconnected).
 pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info, String> {
     if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
-    let (src, ext, skip_ms) = open_track(url)?;
+    let (src, ext, part) = open_track(url)?;
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
     let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -195,7 +195,7 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("decoder: {e}"))?;
     let track_id = track.id;
-    let from_ms = opts.start_ms.max(0) as u64 + skip_ms;
+    let from_ms = opts.start_ms.max(0) as u64 + part.skip_ms;
     if from_ms > 0 {
         let time = Time::new(from_ms / 1000, (from_ms % 1000) as f64 / 1000.0);
         let _ = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) });
@@ -258,7 +258,8 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     let mut ffmpeg_died = false;
     // AW_HIFI_MAX_SECS (default 3600): an endless source must not hold a slot forever
     let max_secs: u64 = std::env::var("AW_HIFI_MAX_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
-    let max_samples = max_secs.saturating_mul(rate as u64).saturating_mul(ch.max(1) as u64);
+    let max_ms = part.len_ms.map_or(u64::MAX, |l| l.saturating_sub(opts.start_ms.max(0) as u64)).min(max_secs.saturating_mul(1000));
+    let max_samples = (max_ms.saturating_mul(rate as u64) / 1000).saturating_mul(ch.max(1) as u64);
     let mut seen = 0u64;
     loop {
         let samples = match pending.take() {

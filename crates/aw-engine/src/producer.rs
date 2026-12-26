@@ -23,6 +23,7 @@
 use crate::cpushare;
 use crate::framemode;
 use crate::songs;
+use crate::sources::Part;
 use crate::vlog;
 use crate::crossfade::{self, apply_fade_in, leading_silence_frames, mix_block, plan, rms_db, Level, PlanIn, Silence};
 use audiopus_sys as opus;
@@ -108,6 +109,7 @@ const LEAD_SCAN_MS: usize = 4_500;      // decode this much of the next track up
 const MAX_TRIM_MS: usize = 3_000;       // never trim more than this of leading silence
 const SILENCE_WINDOW_MS: u64 = 15_000;  // trailing-silence trigger only inside the last N ms of a known-length track
 const SILENCE_CUT_MS: u64 = 400;        // this much continuous silence at the end => start the next track now
+const PART_FADE_MS: u64 = 1_200;        // a track that ends before its file does gets quieter in this time
 
 #[derive(Clone)]
 pub struct Packet {
@@ -483,7 +485,7 @@ fn ext_of(s: &str) -> Option<String> {
     std::path::Path::new(s).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
 }
 
-fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint, u64), String> {
+fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint, Part), String> {
     let t0 = Instant::now();
     let mut hint = Hint::new();
     let (shown, ext) = match input {
@@ -493,14 +495,14 @@ fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint, u64), String> {
     tracing::debug!("open: opening {shown}");
     let res: Result<crate::sources::Opened, String> = match input {
         Input::Url(u) => crate::sources::open_track(u),
-        Input::File(p) => std::fs::File::open(p).map(|f| (Box::new(f) as Box<dyn MediaSource>, ext.clone(), 0)).map_err(|e| format!("file: {e}")),
+        Input::File(p) => std::fs::File::open(p).map(|f| (Box::new(f) as Box<dyn MediaSource>, ext.clone(), Part::default())).map_err(|e| format!("file: {e}")),
     };
     match res {
-        Ok((src, ext, skip_ms)) => {
+        Ok((src, ext, part)) => {
             tracing::debug!("open: source ready in {} ms (format hint {:?}, seekable={}, size {})", t0.elapsed().as_millis(), ext, src.is_seekable(),
                 src.byte_len().map(vlog::bytes).unwrap_or_else(|| "unknown".into()));
             if let Some(e) = ext { hint.with_extension(&e); }
-            Ok((src, hint, skip_ms))
+            Ok((src, hint, part))
         }
         Err(e) => { tracing::debug!("open: {shown} failed after {} ms: {e}", t0.elapsed().as_millis()); Err(e) }
     }
@@ -697,6 +699,7 @@ struct Track {
     source_rate: u32,
     len_ms: Option<u64>,
     skip_ms: u64,         // this much at the start of the file is not part of the track (every time here is without it)
+    end_ms: Option<u64>,  // the track is over by then, whatever follows in the file
     start_ms: u64,
     frames: u64,          // 48 kHz frames decoded so far (source time)
     pre: Vec<f32>,        // already-decoded lead-in (incoming tracks only)
@@ -711,6 +714,16 @@ struct Track {
     mono: bool,           // both sides may be the same: what is encoded is mono (a writer that has no time for more)
     gain: f32,            // the volume is in the packets already (a song written for rooms with this volume)
     alone: Option<Input>, // the track is a song of the store (see songs.rs); this is what to open without it
+}
+
+/// `v`: stereo, its first frame is number `from` of the track, which is over at frame `end`
+fn fade_to_end(v: &mut [f32], from: u64, end: u64) {
+    let fade = PART_FADE_MS * 48;
+    if from + (v.len() / 2) as u64 + fade <= end { return; }
+    for (i, f) in v.chunks_exact_mut(2).enumerate() {
+        let left = end.saturating_sub(from + i as u64);
+        if left < fade { let g = left as f32 / fade as f32; f[0] *= g; f[1] *= g; }
+    }
 }
 
 impl Track {
@@ -769,7 +782,7 @@ impl Track {
         tracing::debug!("track ready: {label}: from the song store, at {start_ms} ms");
         Track {
             len_ms: r.len_ms().or(len_hint), format: Box::new(r), track_id: 0, sym_dec: None, opus_dec: Some(OpusDec(std::ptr::null_mut())), resamp: None, sbuf: None,
-            pcm_opus: Vec::new(), codec: "opus".into(), source_rate: 48_000, skip_ms: 0, start_ms, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
+            pcm_opus: Vec::new(), codec: "opus".into(), source_rate: 48_000, skip_ms: 0, end_ms: None, start_ms, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false, label, decode_errors: 0, inelig_logged: false, mono: false, gain, alone: Some(alone),
         }
     }
@@ -780,7 +793,7 @@ impl Track {
     fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, (String, bool)> {
         let t_open = Instant::now();
         let label = Track::shown(input);
-        let (src, hint, skip_ms) = open(input).map_err(|e| (e, false))?;
+        let (src, hint, Part { skip_ms, len_ms: end_ms }) = open(input).map_err(|e| (e, false))?;
         let head = Arc::new(Mutex::new(Head::new()));
         let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone(), label: label.clone(), slow: vlog::Throttle::new() });
         let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -812,13 +825,15 @@ impl Track {
         let len_ms = match (track.codec_params.n_frames, track.codec_params.sample_rate) {
             (Some(n), Some(sr)) if sr > 0 => Some((n * 1000 / sr as u64).saturating_sub(skip_ms)),
             _ => None,
-        }.or(len_hint);
+        };
+        // a part cannot be longer than the file
+        let len_ms = match (len_ms, end_ms) { (Some(l), Some(e)) => Some(l.min(e)), (None, Some(e)) => Some(e), (l, None) => l.or(len_hint) };
         let mut t = Track {
             format, track_id: track.id, sym_dec, opus_dec, resamp: None, sbuf: None,
             pcm_opus: Vec::new(),
             codec: if is_opus { "opus".into() } else { format!("{:?}", track.codec_params.codec) },
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
-            len_ms, skip_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
+            len_ms, skip_ms, end_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false,
             label: label.clone(), decode_errors: 0, inelig_logged: false, mono: false, gain: 1.0, alone: None,
         };
@@ -870,8 +885,19 @@ impl Track {
         self.start_ms + (self.frames.saturating_sub(pending)) * 1000 / 48_000
     }
 
-    /// next chunk of audio from the container
+    /// next chunk of audio of the track
     fn next(&mut self, mode: Mode) -> Result<Item, String> {
+        let Some(end_ms) = self.end_ms else { return self.next_of_file(mode) };
+        let lead_in = self.pre_pos < self.pre.len();
+        if !lead_in && self.pos_ms() >= end_ms { return Ok(Item::Eof); }
+        let from = self.start_ms * 48 + self.frames;
+        let mut item = self.next_of_file(mode)?;
+        // the lead-in went through here when it was decoded
+        if let (Item::Pcm(v), false) = (&mut item, lead_in) { fade_to_end(v, from, end_ms * 48); }
+        Ok(item)
+    }
+
+    fn next_of_file(&mut self, mode: Mode) -> Result<Item, String> {
         self.warm_frames = 0;
         // the lead-in was taken from the container already: it comes first (in small pieces, a seek may be waiting)
         if self.pre_pos < self.pre.len() {
@@ -1518,6 +1544,27 @@ mod skip_tests {
         assert_eq!(second_heard(&mut t), 6);
         let mut t = Track::open(&Input::Url(url), 0, None).unwrap();
         assert_eq!((second_heard(&mut t), t.len_ms), (0, Some(12_000)));
+    }
+
+    #[test]
+    fn a_part_of_a_file_ends_where_the_track_ends() {
+        let url = serve(20);
+        let input = Input::Url(format!("{url}{}4000+7000", crate::sources::SKIP_MARK));
+        let mut t = Track::open(&input, 0, None).unwrap();
+        assert_eq!(t.len_ms, Some(7_000));
+        let rest = |t: &mut Track| { let mut q = VecDeque::new(); while !t.fill(&mut q, 48_000).unwrap() { q.reserve(1); if q.len() >= 96_000 { q.drain(..q.len() - 4_800); } } q };
+        let q = rest(&mut t);
+        assert!((7_000..7_150).contains(&t.pos_ms()), "{}", t.pos_ms());
+        assert!(q.iter().rev().take(200).all(|v| v.abs() < 0.001) && q[0].abs() < 0.1, "it fades: {:?}", q[0]);
+        t.seek(5_000).unwrap();
+        assert_eq!(second_heard(&mut t), 9, "not faded yet");
+        t.seek(9_000).unwrap();
+        assert!(matches!(t.next(Mode::Decode), Ok(Item::Eof)), "past its end");
+        // longer than the file: the file decides
+        assert_eq!(Track::open(&Input::Url(format!("{url}{}0+70000", crate::sources::SKIP_MARK)), 0, None).unwrap().len_ms, Some(20_000));
+        let mut v = vec![1.0f32; 8];
+        fade_to_end(&mut v, 0, 1_000_000);
+        assert_eq!(v, [1.0; 8]);
     }
 }
 

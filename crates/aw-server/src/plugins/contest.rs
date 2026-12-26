@@ -98,9 +98,9 @@ impl Contest {
     }
 
     /// The preview is there: listening begins.
-    pub fn begin(self: &Arc<Self>, rules: Rules) {
+    pub fn begin(self: &Arc<Self>, rules: impl Into<Arc<Rules>>) {
         let mut s = self.lock();
-        s.rules = Some(Arc::new(rules));
+        s.rules = Some(rules.into());
         self.listen(&mut s);
     }
 

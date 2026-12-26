@@ -10,7 +10,7 @@
 //!
 //! Measured on 36 well-known songs: true copies differ from the preview in 3 to 16 % of the bits, covers and
 //! instrumentals of the same song in 23 % and more, unrelated audio in 46 % and more.
-use super::{contest::Rules, resolve::{best, Cand, AUDIUS_API}, util};
+use super::{archive, contest::Rules, resolve::{best, Cand, AUDIUS_API}, util};
 use aw_engine::{cpushare, sources::{soundcloud as sc, SKIP_MARK}, soundprint::{self, Limits, Match, Print}};
 use std::{sync::{atomic::AtomicBool, OnceLock}, time::{Duration, Instant}};
 
@@ -47,6 +47,13 @@ const NEAR_BASS_DB: f32 = 12.0;
 /// how much shorter or longer than the song that one may be
 const NEAR_SHORTER_MS: i64 = 30_000;
 const NEAR_LONGER_MS: i64 = 12_000;
+/// More than this after the song is not played.
+const TAIL_MS: i64 = 8_000;
+/// so much start at most is looked for in an upload that can be entered later, and in one that cannot
+const START_MOST_MS: i64 = 90_000;
+const START_FIXED_MS: i64 = NEAR_LONGER_MS;
+/// what it costs that the song had to be cut out: any upload of the song alone is better
+const CUT_COST: f32 = 0.20;
 /// time for one song, all candidates together
 const BUDGET: Duration = Duration::from_secs(12);
 /// on a small host this runs slowly behind the music, and one after the other
@@ -189,14 +196,17 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     let deezer = r.starts_by.is_some();
     if !length_may_do(longer, deezer) { return Ok(None); }
     let off = longer.unsigned_abs();
+    let seekable = c.url.starts_with(AUDIUS_API) || c.url.starts_with(archive::FILES);
     // a longer upload may have a longer start
-    let late = off as f64 / 1000.0;
+    let late = longer.clamp(0, if seekable { START_MOST_MS } else { START_FIXED_MS }) as f64 / 1000.0;
     let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
     let m = soundprint::compare(&r.print, &c.url, &Limits { clear: CLEAR, max_s, give_up_s, deadline, stop })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
     let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear });
-    let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, c.url.starts_with(AUDIUS_API)) } else { None };
+    let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, seekable) } else { None };
     Ok(match lead {
+        // an album in one piece, the song in a loop, the end of a music video
+        Some(l) if longer - l as i64 > TAIL_MS => found(format!("{}{SKIP_MARK}{l}+{len_ms}", c.url), l, true, false).map(|f| Found { cost: f.cost.min(f.distance + 0.1) + CUT_COST, ..f }),
         Some(0) => found(c.url.clone(), 0, true, m.distance <= CLEAR && off <= 3_000),
         Some(l) => found(format!("{}{SKIP_MARK}{l}", c.url), l, true, m.distance <= CLEAR && off <= 3_000),
         // a long start would be heard before the song

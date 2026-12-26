@@ -7,14 +7,14 @@
 //! Runs on the producer thread (blocking). A match is reused, also after a restart (matchfile.rs), until it is old or cannot be
 //! opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
-use super::{contest::{Contest, Patience, Rules, Search}, matchfile, soundcheck::{self, Mode, Verdict}, util, youtubemusic};
+use super::{archive, contest::{Contest, Patience, Rules, Search}, matchfile, soundcheck::{self, Found, Mode, Verdict}, util, youtubemusic};
 use aw_engine::{cpushare, sources::{shortcut, slimjson, soundcloud::{self as sc, ScTrack}}};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex, OnceLock},
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}, Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -71,6 +71,8 @@ fn cache_put(token: &str, hit: Hit) {
 const COPY_TTL: Duration = Duration::from_secs(30 * 86_400);
 const OTHER_TTL: Duration = Duration::from_secs(2 * 86_400);
 const NAME_TTL: Duration = Duration::from_secs(86_400);
+/// The Internet Archive did not answer: the track is compared again after this.
+const ARCHIVE_AGAIN: Duration = Duration::from_secs(3600);
 /// changes are collected this long before the file is written
 const SAVE_DELAY: Duration = Duration::from_secs(60);
 /// how long a "no match" answer is remembered
@@ -104,6 +106,7 @@ fn fallback_enabled() -> bool {
 /// one line for the start-up log
 pub fn describe() -> String {
     let from = if fallback_enabled() { "SoundCloud and Audius (AW_AUDIO_FALLBACK=off to disable)" } else { "SoundCloud only (Audius fallback is off)" };
+    let from = if archive::on() && soundcheck::mode() != Mode::Off { format!("{from}, then the Internet Archive (AW_ARCHIVE=off to disable)") } else { from.to_string() };
     let sound = match soundcheck::mode() {
         Mode::Off => "by name only (AW_SOUND_CHECK=off)",
         Mode::On => "compared with the official preview (AW_SOUND_CHECK=off to disable)",
@@ -272,7 +275,7 @@ fn comparison(token: &str, max: usize, hurried: bool) -> Option<Arc<Contest>> {
     });
     if named.is_err() { return None; }
     let token = token.to_string();
-    std::thread::Builder::new().name("aw-sound".to_string()).spawn(move || compare_sound(&run, &token)).ok()?;
+    std::thread::Builder::new().name("aw-sound".to_string()).spawn(move || compare_sound(run, &token)).ok()?;
     Some(contest)
 }
 
@@ -299,39 +302,73 @@ fn search_audius(contest: &Arc<Contest>, pairs: &Arc<Vec<(String, String)>>, ful
     }
 }
 
-fn compare_sound(run: &Running, token: &str) {
+/// The song in the Internet Archive. Ok(None): there is none. Err: it could not be asked, or not all of it was heard.
+fn in_archive(rules: &Arc<Rules>, pairs: &[(String, String)], full: &str, title: &str) -> Result<Option<Found>, String> {
+    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    struct Job;
+    impl Drop for Job { fn drop(&mut self) { JOBS.fetch_sub(1, Relaxed); } }
+    let before = JOBS.fetch_add(1, Relaxed);
+    let _job = Job;
+    if before >= ARCHIVE_JOBS { return Err("enough others are being looked for".to_string()); }
+    let Some((artist, song)) = pairs.first() else { return Ok(None) };
+    let found = ranked(&archive::search(artist, song)?, pairs, full, rules.len_ms, FROM_ARCHIVE);
+    let contest = Contest::new(soundcheck::hear, soundcheck::listeners(false), archive::TIME.max(soundcheck::budget()));
+    let search = contest.search();
+    search.offer(&found);
+    search.done();
+    contest.begin(rules.clone());
+    let o = contest.outcome();
+    if o.copy.is_none() && o.unsure { return Err("too much could not be heard".to_string()); }
+    if o.copy.is_none() { tracing::debug!("resolve: \"{title}\": none of {} files of the Internet Archive is a true copy", o.heard); }
+    Ok(o.copy)
+}
+
+fn compare_sound(run: Running, token: &str) {
     soundcheck::be_nice();
-    let contest = &run.1;
+    let contest = run.1.clone();
     let Ok(want) = wanted(token) else { return };
     let pairs = Arc::new(parse_pairs(&want.src, &want.title, &want.author));
     let full = norm(&format!("{} {}", want.title, want.author));
-    search_audius(contest, &pairs, &full, want.len_ms);
+    search_audius(&contest, &pairs, &full, want.len_ms);
+    let settle = |url: String, sound, at| cache_put(token, Hit { at, url, sound: Some(sound), cands: Vec::new() });
     let reference = match soundcheck::reference(&pairs, &full, want.len_ms) {
-        Ok(r) => r,
+        Ok(Some(r)) => r,
+        // without a match by name the track stays a miss
+        Ok(None) => { if let Ok(url) = contest.named() { settle(url, Verdict::NoPreview, SystemTime::now()); } return }
         // a network problem says nothing about the song: compare again next time
         Err(e) => { tracing::debug!("resolve: no preview to compare \"{}\" with: {e}", want.title); return }
     };
-    let (mut sound, mut url) = (Verdict::NoPreview, None);
-    if let Some(reference) = reference {
-        contest.begin(Rules { reference, len_ms: want.len_ms });
-        let o = contest.outcome();
-        if let Some(c) = o.copy {
-            let from = if c.lead_ms > 0 { format!(", the song begins at {:.1} s", c.lead_ms as f32 / 1000.0) } else { String::new() };
-            tracing::info!("resolve: \"{}\": true copy \"{}\" (difference {:.2}{from})", want.title, c.title, c.distance);
-            (sound, url) = (Verdict::TrueCopy, Some(c.url));
-        } else if o.unsure {
-            return;
-        } else {
-            tracing::info!("resolve: \"{}\": none of {} uploads is a true copy", want.title, o.heard);
-            sound = Verdict::NoTrueCopy;
-            if let Some(n) = o.near {
-                tracing::info!("resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, n.title, n.distance);
-                url = Some(n.url);
-            }
+    let rules = Arc::new(Rules { reference, len_ms: want.len_ms });
+    contest.begin(rules.clone());
+    let o = contest.outcome();
+    let copy = |c: Found| {
+        let from = if c.lead_ms > 0 { format!(", the song begins at {:.1} s", c.lead_ms as f32 / 1000.0) } else { String::new() };
+        let place = if c.url.starts_with(archive::FILES) { " in the Internet Archive" } else { "" };
+        tracing::info!("resolve: \"{}\": true copy \"{}\"{place} (difference {:.2}{from})", want.title, c.title, c.distance);
+        settle(c.url, Verdict::TrueCopy, SystemTime::now());
+    };
+    if let Some(c) = o.copy { return copy(c); }
+    let mut other = None;
+    if !o.unsure {
+        tracing::info!("resolve: \"{}\": none of {} uploads is a true copy", want.title, o.heard);
+        if let Some(n) = &o.near { tracing::info!("resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, n.title, n.distance); }
+        other = o.near.map(|n| n.url).or_else(|| contest.named().ok());
+    }
+    let settle_other = |at| if let Some(url) = &other { settle(url.clone(), Verdict::NoTrueCopy, at) };
+    if !archive::on() { return settle_other(SystemTime::now()); }
+    // Something to play is there: the player need not wait for the archive, the next time counts. Otherwise it waits.
+    let waits = soundcheck::mode() == Mode::Strict || contest.named().is_err() && other.is_none();
+    let run = if waits { Some(run) } else { settle_other(SystemTime::now()); drop(run); None };
+    match in_archive(&rules, &pairs, &full, &want.title) {
+        Ok(Some(c)) => copy(c),
+        Ok(None) => if waits { settle_other(SystemTime::now()) },
+        Err(e) => {
+            tracing::debug!("resolve: \"{}\": the Internet Archive: {e}", want.title);
+            // ask it again before long
+            settle_other(SystemTime::now() - (OTHER_TTL - ARCHIVE_AGAIN));
         }
     }
-    // without a match by name or by sound the track stays a miss
-    if let Some(url) = url.or_else(|| contest.named().ok()) { cache_put(token, Hit { at: SystemTime::now(), url, sound: Some(sound), cands: Vec::new() }); }
+    drop(run);
 }
 
 /// play time: the true copy if it is known or found in time, else the match by name
@@ -404,7 +441,7 @@ static FILE: OnceLock<PathBuf> = OnceLock::new();
 static SAVING: AtomicBool = AtomicBool::new(false);
 
 /// settings that change what is found
-fn file_settings() -> String { format!("sound={} audius={}", soundcheck::mode() != Mode::Off, fallback_enabled()) }
+fn file_settings() -> String { format!("sound={} audius={} archive={}", soundcheck::mode() != Mode::Off, fallback_enabled(), archive::on()) }
 
 /// Reads the matches of the last run and keeps the file up to date from now on. The text is for the start-up log.
 pub fn open_file() -> Result<String, String> {
@@ -665,7 +702,7 @@ fn clean_artist(a: &str) -> String {
 }
 
 fn norm(s: &str) -> String {
-    s.to_lowercase().chars().map(|c| if c.is_alphanumeric() || ('\u{0E00}'..='\u{0E4E}').contains(&c) && c != '\u{0E3F}' { c } else { ' ' }).collect::<String>()
+    s.to_lowercase().replace('&', " and ").chars().map(|c| if c.is_alphanumeric() || ('\u{0E00}'..='\u{0E4E}').contains(&c) && c != '\u{0E3F}' { c } else { ' ' }).collect::<String>()
         .split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -764,7 +801,30 @@ fn extra_words(title: &str, full: &str) -> usize {
 
 /// None = this is not the song. A candidate needs the song's name in its title, and then either the artist or
 /// (within a few seconds) the same length: the artist or the length alone says nothing about which song it is.
-fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<i32> {
+fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<i32> { rate(c, song, artist, full, len_ms, false) }
+
+/// the artist with a letter wrong or missing ("The Weekend")
+fn nearly_named(hay: &str, name: &str) -> bool {
+    let n = name.split(' ').count();
+    if name.chars().count() < 6 || unspaced(name) { return false; }
+    let words: Vec<&str> = hay.split(' ').collect();
+    words.windows(n).any(|w| {
+        let (a, b): (Vec<char>, Vec<char>) = (w.join(" ").chars().collect(), name.chars().collect());
+        if a.len().abs_diff(b.len()) > 1 { return false; }
+        let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let (ra, rb) = (&a[same..], &b[same..]);
+        // one letter more, less or another one
+        ra.get(1..).unwrap_or(&[]) == rb || ra == rb.get(1..).unwrap_or(&[]) || ra.get(1..) == rb.get(1..)
+    })
+}
+
+/// words of an upload that is much longer than the song and does not play it as it is
+const MIXES: [&str; 14] = ["mix", "dj", "mixtape", "medley", "megamix", "nonstop", "non stop", "set", "session", "concert", "podcast", "radio", "vs", "mixed"];
+/// longer than the song by this: something else is in it too
+const MUCH_LONGER_MS: u64 = 90_000;
+
+/// `by_ear`: is it worth hearing? The sound decides then, so the artist may be missing and more may be in the file.
+fn rate(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64, by_ear: bool) -> Option<i32> {
     let ct = norm(&c.title);
     let ca = norm(&c.author);
     let song_n = norm(song);
@@ -782,8 +842,17 @@ fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<
     let artist_ok = !art_n.is_empty()
         && (has_phrase(&ca, &art_n) || has_phrase(&ct, &art_n) || ca.replace(' ', "").contains(&art_n.replace(' ', "")));
     let diff = (len_ms > 0 && c.duration_ms > 0).then(|| len_ms.abs_diff(c.duration_ms));
-    if diff.is_some_and(|d| d > 90_000) { return None; }
-    if !artist_ok {
+    let longer = c.duration_ms > len_ms;
+    if diff.is_some_and(|d| d > MUCH_LONGER_MS) {
+        // the song comes first in it: what cannot be entered later is played from its start
+        let first = ct.find(&song_n).is_some_and(|i| i <= art_n.len() + 4) || ct.starts_with(&art_n);
+        if !by_ear || !longer || !first || !(artist_ok || nearly_named(&ct, &art_n)) || MIXES.iter().any(|w| has_phrase(&ct, w) && !has_phrase(full, w)) { return None; }
+        s -= 30;
+    }
+    if by_ear && !artist_ok {
+        if diff.is_some_and(|d| d > 6_000 && !longer) { return None; }
+        s -= 5;
+    } else if !artist_ok {
         let same_length = diff.is_some_and(|d| d <= if art_n.is_empty() { 5_000 } else { 3_000 });
         if !same_length || !(art_n.is_empty() || nameless_match(&c.title, &song_n, &art_n)) { return None; }
     }
@@ -800,7 +869,9 @@ fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> Option<
         s += if d <= 3_000 { 30 } else if d <= 8_000 { 20 } else if d <= 20_000 { 8 } else if d > 60_000 { -20 } else { 0 };
     }
     if c.preview_only { s -= 60; }
-    s -= 20 * extra_words(&c.title, full).min(3) as i32;
+    // in a much longer upload those are the names of the other songs
+    let much_longer = by_ear && diff.is_some_and(|d| d > MUCH_LONGER_MS);
+    s -= if much_longer { 0 } else { 20 * extra_words(&c.title, full).min(3) as i32 };
     Some(s)
 }
 
@@ -824,18 +895,24 @@ pub(super) fn same_song<'a>(cands: &'a [Cand], title: &str, author: &str) -> Opt
     })
 }
 
-/// uploads of each service that are compared by sound
-const FROM_SOUNDCLOUD: usize = 4;
+/// Uploads of each service that are compared by sound. Measured on 72 songs: the first true copy is among the first five.
+const FROM_SOUNDCLOUD: usize = 6;
 const FROM_AUDIUS: usize = 6;
+const FROM_ARCHIVE: usize = 8;
+/// and as many that are much longer than the song
+const MUCH_LONGER: usize = 2;
+/// songs looked for in the Internet Archive at once
+const ARCHIVE_JOBS: usize = 3;
 
 /// the `n` most likely uploads, also ones too doubtful to be played on their name alone
 fn ranked(cands: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64, n: usize) -> Vec<Cand> {
     let mut v: Vec<(i32, &Cand)> = cands.iter().filter(|c| !c.preview_only)
-        .filter_map(|c| pairs.iter().filter_map(|(a, s)| score(c, s, a, full, len_ms)).max().map(|s| (s, c)))
+        .filter_map(|c| pairs.iter().filter_map(|(a, s)| rate(c, s, a, full, len_ms, true)).max().map(|s| (s, c)))
         .filter(|(s, _)| *s > 0)
         .collect();
     v.sort_by_key(|(s, _)| -s);
-    v.into_iter().take(n).map(|(_, c)| c.clone()).collect()
+    let (long, usual): (Vec<_>, Vec<_>) = v.into_iter().map(|(_, c)| c.clone()).partition(|c| len_ms > 0 && c.duration_ms > len_ms + MUCH_LONGER_MS);
+    usual.into_iter().take(n).chain(long.into_iter().take(MUCH_LONGER)).collect()
 }
 
 // ------------------------------------------------------------------ Audius
@@ -901,8 +978,10 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64, near: &mut Vec<
                 let cands: Vec<Cand> = v.iter().map(from_sc).collect();
                 for c in ranked(&cands, &pairs, &full, len_ms, FROM_SOUNDCLOUD) { if !near.iter().any(|n| n.url == c.url) { near.push(c); } }
                 *near = ranked(near, &pairs, &full, len_ms, FROM_SOUNDCLOUD);
+                let named = best(&cands, &pairs, &full, len_ms, MIN_SC);
+                for t in v.iter().filter(|t| near.iter().chain(named.map(|n| n.1)).any(|c| c.url == t.permalink)) { sc::expect(t); }
                 tell(near);
-                if let Some((s, c)) = best(&cands, &pairs, &full, len_ms, MIN_SC) {
+                if let Some((s, c)) = named {
                     if s >= SURE { return Ok((c.url.clone(), true)); }
                     if found.as_ref().is_none_or(|(old, _)| s > *old) { found = Some((s, c.url.clone())); }
                 }

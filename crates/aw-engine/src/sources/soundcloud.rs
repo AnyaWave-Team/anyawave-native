@@ -4,6 +4,7 @@
 //! Playable streams: MP3 (progressive or HLS) and, since most tracks only offer it, AAC in fragmented MP4 over HLS.
 //! DRM streams (`*-encrypted-hls`) are never played.
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -188,8 +189,8 @@ fn endpoint_label(url: &str) -> String {
 fn api(a: &ureq::Agent, base: &str) -> Result<Value, String> { api_with(a, base, |t| serde_json::from_str(t).map_err(|e| format!("json: {e}"))) }
 
 /// every field that `parse_track` and `has_stream` read
-const TRACK_FIELDS: [&str; 17] = ["collection", "id", "title", "policy", "user", "username", "full_duration", "duration", "permalink_url", "artwork_url",
-    "media", "transcodings", "format", "protocol", "mime_type", "preset", "kind"];
+const TRACK_FIELDS: [&str; 19] = ["collection", "id", "title", "policy", "user", "username", "full_duration", "duration", "permalink_url", "artwork_url",
+    "media", "transcodings", "format", "protocol", "mime_type", "preset", "kind", "url", "track_authorization"];
 
 fn api_with(a: &ureq::Agent, base: &str, parse: impl Fn(&str) -> Result<Value, String>) -> Result<Value, String> {
     let label = endpoint_label(base);
@@ -218,6 +219,35 @@ pub struct ScTrack {
     pub permalink: String,
     pub artwork: Option<String>,
     pub preview_only: bool,
+    /// where its stream address is asked for, when a search brought it
+    door: Option<Door>,
+}
+
+/// What a search says about how to open an upload. With it the page of the upload need not be looked up: that is a
+/// request less for each, and SoundCloud counts those (HTTP 429 after a few hundred, for all songs from then on).
+#[derive(Clone, Debug)]
+struct Door { url: String, auth: String, kind: Kind }
+
+fn door_of(v: &Value) -> Option<Door> {
+    let (t, kind) = choose(v).ok()?;
+    Some(Door { url: t["url"].as_str()?.to_string(), auth: v["track_authorization"].as_str()?.to_string(), kind })
+}
+
+const DOOR_KEEP: Duration = Duration::from_secs(30 * 60);
+const DOORS_MAX: usize = 1500;
+static DOORS: Mutex<Option<HashMap<String, (Door, Instant)>>> = Mutex::new(None);
+
+/// This search result may be opened soon.
+pub fn expect(t: &ScTrack) {
+    let (Some(d), Ok(mut g)) = (&t.door, DOORS.lock()) else { return };
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= DOORS_MAX { m.retain(|_, (_, at)| at.elapsed() < DOOR_KEEP); }
+    if m.len() >= DOORS_MAX { m.clear(); }
+    m.insert(t.permalink.clone(), (d.clone(), Instant::now()));
+}
+
+fn door(permalink: &str) -> Option<Door> {
+    DOORS.lock().ok()?.as_ref()?.get(permalink).filter(|(_, at)| at.elapsed() < DOOR_KEEP).map(|(d, _)| d.clone())
 }
 
 fn parse_track(v: &Value) -> Option<ScTrack> {
@@ -232,6 +262,7 @@ fn parse_track(v: &Value) -> Option<ScTrack> {
         permalink: v["permalink_url"].as_str()?.to_string(),
         artwork: v["artwork_url"].as_str().map(|s| s.replace("-large.", "-t500x500.")),
         preview_only: v["policy"] == "SNIP",
+        door: door_of(v),
     })
 }
 
@@ -342,13 +373,25 @@ fn choose(v: &Value) -> Result<(Value, Kind), String> {
 
 /// Resolve a permalink to a playable media URL (done on the producer thread right before playback).
 pub fn stream_for_permalink(a: &ureq::Agent, permalink: &str) -> Result<Stream, String> {
-    let canon = canonical(a, permalink)?;
-    let v = api(a, &format!("https://api-v2.soundcloud.com/resolve?url={}", enc(&canon)))?;
-    let (t, kind) = choose(&v)?;
-    let tu = t["url"].as_str().ok_or("soundcloud: transcoding without url")?;
-    let auth = v["track_authorization"].as_str().unwrap_or("");
-    let j = api(a, &format!("{tu}?track_authorization={}", enc(auth)))?;
-    let u = j["url"].as_str().ok_or("soundcloud: no stream url")?.to_string();
+    let ask = |d: &Door| -> Result<String, String> {
+        let j = api(a, &format!("{}?track_authorization={}", d.url, enc(&d.auth)))?;
+        Ok(j["url"].as_str().ok_or("soundcloud: no stream url")?.to_string())
+    };
+    let known = door(permalink).and_then(|d| match ask(&d) {
+        Ok(u) => Some((u, d.kind)),
+        Err(e) => { tracing::debug!("{e}: looking the upload up again"); None }
+    });
+    let (u, kind) = match known {
+        Some(k) => k,
+        None => {
+            let canon = canonical(a, permalink)?;
+            let v = api(a, &format!("https://api-v2.soundcloud.com/resolve?url={}", enc(&canon)))?;
+            let (t, kind) = choose(&v)?;
+            let url = t["url"].as_str().ok_or("soundcloud: transcoding without url")?.to_string();
+            let d = Door { url, auth: v["track_authorization"].as_str().unwrap_or("").to_string(), kind };
+            (ask(&d)?, d.kind)
+        }
+    };
     let s = match kind {
         Kind::Progressive => Stream::Progressive(u),
         Kind::HlsMp3 => Stream::Hls { url: u, ext: "mp3" },

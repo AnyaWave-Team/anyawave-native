@@ -29,7 +29,7 @@
 //! Settings: AW_PLUGINS=youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic
 //!           ,radio,mixcloud (default: all thirteen; soundcloud is always on).
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
-//!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
+//!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off), AW_ARCHIVE=off (do not look in the Internet Archive)
 //!           AW_SOUND_CHECK=on (compare uploads with the official 30 s preview; off, or strict = never play another version)
 //!           AW_MATCH_FILE=aw-matches.json (matches found so far, reused after a restart; off = in memory only)
 //!           AW_PREFETCH=16 (searches at once when a playlist is loaded, to have its audio ready; 0 = off)
@@ -48,6 +48,7 @@ use std::{
 
 mod amazonmusic;
 mod applemusic;
+mod archive;
 mod audius;
 mod bandcamp;
 mod contest;
@@ -292,7 +293,7 @@ pub fn init() {
 /// time, its token is not. What any web address delivers can be different the next time: never shared.
 fn song_key(asked: &str, real: &str) -> Option<String> {
     let host = aw_engine::sources::soundcloud::host_of(real)?;
-    if aw_engine::sources::soundcloud::is_soundcloud(real) || host == "api.audius.co" { return Some(real.to_string()); }
+    if aw_engine::sources::soundcloud::is_soundcloud(real) || host == "api.audius.co" || real.starts_with(archive::FILES) { return Some(real.to_string()); }
     asked.starts_with(bandcamp::PREFIX).then(|| asked.to_string())
 }
 
@@ -406,6 +407,7 @@ mod tests {
         let sc = "https://soundcloud.com/a/b#aw-skip=4000";
         assert_eq!(song_key("aw-match:x", sc).as_deref(), Some(sc));
         assert_eq!(song_key(sc, sc).as_deref(), Some(sc));
+        assert!(song_key("aw-match:x", "https://archive.org/download/a/b.mp3").is_some());
         assert_eq!(song_key("aw-bandcamp:x", "https://t4.bcbits.com/stream/1?token=2").as_deref(), Some("aw-bandcamp:x"));
         // a preview that stands in for a song, a file on the web, a radio station
         assert_eq!(song_key("aw-match:x", "https://cdn-preview.dzcdn.net/p.mp3?hdnea=1"), None);

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, io::Write, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 /// Raise this when the matching gets better: what an older version found is then looked for again.
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 /// a file larger than this is not ours
 const MAX_BYTES: u64 = 64 << 20;
 
