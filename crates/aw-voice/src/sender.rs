@@ -5,6 +5,8 @@
 //! exactly that length and the sender waits that many ticks before the next pop, so a short shard can also carry
 //! 20 ms packets (untouched source Opus, the 20 ms end-of-track silence) with perfect timing.
 //!
+//! With AW_PACKET_MS=40 or 60 two or three packets that are ready go out as one (see pack.rs), and the next ticks are idle.
+//!
 //! Stall watchdog: if the producer delivers NO audio for AW_STALL_SECS seconds in a row while the player is
 //! playing (network hang, crashed decoder thread, ...), the track is ended with an error instead of leaving the
 //! player frozen forever. The client then gets TrackExceptionEvent + TrackEndEvent and can move on.
@@ -13,7 +15,7 @@
 //! Logging (see aw_engine::vlog): an empty buffer of 250 ms or more (audible stutter) always warns, with how long it lasted;
 //! with AW_LOG_VERBOSE every underrun, pause/resume, seek-drop, first packet of a track and the end of a track is logged,
 //! plus a stats line every AW_LOG_STATS_SECS seconds (packets sent, buffer fill, stutter ticks, position).
-use crate::{crypto::Transport, dave::DaveCtx, rtp::Rtp};
+use crate::{crypto::Transport, dave::DaveCtx, pack, rtp::Rtp};
 use aw_engine::player::OPUS_SILENCE;
 use aw_engine::producer::{Control, Packet};
 use aw_engine::scheduler::Tickable;
@@ -64,6 +66,9 @@ pub struct VoiceSender {
     closed: Arc<AtomicBool>,
     buf: Vec<u8>,
     enc: Vec<u8>,
+    joined: Vec<u8>,
+    at_once: usize,      // packets of 20 ms that may go out as one (AW_PACKET_MS)
+    first_tick: u64,     // number of the shard's tick at which this sender's first one is
     tick_ms: u32,        // shard tick: 20 (basic), 10 or 5
     stall_limit: u32,    // AW_STALL_SECS in ticks
     wait: u32,           // ticks still to skip because the last packet was longer than one tick
@@ -96,7 +101,7 @@ impl VoiceSender {
                events: UnboundedSender<VoiceEvent>, stats: Arc<FrameStats>, closed: Arc<AtomicBool>, tick_ms: u32) -> Self {
         let tick_ms = tick_ms.clamp(1, 20);
         Self { sock, transport, rtp, dave, slot, events, stats, closed,
-               buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
+               buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), joined: Vec::new(), at_once: (aw_engine::framemode::packet_ms() / 20) as usize, first_tick: 0, tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
                playing: false, silence_left: 0, stall: 0, enc_fail: 0,
                label: String::new(), ticks: 0,
                stat_ticks: aw_engine::vlog::stats_interval().map(|d| (d.as_millis() as u64 / tick_ms as u64).max(1)).unwrap_or(0),
@@ -126,11 +131,14 @@ impl VoiceSender {
             self.enc_fail = 0;
         }
         let _ = self.sock.send(&self.buf);
-        self.stats.sent.fetch_add(1, Relaxed);
+        // clients expect 50 frames a second, however many go out as one
+        self.stats.sent.fetch_add((samples / SAMPLES_20MS).max(1) as u64, Relaxed);
     }
 }
 
 impl Tickable for VoiceSender {
+    fn joined(&mut self, next_tick: u64) { self.first_tick = next_tick; }
+
     fn on_panic(&mut self) {
         self.closed.store(true, Relaxed);
         let _ = self.events.send(VoiceEvent::Closed { code: 4000, reason: "internal audio error, please reconnect".into() });
@@ -150,6 +158,7 @@ impl Tickable for VoiceSender {
         let limit = self.stall_limit;
         let mut stall = self.stall;
         let mut frame: Option<Packet> = None;
+        let mut more: [Option<Packet>; 2] = [None, None];   // what goes out together with `frame`
         let mut ended: Option<(Arc<Control>, Option<String>)> = None;
         let mut started = true;   // false = still waiting for the first packet of this track
         let mut underrun = false;
@@ -172,6 +181,17 @@ impl Tickable for VoiceSender {
                             break;
                         } // else: stale packet from before a seek -> drop
                         stale += 1;
+                    }
+                    // all senders of a shard send at the same tick (every third for 60 ms): one that is out of step
+                    // gets there with a shorter packet
+                    let phase = (self.first_tick + self.ticks - 1) % self.at_once as u64;
+                    if let Some(first) = frame.as_ref().filter(|_| self.at_once > 1) {
+                        let mut have = first.len as usize;
+                        for (i, slot) in more.iter_mut().enumerate().take(self.at_once - 1 - phase as usize) {
+                            if !a.cons.peek().is_ok_and(|p| pack::fits(first, have, i + 1, p)) { break; }
+                            *slot = a.cons.pop().ok();
+                            have += slot.as_ref().map_or(0, |p| p.len as usize);
+                        }
                     }
                     if frame.is_some() && !started { self.heard = Arc::downgrade(&a.ctl); }
                     if frame.is_none() {
@@ -234,7 +254,16 @@ impl Tickable for VoiceSender {
             self.silence_left = 0;
             let n = p.len as usize;
             let samples = if p.samples == 0 { SAMPLES_20MS } else { p.samples as u32 };   // 0 = packet from an old producer
-            self.send_opus(&p.data[..n], samples);
+            let samples = if let Some(second) = &more[0] {
+                let mut joined = std::mem::take(&mut self.joined);
+                let k = if let Some(third) = &more[1] { pack::join(&[&p, second, third], &mut joined); 3 } else { pack::join(&[&p, second], &mut joined); 2 };
+                self.send_opus(&joined, samples * k);
+                self.joined = joined;
+                samples * k
+            } else {
+                self.send_opus(&p.data[..n], samples);
+                samples
+            };
             self.wait = ticks_for(samples, self.tick_ms) - 1;
         } else {
             // track ended / paused / stopped: 5 silence frames so Discord does not interpolate on resume
@@ -345,6 +374,30 @@ mod tests {
         for _ in 0..10 { assert!(r.sender.tick(Instant::now())); got.extend(drain(&r.rx)); }
         assert_eq!(got.len(), 10);
         for w in got.windows(2) { assert_eq!(w[1].1 - w[0].1, 960); assert_eq!(w[1].0, w[0].0 + 1); }
+    }
+
+    #[test]
+    fn three_packets_go_out_as_one() {
+        let mut r = rig(20);
+        r.sender.at_once = 3;
+        for i in 0..8 {
+            // after 5 packets a seek: those of before and after it are not joined
+            let mut p = pkt(960);
+            if i >= 5 { p.epoch = 1; }
+            r.prod.push(p).ok().unwrap();
+        }
+        r.ctl.epoch.store(0, Relaxed);
+        let mut got: Vec<Vec<(u16, u32)>> = Vec::new();
+        for t in 0..12 {
+            if t == 5 { r.ctl.epoch.store(1, Relaxed); }
+            assert!(r.sender.tick(Instant::now()));
+            got.push(drain(&r.rx));
+        }
+        let times: Vec<(usize, u32)> = got.iter().enumerate().flat_map(|(t, d)| d.iter().map(move |x| (t, x.1))).collect();
+        // three, two, one to be in step again, two; the clock in the packets agrees with the tick they went out in
+        assert_eq!(times, [0, 3, 5, 6].map(|t| (t, 5000 + t as u32 * 960)));
+        assert_eq!(got.concat().iter().map(|x| x.0).collect::<Vec<_>>(), [100, 101, 102, 103]);
+        assert_eq!(r.stats.sent.load(Relaxed), 8, "frames of 20 ms");
     }
 
     #[test]

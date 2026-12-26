@@ -5,6 +5,10 @@
 //!   AW_FRAME_MS=5    ULTRA-LOW-LATENCY. One 5 ms packet every 5 ms (RTP timestamp +240 per packet). A lost packet
 //!                    costs only 5 ms of sound, but there are 200 packets a second, each with its own headers.
 //!
+//!   AW_PACKET_MS=20  (default) One packet every 20 ms. 40 or 60: two or three of the 20 ms packets go out as one. Same audio,
+//!                    but a third (60) of the datagrams, and those are most of the work once the audio is encoded: for a host
+//!                    with a tenth of a core and many rooms. A lost datagram then costs 60 ms of sound. Only in 20 ms mode.
+//!
 //! Extra knobs of the short modes. Each mode has its own: AW_10MS_... count in 10 ms mode, AW_5MS_... in 5 ms mode.
 //!   AW_10MS_BOOST, AW_5MS_BOOST
 //!       percent added to the Opus bitrate of the quality preset (0..100, default 15 and 40). Short frames carry more side
@@ -36,6 +40,8 @@ pub struct Settings {
     pub passthrough: bool,
     pub boost_pct: u32,
     pub lowdelay: bool,
+    /// 20, 40 or 60: how much audio goes into one datagram (more than 20 only in 20 ms mode)
+    pub packet_ms: u32,
     /// set when a value could not be understood and a default was used instead
     pub warning: Option<String>,
 }
@@ -76,7 +82,14 @@ pub fn parse(get: impl Fn(&str) -> Option<String>) -> Settings {
     };
     let passthrough = flag(get(&name("PASSTHROUGH")), false, &name("PASSTHROUGH"), &mut warn);
     let lowdelay = flag(get(&name("LOWDELAY")), lowdelay_default, &name("LOWDELAY"), &mut warn);
-    Settings { frame_ms, passthrough, boost_pct, lowdelay, warning: if warn.is_empty() { None } else { Some(warn.join("; ")) } }
+    let packet_ms = match get("AW_PACKET_MS").as_deref().map(|s| s.trim().trim_end_matches("ms")) {
+        None | Some("" | "20") => 20,
+        Some("40") if frame_ms == 20 => 40,
+        Some("60") if frame_ms == 20 => 60,
+        Some("40" | "60") => { warn.push("AW_PACKET_MS works with AW_FRAME_MS=20 only".into()); 20 }
+        Some(s) => { warn.push(format!("AW_PACKET_MS='{s}' is not 20, 40 or 60, using 20")); 20 }
+    };
+    Settings { frame_ms, passthrough, boost_pct, lowdelay, packet_ms, warning: if warn.is_empty() { None } else { Some(warn.join("; ")) } }
 }
 
 pub fn settings() -> &'static Settings {
@@ -86,6 +99,8 @@ pub fn settings() -> &'static Settings {
 
 /// 20, 10 or 5
 pub fn frame_ms() -> u32 { settings().frame_ms }
+/// 20, 40 or 60: how much audio the voice sender puts into one datagram
+pub fn packet_ms() -> u32 { settings().packet_ms }
 /// 10 or 5 ms: packets shorter than the ones Discord documents
 pub fn is_short() -> bool { frame_ms() < 20 }
 /// samples per channel in one encoded packet at 48 kHz: 960, 480 or 240
@@ -109,6 +124,8 @@ fn describe_settings(s: &Settings) -> (bool, String) {
                 if s.passthrough { "on: untouched source packets stay 20 ms".to_string() } else { format!("off: every packet is {ms} ms") },
                 if s.lowdelay { "on" } else { "off" },
                 if ms == 5 { ", 200 packets/s per player: experimental, Discord documents 20 ms" } else { "" })
+    } else if s.packet_ms > 20 {
+        format!("20 ms basic mode, {} packets at a time (AW_PACKET_MS={}): fewer datagrams, less CPU", s.packet_ms / 20, s.packet_ms)
     } else {
         "20 ms basic mode (Discord's documented format)".to_string()
     };
@@ -150,6 +167,17 @@ mod tests {
         let s = with(&[("AW_FRAME_MS", "5"), ("AW_5MS_BOOST", "-1")]);
         assert_eq!(s.boost_pct, 40);
         assert!(s.warning.unwrap().contains("AW_5MS_BOOST"));
+    }
+
+    #[test]
+    fn packets_can_go_out_together_in_20ms_mode_only() {
+        assert_eq!(with(&[]).packet_ms, 20);
+        for (v, want) in [("20", 20), ("40", 40), (" 60ms ", 60)] { let s = with(&[("AW_PACKET_MS", v)]); assert_eq!((s.packet_ms, s.warning), (want, None)); }
+        assert!(describe_settings(&with(&[("AW_PACKET_MS", "60")])).1.contains("3 packets at a time"));
+        for vars in [vec![("AW_PACKET_MS", "80")], vec![("AW_PACKET_MS", "60"), ("AW_FRAME_MS", "10")]] {
+            let s = with(&vars);
+            assert!(s.packet_ms == 20 && s.warning.unwrap().contains("AW_PACKET_MS"));
+        }
     }
 
     #[test]

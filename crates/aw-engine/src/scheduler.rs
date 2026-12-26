@@ -24,6 +24,9 @@ pub fn tick_period() -> Duration { Duration::from_millis(crate::framemode::frame
 pub trait Tickable: Send {
     /// Return false to be removed from the shard.
     fn tick(&mut self, now: Instant) -> bool;
+    /// It is on a shard now, whose next tick has this number. Players that do something every few ticks only can do it at
+    /// the same tick as the others: the shard then has work in one go and idle ticks in between.
+    fn joined(&mut self, _next_tick: u64) {}
     /// `tick` panicked: the shard drops this player (only this one) right after calling this.
     fn on_panic(&mut self) {}
 }
@@ -79,6 +82,7 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
         let rt = set_realtime_priority();
         tracing::debug!("shard {nm}: started, tick {} ms, spin {} us, catch-up {catchup} ticks, realtime priority {}", period_ms, spin.as_micros(), if rt { "granted" } else { "not granted (needs CAP_SYS_NICE, fine)" });
         let mut players: Vec<Box<dyn Tickable>> = Vec::new();
+        let mut ticks = 0u64;
         let mut next = Instant::now() + period;
         let stat_every = crate::vlog::stats_interval();
         let mut win = Window::new();
@@ -87,7 +91,8 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
             // no players: sleep until one arrives instead of ticking (and spinning) for nothing
             if players.is_empty() {
                 match rx.recv_timeout(IDLE_WAIT) {
-                    Ok(p) => {
+                    Ok(mut p) => {
+                        p.joined(ticks);
                         players.push(p);
                         tracing::debug!("shard {nm}: player added, {} on this shard", players.len());
                         next = Instant::now() + period;
@@ -97,7 +102,7 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
-            while let Ok(p) = rx.try_recv() { players.push(p); tracing::debug!("shard {nm}: player added, {} on this shard", players.len()); }
+            while let Ok(mut p) = rx.try_recv() { p.joined(ticks); players.push(p); tracing::debug!("shard {nm}: player added, {} on this shard", players.len()); }
             let now = Instant::now();
             if now + spin < next { std::thread::sleep(next - now - spin); }
             if !spin.is_zero() { while Instant::now() < next { std::hint::spin_loop(); } }
@@ -105,6 +110,7 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
             let late = t.saturating_duration_since(next);
             let before = players.len();
             players.retain_mut(|p| tick_guarded(p, t));
+            ticks += 1;
             if players.len() != before { tracing::debug!("shard {nm}: {} player(s) removed (ended, closed or crashed), {} left", before - players.len(), players.len()); }
             let work = t.elapsed();
             win.add(late, work, players.len());
