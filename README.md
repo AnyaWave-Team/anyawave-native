@@ -157,7 +157,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 - YouTube Music เปิดลิงก์เพลง อัลบั้ม playlist ศิลปิน (เพลงยอดนิยม) และวิทยุ (`list=RDAMVM...`) ค้นหาด้วย `ytmsearch:` ถ้าลิงก์เป็น MV จะใช้ความยาวของตัวเพลงตอนหาเสียง
 - YouTube, YouTube Music และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
 - `spsearch:` ของ Spotify ต้องตั้ง `AW_SPOTIFY_CLIENT_ID` และ `AW_SPOTIFY_CLIENT_SECRET` ส่วนเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
-- ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่เสียงใกล้ที่สุด ถ้าไม่มีก็เล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
+- ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่เสียงใกล้ที่สุด ถ้าไม่มีก็เล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) ถ้าหาไฟล์แท้ไม่ทันใน 1.7 วินาที จะเล่นตัวที่ดีที่สุดที่เจอไปก่อน แล้วหาต่อเบื้องหลังไว้ใช้ครั้งหน้า และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
 
 ### Git: ใช้งานพื้นฐาน
 
@@ -309,7 +309,7 @@ Configure your Lavalink client like this:
 - YouTube Music opens songs, albums, playlists, artists (their top songs) and radios (`list=RDAMVM...`), and searches with `ytmsearch:`. For a music video the length of its song is used to find the audio.
 - YouTube, YouTube Music and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
 - Spotify `spsearch:` needs `AW_SPOTIFY_CLIENT_ID` and `AW_SPOTIFY_CLIENT_SECRET`; playlists/albums return about the first 50 tracks.
-- When neither SoundCloud nor Audius has a true copy, the upload that sounds closest plays, then the closest name, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), and preview-only results play 30 seconds.
+- When neither SoundCloud nor Audius has a true copy, the upload that sounds closest plays, then the closest name, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), when no true copy turns up within 1.7 seconds the best so far plays and the search goes on for the next time, and preview-only results play 30 seconds.
 
 ### Git: the basics
 

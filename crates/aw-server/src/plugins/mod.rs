@@ -50,6 +50,7 @@ mod amazonmusic;
 mod applemusic;
 mod audius;
 mod bandcamp;
+mod contest;
 mod deezer;
 mod health;
 mod joox;

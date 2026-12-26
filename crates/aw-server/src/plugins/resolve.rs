@@ -1,19 +1,20 @@
 //! Finds a playable audio source for a metadata-only track (title, artist, length), at the moment it is played.
 //! By name: SoundCloud (several search phrasings) -> Audius (free, full tracks; can be turned off).
 //! By sound (soundcheck.rs, AW_SOUND_CHECK): names cannot tell a cover from the song, so the best candidates of both are
-//! compared with the official preview, and a true copy replaces the match by name. That runs on a thread of its own; the
-//! player waits a few seconds for it at most, and it starts early for a loaded track and for the next one of a playlist.
+//! compared with the official preview, and a true copy replaces the match by name. That runs on threads of its own, all
+//! searches and all uploads at once (contest.rs); the player waits less than two seconds for it, and it starts early for a
+//! loaded track and for the next one of a playlist.
 //! Runs on the producer thread (blocking). A match is reused, also after a restart (matchfile.rs), until it is old or cannot be
 //! opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
-use super::{matchfile, soundcheck::{self, Mode, Verdict}, util, youtubemusic};
-use aw_engine::{cpushare, sources::{slimjson, soundcloud::{self as sc, ScTrack}, SKIP_MARK}};
+use super::{contest::{Contest, Patience, Rules, Search}, matchfile, soundcheck::{self, Mode, Verdict}, util, youtubemusic};
+use aw_engine::{cpushare, sources::{shortcut, slimjson, soundcloud::{self as sc, ScTrack}}};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Condvar, Mutex, OnceLock},
+    sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -148,15 +149,15 @@ pub fn resolve_play_url(u: &str) -> Option<Result<String, String>> {
 }
 
 fn resolve_core(u: &str) -> Option<Result<String, String>> {
-    Some(by_name(u.strip_prefix(PREFIX)?, &mut Vec::new()))
+    Some(by_name(u.strip_prefix(PREFIX)?, &|_| {}))
 }
 
-/// The match by name. `cands` gets the uploads worth comparing by sound.
-fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
+/// The match by name. `tell` gets the uploads worth comparing by sound, as soon as each search has its answer.
+fn by_name(rest: &str, tell: &dyn Fn(&[Cand])) -> Result<String, String> {
     let key = key_of(rest);
     if let Ok(g) = CACHE.lock() {
         if let Some(h) = g.as_ref().and_then(|m| m.get(&key)).filter(|h| h.fresh()) {
-            cands.clone_from(&h.cands);
+            tell(&h.cands);
             return Ok(h.url.clone());
         }
     }
@@ -165,12 +166,13 @@ fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
             if t.elapsed() < MISS_TTL { return Err(msg.clone()); }
         }
     }
-    let r = decode_and_find(rest, cands);
+    let mut cands = Vec::new();
+    let r = decode_and_find(rest, &mut cands, tell);
     match &r {
         // a stand-in found while SoundCloud was not answering: look again next time
         Ok((_, false)) => {}
         Ok((url, true)) => {
-            let keep = if soundcheck::mode() == Mode::Off { Vec::new() } else { cands.clone() };
+            let keep = if soundcheck::mode() == Mode::Off { Vec::new() } else { cands };
             cache_put(rest, Hit { at: SystemTime::now(), url: url.clone(), sound: None, cands: keep });
         }
         Err((msg, cacheable)) => {
@@ -188,48 +190,51 @@ fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
 }
 
 // ------------------------------------------------------------------ matching by sound
-/// longest wait for the comparison when a track is played; after that the match by name plays and the comparison
-/// finishes for the next time
-const SOUND_WAIT: Duration = Duration::from_secs(7);
+/// How long a player waits for the comparison. After that the best so far plays, and the comparison finishes for the next
+/// time. Opening the audio takes another moment, and somebody has asked for a song and hears nothing.
+const PATIENCE: Patience = Patience { for_the_best: Duration::from_millis(1300), for_a_copy: Duration::from_millis(1700), at_all: Duration::from_secs(7) };
 /// strict mode would rather wait than play another version
-const SOUND_WAIT_STRICT: Duration = Duration::from_secs(12);
-/// On a small host the comparison takes a minute or so: the match by name plays, and only the next track is compared.
-fn sound_wait() -> Duration {
-    match (soundcheck::mode(), cpushare::small()) {
-        (Mode::Strict, _) => SOUND_WAIT_STRICT,
-        (_, true) => Duration::ZERO,
-        _ => SOUND_WAIT,
-    }
+const PATIENCE_STRICT: Duration = Duration::from_secs(12);
+fn patience() -> Patience {
+    let all = |d| Patience { for_the_best: d, for_a_copy: d, at_all: d };
+    if soundcheck::mode() == Mode::Strict { all(PATIENCE_STRICT) } else { PATIENCE }
 }
+/// On a small host the comparison takes a minute or so: the match by name plays, and only the next track is compared.
+fn compares_at_once() -> bool { !cpushare::small() || soundcheck::mode() == Mode::Strict }
 /// comparisons at once, and how many of them may be for tracks nobody waits for
 const SOUND_JOBS: usize = 4;
 const SOUND_JOBS_AHEAD: usize = 1;
+/// with more than this many comparisons running each gets fewer listeners
+const FEW_JOBS: usize = 2;
 /// the next track of a playlist is compared this long after the one before it was opened, when that one has its audio
 const NEXT_DELAY: Duration = Duration::from_secs(8);
 
 /// what is being compared, by key
-static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static FINISHED: Condvar = Condvar::new();
+static RUNNING: Mutex<Option<HashMap<String, Arc<Contest>>>> = Mutex::new(None);
 /// playlist order: hash of a track -> the token after it
 static FOLLOWS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 
 /// takes the track out of RUNNING and wakes who waits, also when the comparison panics
-struct Running(String);
+struct Running(String, Arc<Contest>);
 
 impl Running {
-    /// None: it is being compared already, or enough others are
-    fn start(token: &str, max: usize) -> Option<Self> {
+    /// None: enough others are being compared. The flag says whether this one is already.
+    fn start(token: &str, max: usize, hurried: bool) -> Option<(Result<Self, Arc<Contest>>, bool)> {
         let mut g = RUNNING.lock().ok()?;
-        let set = g.get_or_insert_with(HashSet::new);
-        let key = key_of(token);
-        (set.len() < max && set.insert(key.clone())).then(|| Self(key))
+        let m = g.get_or_insert_with(HashMap::new);
+        let (key, few) = (key_of(token), m.len() <= FEW_JOBS);
+        if let Some(c) = m.get(&key) { return Some((Err(c.clone()), few)); }
+        if m.len() >= max { return None; }
+        let c = Contest::new(soundcheck::hear, soundcheck::listeners(hurried && few), soundcheck::budget());
+        m.insert(key.clone(), c.clone());
+        Some((Ok(Self(key, c)), few))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(m) = RUNNING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { m.remove(&self.0); }
-        FINISHED.notify_all();
+        self.1.publish();
     }
 }
 
@@ -243,119 +248,119 @@ fn missed(token: &str) -> bool {
     MISSES.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(&key_of(token)).is_some_and(|(t, _)| t.elapsed() < MISS_TTL)))
 }
 
-/// Starts the comparison for `token` on its own thread. The uploads found by name are sent to the returned channel.
-fn start_comparison(token: &str, max: usize) -> Option<mpsc::Sender<Vec<Cand>>> {
-    let run = Running::start(token, max)?;
-    let (tx, rx) = mpsc::channel();
+/// The comparison for `token`, a new one or the one that is running. None: no room for another one.
+/// `hurried`: a player waits for it.
+fn comparison(token: &str, max: usize, hurried: bool) -> Option<Arc<Contest>> {
+    let run = match Running::start(token, max, hurried)? {
+        (Ok(run), _) => run,
+        (Err(running), few) => {
+            if hurried { running.hurry(soundcheck::listeners(few)); }
+            return Some(running);
+        }
+    };
+    let contest = run.1.clone();
+    let (search, by, asked) = (contest.search(), contest.clone(), token.to_string());
+    let named = std::thread::Builder::new().name("aw-search".to_string()).spawn(move || {
+        if !hurried { soundcheck::be_nice(); }
+        // whoever waits for the name must get an answer, also after a panic
+        struct Answer(Arc<Contest>, Option<Result<String, String>>);
+        impl Drop for Answer { fn drop(&mut self) { self.0.set_named(self.1.take().unwrap_or_else(|| Err("resolve: the search ended early".to_string()))); } }
+        let mut answer = Answer(by, None);
+        answer.1 = Some(by_name(&asked, &|cands| search.offer(cands)));
+        drop(answer);
+        search.done();
+    });
+    if named.is_err() { return None; }
     let token = token.to_string();
-    std::thread::Builder::new().name("aw-sound".to_string()).spawn(move || compare_sound(run, &token, rx)).ok()?;
-    Some(tx)
+    std::thread::Builder::new().name("aw-sound".to_string()).spawn(move || compare_sound(&run, &token)).ok()?;
+    Some(contest)
 }
 
-fn compare_sound(_run: Running, token: &str, named: mpsc::Receiver<Vec<Cand>>) {
-    soundcheck::be_nice();
-    let Ok(want) = wanted(token) else { return };
-    let pairs = parse_pairs(&want.src, &want.title, &want.author);
-    let full = norm(&format!("{} {}", want.title, want.author));
-    let list = |cands: &[Cand], n| ranked(cands, &pairs, &full, want.len_ms, n);
-    let (reference, audius) = std::thread::scope(|s| {
-        let audius = s.spawn(|| {
-            cpushare::set_background();
-            let mut found: Vec<Cand> = Vec::new();
-            if !fallback_enabled() { return Ok(found); }
-            // artist and song, then the song alone: many uploads leave the artist out
-            for q in queries(&pairs).iter().take(2) {
-                for c in audius_search(q)? { if !found.iter().any(|f| f.url == c.url) { found.push(c); } }
+/// Audius: artist and song, then the song alone (many uploads leave the artist out), both at the same time.
+fn search_audius(contest: &Arc<Contest>, pairs: &Arc<Vec<(String, String)>>, full: &str, len_ms: u64) {
+    if !fallback_enabled() { return; }
+    let found: Arc<Mutex<Vec<Cand>>> = Arc::default();
+    let searches: Vec<(String, Search)> = queries(pairs).into_iter().take(2).map(|q| (q, contest.search())).collect();
+    for (q, search) in searches {
+        let (found, pairs, full) = (found.clone(), pairs.clone(), full.to_string());
+        let _ = std::thread::Builder::new().name("aw-audius".to_string()).spawn(move || {
+            soundcheck::be_nice();
+            match audius_search(&q) {
+                Ok(v) => {
+                    let mut all = found.lock().unwrap_or_else(|p| p.into_inner());
+                    for c in v { if !all.iter().any(|f| f.url == c.url) { all.push(c); } }
+                    search.offer(&ranked(&all, &pairs, &full, len_ms, FROM_AUDIUS));
+                    drop(all);
+                    search.done();
+                }
+                Err(e) => tracing::debug!("resolve: audius search failed: {e}"),
             }
-            Ok(list(&found, FROM_AUDIUS))
         });
-        (soundcheck::reference(&pairs, &full, want.len_ms), audius.join().unwrap_or_else(|_| Err("audius: the search ended early".to_string())))
-    });
-    let reference = match reference {
+    }
+}
+
+fn compare_sound(run: &Running, token: &str) {
+    soundcheck::be_nice();
+    let contest = &run.1;
+    let Ok(want) = wanted(token) else { return };
+    let pairs = Arc::new(parse_pairs(&want.src, &want.title, &want.author));
+    let full = norm(&format!("{} {}", want.title, want.author));
+    search_audius(contest, &pairs, &full, want.len_ms);
+    let reference = match soundcheck::reference(&pairs, &full, want.len_ms) {
         Ok(r) => r,
         // a network problem says nothing about the song: compare again next time
         Err(e) => { tracing::debug!("resolve: no preview to compare \"{}\" with: {e}", want.title); return }
     };
-    let (mut sound, mut url, mut heard) = (Verdict::NoPreview, None, 0);
-    let mut near: Option<(f32, String)> = None;
-    if let Some(r) = reference {
-        // the search by name may still be running: hear what is there first, it often settles the matter
-        let mut unsure = audius.is_err();
-        let mut first = audius.unwrap_or_default();
-        let mut rest = named.try_recv().ok();
-        if let Some(c) = rest.as_mut() { first.append(c); }
-        for round in 0..2 {
-            let cands = if round == 0 { std::mem::take(&mut first) } else if rest.is_none() { named.recv().unwrap_or_default() } else { break };
-            heard += cands.len();
-            match soundcheck::pick(&r, &cands, want.len_ms) {
-                None => unsure = true,
-                Some(h) => {
-                    if let Some((c, m, lead)) = h.copy {
-                        let from = if lead > 0 { format!(", the song begins at {:.1} s", lead as f32 / 1000.0) } else { String::new() };
-                        tracing::info!("resolve: \"{}\": true copy \"{}\" (difference {:.2}{from})", want.title, c.title, m.distance);
-                        url = Some(if lead > 0 { format!("{}{SKIP_MARK}{lead}", c.url) } else { c.url.clone() });
-                        break;
-                    }
-                    if let Some((cost, c, m)) = h.near.filter(|(cost, ..)| near.as_ref().is_none_or(|(old, _)| cost < old)) {
-                        tracing::info!("resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, c.title, m.distance);
-                        near = Some((cost, c.url.clone()));
-                    }
-                }
+    let (mut sound, mut url) = (Verdict::NoPreview, None);
+    if let Some(reference) = reference {
+        contest.begin(Rules { reference, len_ms: want.len_ms });
+        let o = contest.outcome();
+        if let Some(c) = o.copy {
+            let from = if c.lead_ms > 0 { format!(", the song begins at {:.1} s", c.lead_ms as f32 / 1000.0) } else { String::new() };
+            tracing::info!("resolve: \"{}\": true copy \"{}\" (difference {:.2}{from})", want.title, c.title, c.distance);
+            (sound, url) = (Verdict::TrueCopy, Some(c.url));
+        } else if o.unsure {
+            return;
+        } else {
+            tracing::info!("resolve: \"{}\": none of {} uploads is a true copy", want.title, o.heard);
+            sound = Verdict::NoTrueCopy;
+            if let Some(n) = o.near {
+                tracing::info!("resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, n.title, n.distance);
+                url = Some(n.url);
             }
         }
-        if url.is_none() && unsure { return; }
-        sound = if url.is_some() { Verdict::TrueCopy } else { Verdict::NoTrueCopy };
     }
-    let url = url.or(near.map(|(_, u)| u)).or_else(|| {
-        let _ = named.recv();       // the sender is gone once the match by name is in the cache
-        CACHE.lock().ok().and_then(|g| Some(g.as_ref()?.get(&key_of(token))?.url.clone()))
-    });
-    if sound == Verdict::NoTrueCopy { tracing::info!("resolve: \"{}\": none of {heard} uploads is a true copy", want.title); }
     // without a match by name or by sound the track stays a miss
-    if let Some(url) = url { cache_put(token, Hit { at: SystemTime::now(), url, sound: Some(sound), cands: Vec::new() }); }
+    if let Some(url) = url.or_else(|| contest.named().ok()) { cache_put(token, Hit { at: SystemTime::now(), url, sound: Some(sound), cands: Vec::new() }); }
 }
 
 /// play time: the true copy if it is known or found in time, else the match by name
 fn by_sound(token: &str) -> Result<String, String> {
     prepare_next(token);
-    let answer = |url: String, v: Option<Verdict>| {
-        if soundcheck::mode() == Mode::Strict && v == Some(Verdict::NoTrueCopy) { Err("resolve: only other versions of this song were found (AW_SOUND_CHECK=strict)".to_string()) } else { Ok(url) }
-    };
-    if let Some((url, v)) = verdict(token) { return answer(url, Some(v)); }
-    if missed(token) { return by_name(token, &mut Vec::new()); }
     let t0 = Instant::now();
-    // no room for a comparison, or another player asked for the same track: then only the search by name is ours
-    let named = search_aside(token, if sound_wait().is_zero() { None } else { start_comparison(token, SOUND_JOBS) }.unwrap_or_else(|| mpsc::channel().0), false);
-    let wait = sound_wait();
-    if let Ok(g) = RUNNING.lock() {
-        let key = key_of(token);
-        let _ = FINISHED.wait_timeout_while(g, wait.saturating_sub(t0.elapsed()), |r| r.as_ref().is_some_and(|s| s.contains(&key)));
+    let strict = soundcheck::mode() == Mode::Strict;
+    let answer = |url: String, v: Verdict| {
+        if strict && v == Verdict::NoTrueCopy { Err("resolve: only other versions of this song were found (AW_SOUND_CHECK=strict)".to_string()) } else { Ok(url) }
+    };
+    if let Some((url, v)) = verdict(token) { return answer(url, v); }
+    if missed(token) || !compares_at_once() { return by_name(token, &|_| {}); }
+    // no room for a comparison: then by name
+    let Some(contest) = comparison(token, SOUND_JOBS, true) else { return by_name(token, &|_| {}) };
+    if let Some(f) = contest.best_in_time(t0, patience()).filter(|f| f.copy || !strict) {
+        tracing::info!("resolve: \"{}\" plays after {:.1} s, the comparison goes on for the next time", f.title, t0.elapsed().as_secs_f32());
+        return Ok(f.url);
     }
     match verdict(token) {
-        Some((url, v)) => answer(url, Some(v)),
-        None => named.recv().unwrap_or_else(|_| Err("resolve: the search ended early".to_string())),
+        Some((url, v)) => answer(url, v),
+        None => contest.named(),
     }
-}
-
-/// The search by name on its own thread, for the comparison and for the player. `ahead`: no player waits.
-fn search_aside(token: &str, found: mpsc::Sender<Vec<Cand>>, ahead: bool) -> mpsc::Receiver<Result<String, String>> {
-    let (tx, rx) = mpsc::channel();
-    let token = token.to_string();
-    let _ = std::thread::Builder::new().name("aw-search".to_string()).spawn(move || {
-        if ahead { soundcheck::be_nice(); }
-        let mut cands = Vec::new();
-        let r = by_name(&token, &mut cands);
-        let _ = found.send(cands);
-        let _ = tx.send(r);
-    });
-    rx
 }
 
 /// Compare this play URL in the background, so that playing it needs no wait. Never blocks.
 pub fn prepare(url: &str) {
     let Some(token) = url.find(PREFIX).map(|i| url[i + PREFIX.len()..].to_string()) else { return };
     if soundcheck::mode() == Mode::Off || !looks_ahead() || missed(&token) || verdict(&token).is_some() { return; }
-    if let Some(tx) = start_comparison(&token, SOUND_JOBS_AHEAD) { search_aside(&token, tx, true); }
+    comparison(&token, SOUND_JOBS_AHEAD, false);
 }
 
 fn hash_of(token: &str) -> u64 {
@@ -540,9 +545,9 @@ fn wanted(token: &str) -> Result<Want, String> {
 }
 
 /// Both ways the flag says whether the answer may be remembered: not when a network problem had a part in it.
-fn decode_and_find(token: &str, near: &mut Vec<Cand>) -> Result<(String, bool), (String, bool)> {
+fn decode_and_find(token: &str, near: &mut Vec<Cand>, tell: &dyn Fn(&[Cand])) -> Result<(String, bool), (String, bool)> {
     let w = wanted(token).map_err(|e| (e, false))?;
-    find_audio(&w.src, &w.title, &w.author, w.len_ms, near)
+    find_audio(&w.src, &w.title, &w.author, w.len_ms, near, tell)
 }
 
 // ------------------------------------------------------------------ title cleaning
@@ -554,7 +559,7 @@ fn is_noise(group: &str) -> bool {
     let g = norm(group);
     NOISE.iter().any(|n| has_word(&g, n)) || g.split(' ').any(|w| w.starts_with("official"))
 }
-const BAD: [&str; 67] = ["versao", "free dl", "free download", "reroll", "reggae", "festival mix", "club mix", "jersey", "rebuild", "remake", "refix", "rmx", "flip", "mash", "restructured", "ballad", "orchestra", "orchestral", "chipmunk", "chipmunks",
+const BAD: [&str; 68] = ["remixed", "versao", "free dl", "free download", "reroll", "reggae", "festival mix", "club mix", "jersey", "rebuild", "remake", "refix", "rmx", "flip", "mash", "restructured", "ballad", "orchestra", "orchestral", "chipmunk", "chipmunks",
     "16d", "slow", "earrape", "parody", "acapella", "acappella", "koplo", "dubstep", "drill", "รีมิกซ์", "แดนซ์", "สายย่อ", "3ช่า", "บรรเลง",
     "inst", "インスト", "hard mix", "pop punk", "remix", "rework", "edit", "mashup", "blend", "bootleg", "hardstyle", "amapiano", "techno", "salsa", "afro house",
     "cover", "karaoke", "instrumental", "sped up", "speed up", "slowed", "nightcore", "8d", "8bit", "reverb", "bass boosted", "live",
@@ -834,31 +839,52 @@ fn ranked(cands: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64, n
 }
 
 // ------------------------------------------------------------------ Audius
-/// Audius full-length tracks. Skips anything gated, hidden or deleted. Never panics, errors are text.
+/// The comparison and the search by name ask the same, often at the same moment: Audius gets the question once a minute.
 fn audius_search(q: &str) -> Result<Vec<Cand>, String> {
+    type Answer = Arc<Mutex<Option<Vec<Cand>>>>;
+    static ASKED: Mutex<Vec<(String, Instant, Answer)>> = Mutex::new(Vec::new());
+    let answer = {
+        let mut g = ASKED.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(60));
+        match g.iter().find(|(k, ..)| k == q) {
+            Some((_, _, a)) => a.clone(),
+            None => { let a = Answer::default(); g.push((q.to_string(), Instant::now(), a.clone())); a }
+        }
+    };
+    let mut g = answer.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(v) = &*g { return Ok(v.clone()); }
+    let v = ask_audius(q)?;
+    *g = Some(v.clone());
+    Ok(v)
+}
+
+/// Audius full-length tracks. Skips anything gated, hidden or deleted. Never panics, errors are text.
+fn ask_audius(q: &str) -> Result<Vec<Cand>, String> {
     let a = sc::agent();
     let url = format!("{AUDIUS_API}/tracks/search?query={}&limit=15&app_name={AUDIUS_APP}", sc::enc(q));
     let v = slimjson::parse(&util::get(&a, &url, &[])?, &["data", "id", "is_streamable", "is_stream_gated", "access", "stream", "is_delete", "is_unlisted",
-        "title", "user", "name", "duration"])?;
+        "title", "user", "name", "duration", "url"])?;
     let mut out = Vec::new();
     for t in v["data"].as_array().into_iter().flatten() {
         let Some(id) = t["id"].as_str() else { continue };
         if t["is_streamable"] == false || t["is_stream_gated"] == true || t["access"]["stream"] == false { continue; }
         if t["is_delete"] == true || t["is_unlisted"] == true { continue; }
+        let url = format!("{AUDIUS_API}/tracks/{id}/stream?app_name={AUDIUS_APP}");
+        if let Some(direct) = t["stream"]["url"].as_str() { shortcut::hint(&url, direct); }
         out.push(Cand {
             title: t["title"].as_str().unwrap_or("").to_string(),
             author: t["user"]["name"].as_str().unwrap_or("").to_string(),
             duration_ms: t["duration"].as_u64().unwrap_or(0) * 1000,
             preview_only: false,
-            url: format!("{AUDIUS_API}/tracks/{id}/stream?app_name={AUDIUS_APP}"),
+            url,
         });
     }
     Ok(out)
 }
 
 // ------------------------------------------------------------------ the search itself
-/// `near` gets the SoundCloud uploads that are worth comparing by sound.
-fn find_audio(src: &str, title: &str, author: &str, len_ms: u64, near: &mut Vec<Cand>) -> Result<(String, bool), (String, bool)> {
+/// `near` and `tell` get the SoundCloud uploads that are worth comparing by sound, the likeliest first.
+fn find_audio(src: &str, title: &str, author: &str, len_ms: u64, near: &mut Vec<Cand>, tell: &dyn Fn(&[Cand])) -> Result<(String, bool), (String, bool)> {
     let pairs = parse_pairs(src, title, author);
     if pairs.is_empty() { return Err(("resolve: nothing to search for".to_string(), false)); }
     let full = norm(&format!("{title} {author}"));
@@ -873,7 +899,9 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64, near: &mut Vec<
         match sc::search_streamable(q, SEARCH_RESULTS) {
             Ok(v) => {
                 let cands: Vec<Cand> = v.iter().map(from_sc).collect();
-                if near.len() < FROM_SOUNDCLOUD { near.extend(ranked(&cands, &pairs, &full, len_ms, FROM_SOUNDCLOUD - near.len())); }
+                for c in ranked(&cands, &pairs, &full, len_ms, FROM_SOUNDCLOUD) { if !near.iter().any(|n| n.url == c.url) { near.push(c); } }
+                *near = ranked(near, &pairs, &full, len_ms, FROM_SOUNDCLOUD);
+                tell(near);
                 if let Some((s, c)) = best(&cands, &pairs, &full, len_ms, MIN_SC) {
                     if s >= SURE { return Ok((c.url.clone(), true)); }
                     if found.as_ref().is_none_or(|(old, _)| s > *old) { found = Some((s, c.url.clone())); }
@@ -911,6 +939,36 @@ fn find_audio(src: &str, title: &str, author: &str, len_ms: u64, near: &mut Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+
+    /// How long a player waits for its audio, with the real services. One line per song: title, artist, length in ms.
+    /// AW_LATENCY_SONGS=songs.tsv cargo test --release -p aw-server play_latency -- --ignored --nocapture
+    #[test]
+    #[ignore = "uses the network"]
+    fn play_latency() {
+        if std::env::var_os("AW_LATENCY_LOG").is_some() { let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).with_ansi(false).try_init(); }
+        let _ = sc::search_streamable("warm up", 1);
+        let list = std::fs::read_to_string(std::env::var("AW_LATENCY_SONGS").expect("AW_LATENCY_SONGS")).unwrap();
+        let mut took = Vec::new();
+        for l in list.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = l.split('\t').collect();
+            let url = play_url("deezer", f[0], f[1], f[2].parse().unwrap());
+            let t = Instant::now();
+            let r = resolve_play_url(&url).unwrap();
+            let found = t.elapsed().as_secs_f32();
+            // as the player does: open it and read the first second or so
+            let opened = r.as_ref().map_err(String::clone).and_then(|u| aw_engine::sources::open_url(u)).and_then(|(mut s, _)| s.read_exact(&mut [0u8; 16 * 1024]).map_err(|e| e.to_string()));
+            let s = t.elapsed().as_secs_f32();
+            if opened.is_ok() { took.push(s); }
+            println!("PLAY {s:5.2} s  found {found:.2}  {:?}  {} - {}  {}", verdict(&url[PREFIX.len()..]).map(|v| v.1), f[1], f[0], r.unwrap_or_else(|e| e));
+            // longer than the comparison: what it finds after the answer counts for the next time
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        took.sort_by(f32::total_cmp);
+        let at = |p: usize| took[(took.len() - 1) * p / 100];
+        println!("TOTAL {} songs: median {:.2} s, 90 % {:.2} s, slowest {:.2} s, over 2 s: {}, over 3 s: {}", took.len(), at(50), at(90), at(100),
+            took.iter().filter(|t| **t > 2.0).count(), took.iter().filter(|t| **t > 3.0).count());
+    }
 
     #[test]
     fn youtube_title_is_cleaned_and_both_orders_are_tried() {
@@ -1042,11 +1100,15 @@ mod tests {
 
     #[test]
     fn a_track_is_compared_once_at_a_time() {
-        let a = Running::start("run-test", usize::MAX).unwrap();
-        assert!(Running::start("run-test", usize::MAX).is_none());
-        assert!(Running::start("run-test-2", 1).is_none(), "no room");
+        let start = |token, max| Running::start(token, max, false).map(|(r, _)| r);
+        let Some(Ok(a)) = start("run-test", usize::MAX) else { panic!("the first") };
+        let Some(Err(same)) = start("run-test", 1) else { panic!("it is being compared") };
+        assert!(Arc::ptr_eq(&a.1, &same));
+        assert!(start("run-test-2", 1).is_none(), "no room");
         drop(a);
-        assert!(Running::start("run-test", usize::MAX).is_some());
+        let long = Duration::from_secs(9);
+        assert!(same.best_in_time(Instant::now(), Patience { for_the_best: long, for_a_copy: long, at_all: long }).is_none(), "who waits is told that it is over");
+        assert!(matches!(start("run-test", usize::MAX), Some(Ok(_))));
     }
 
     #[test]

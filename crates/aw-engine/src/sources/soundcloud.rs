@@ -315,6 +315,7 @@ pub fn resolve(url: &str) -> Result<Resolved, String> {
     }
 }
 
+#[derive(Clone)]
 pub enum Stream { Progressive(String), Hls { url: String, ext: &'static str } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -348,11 +349,30 @@ pub fn stream_for_permalink(a: &ureq::Agent, permalink: &str) -> Result<Stream, 
     let auth = v["track_authorization"].as_str().unwrap_or("");
     let j = api(a, &format!("{tu}?track_authorization={}", enc(auth)))?;
     let u = j["url"].as_str().ok_or("soundcloud: no stream url")?.to_string();
-    Ok(match kind {
+    let s = match kind {
         Kind::Progressive => Stream::Progressive(u),
         Kind::HlsMp3 => Stream::Hls { url: u, ext: "mp3" },
         Kind::HlsAac => Stream::Hls { url: u, ext: "aac" },
-    })
+    };
+    if let Ok(mut g) = RECENT.lock() {
+        g.retain(|(p, _, t)| t.elapsed() < STREAM_KEEP && p != permalink);
+        if g.len() >= STREAMS_MAX { g.remove(0); }
+        g.push((permalink.to_string(), s.clone(), Instant::now()));
+    }
+    Ok(s)
+}
+
+/// stream addresses are signed for a while; asking for one takes two requests
+const STREAM_KEEP: Duration = Duration::from_secs(120);
+const STREAMS_MAX: usize = 60;
+static RECENT: Mutex<Vec<(String, Stream, Instant)>> = Mutex::new(Vec::new());
+
+/// The stream address of an upload that was asked for in the last two minutes. It is given once: when it does not work
+/// any more the next caller asks again.
+pub(super) fn recent_stream(permalink: &str) -> Option<Stream> {
+    let mut g = RECENT.lock().ok()?;
+    let i = g.iter().position(|(p, _, t)| p == permalink && t.elapsed() < STREAM_KEEP)?;
+    Some(g.remove(i).1)
 }
 
 /// Step-by-step check of one link. Never returns secrets (client_id is reported by length only).

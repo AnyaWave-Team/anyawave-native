@@ -6,6 +6,7 @@ pub mod fmp4;
 pub mod hls;
 pub mod http;
 pub mod net;
+pub mod shortcut;
 pub mod slimjson;
 pub mod soundcloud;
 
@@ -55,6 +56,9 @@ pub const LIVE_MARK: &str = "#aw-live";
 /// the milliseconds to leave out: `<url>#aw-skip=41000`. For the player the track begins there.
 pub const SKIP_MARK: &str = "#aw-skip=";
 
+/// its stream addresses redirect twice (see shortcut.rs)
+const AUDIUS_HOST: &str = "api.audius.co";
+
 fn split_skip(u: &str) -> (&str, u64) {
     u.rsplit_once(SKIP_MARK).and_then(|(base, ms)| Some((base, ms.parse().ok()?))).unwrap_or((u, 0))
 }
@@ -92,17 +96,25 @@ fn open_plain(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String>
         return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base)));
     }
     // Audius answers in 1 to 2 s or, now and then, not at all: ask again soon (the reader resumes where it stopped)
-    let audius = soundcloud::host_of(u).is_some_and(|h| h == "api.audius.co");
+    let audius = soundcloud::host_of(u).is_some_and(|h| h == AUDIUS_HOST);
     let agent = soundcloud::agent_waiting(if audius { 6 } else { 20 });
     if soundcloud::is_soundcloud(u) {
-        match soundcloud::stream_for_permalink(&agent, u)? {
-            Stream::Progressive(url) => Ok((Box::new(http::HttpSource::open(agent, &url)?), Some("mp3".into()))),
-            // ext is "mp3" for MP3-over-HLS and "aac" for AAC-over-HLS (hls.rs turns the fMP4 fragments into ADTS)
-            Stream::Hls { url, ext } => Ok((Box::new(ReadOnlySource::new(hls::HlsReader::open(agent, &url)?)), Some(ext.into()))),
+        // the address may be known from a moment ago (the upload was compared with the song, now it is played)
+        if let Some(s) = soundcloud::recent_stream(u) {
+            if let Ok(o) = open_stream(agent.clone(), s) { return Ok(o); }
         }
+        open_stream(agent.clone(), soundcloud::stream_for_permalink(&agent, u)?)
     } else {
         Ok((Box::new(http::HttpSource::open(agent, u)?), ext_of_url(u)))
     }
+}
+
+fn open_stream(agent: ureq::Agent, s: Stream) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
+    Ok(match s {
+        Stream::Progressive(url) => (Box::new(http::HttpSource::open(agent, &url)?), Some("mp3".into())),
+        // ext is "mp3" for MP3-over-HLS and "aac" for AAC-over-HLS (hls.rs turns the fMP4 fragments into ADTS)
+        Stream::Hls { url, ext } => (Box::new(ReadOnlySource::new(hls::HlsReader::open(agent, &url)?)), Some(ext.into())),
+    })
 }
 
 #[cfg(test)]

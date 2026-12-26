@@ -226,7 +226,7 @@ impl Printer {
     }
 }
 
-/// Decodes `url` and hands the growing print to `more` about every five seconds of audio; it stops when `more` says
+/// Decodes `url` and hands the growing print to `more` about every three seconds of audio; it stops when `more` says
 /// false, after `max_s` of audio, or at `deadline` (an error, because the answer would be about half a song).
 fn listen(url: &str, every: usize, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print) -> bool) -> Result<Print, String> {
     let (src, ext) = open_url(url)?;
@@ -249,7 +249,7 @@ fn listen(url: &str, every: usize, max_s: f64, deadline: Instant, mut more: impl
         crate::cpushare::pace();
         let s = pr.out.seconds();
         if s >= max_s { break; }
-        if s - asked >= 5.0 {
+        if s - asked >= 3.0 {
             asked = s;
             if !more(&pr.out) { break; }
         }
@@ -313,9 +313,10 @@ fn band_levels(p: &Print, from_s: f64, len_s: f64) -> [f32; 4] {
     sum
 }
 
-fn matched(r: &Print, c: &Print, distance: f32, at: usize) -> Match {
-    let at_s = at as f64 * HOP as f64 / RATE;
-    let (a, b) = (band_levels(r, 0.0, r.seconds()), band_levels(c, at_s, r.seconds()));
+/// `prints`: how many of the preview's were compared
+fn matched(r: &Print, prints: usize, c: &Print, distance: f32, at: usize) -> Match {
+    let (at_s, len_s) = (at as f64 * HOP as f64 / RATE, prints as f64 * HOP as f64 / RATE);
+    let (a, b) = (band_levels(r, 0.0, len_s), band_levels(c, at_s, len_s));
     let db = |i: usize| (10.0 * ((b[i] / b[1]) / (a[i] / a[1])).log10()).clamp(-99.0, 99.0);
     Match { distance, at_s: at_s as f32, bass_db: db(0), presence_db: db(2), treble_db: db(3) }
 }
@@ -323,6 +324,13 @@ fn matched(r: &Print, c: &Print, distance: f32, at: usize) -> Match {
 /// prints of the start of the preview (8 s) that must show up by `give_up_s`, and how well
 const START_PRINTS: usize = 8 * 86;
 const START_DISTANCE: f32 = 0.38;
+
+/// The first 12 s of the preview are enough for an upload that is very close there: that is a quarter less to read, and
+/// on a slow server the difference between in time and too late. Measured on 255 uploads: 31 were that close, and none of
+/// them turned out to be another recording. One upload was close at first (0.12) and went on differently.
+const EARLY_PRINTS: usize = 12 * 86;
+/// this part of `Limits::clear`
+const EARLY_PART: f32 = 0.8;
 
 /// How far to read an upload. Reading it all costs a download and a second of CPU time.
 pub struct Limits<'a> {
@@ -338,26 +346,55 @@ pub struct Limits<'a> {
 
 /// Looks for the preview in the audio of `url`. Blocking.
 pub fn compare(r: &Print, url: &str, lim: &Limits) -> Result<Match, String> {
-    let clear = lim.clear;
-    let (mut best, mut next): (Option<(f32, usize)>, usize) = (None, 0);
-    let mut started = false;
-    let (whole, start) = (Combs::new(&r.bits), Combs::new(&r.bits[..START_PRINTS.min(r.bits.len())]));
-    let mut look = |c: &Print| {
-        if lim.stop.load(Relaxed) { return false; }
-        if !started && c.seconds() >= lim.give_up_s {
-            started = slide(&start, c, 0).is_some_and(|(d, _)| d < START_DISTANCE);
-            if !started { return false; }
+    let mut looking = Looking::new(r);
+    let c = listen(url, EVERY, lim.max_s, lim.deadline, |c| looking.look(c, lim))?;
+    looking.look(&c, lim);
+    looking.found(&c).ok_or_else(|| "the preview is not in it".into())
+}
+
+/// The best place so far of the preview's first prints in an upload that is still being read.
+struct Place { combs: Combs, best: Option<(f32, usize)>, next: usize }
+
+impl Place {
+    fn new(r: &Print, prints: usize) -> Self { Self { combs: Combs::new(&r.bits[..prints.min(r.bits.len())]), best: None, next: 0 } }
+
+    /// tries the starts that have become possible
+    fn slide(&mut self, c: &Print) {
+        if let Some((d, o)) = slide(&self.combs, c, self.next) {
+            self.next = c.len() - self.combs.len + 1;
+            if self.best.is_none_or(|(b, _)| d < b) { self.best = Some((d, o)); }
         }
-        if let Some((d, o)) = slide(&whole, c, next) {
-            next = c.len() - r.bits.len() + 1;
-            if best.is_none_or(|(b, _)| d < b) { best = Some((d, o)); }
+    }
+
+    /// At least this close? Near the end of what was read it may still get better with the next bits: not yet.
+    fn within(&self, limit: f32) -> bool { self.best.is_some_and(|(d, o)| d < limit && self.next >= o + 90) }
+}
+
+struct Looking<'a> { r: &'a Print, whole: Place, start: Place, early: Place, started: bool, is_early: bool }
+
+impl<'a> Looking<'a> {
+    fn new(r: &'a Print) -> Self {
+        Self { r, whole: Place::new(r, usize::MAX), start: Place::new(r, START_PRINTS), early: Place::new(r, EARLY_PRINTS), started: false, is_early: false }
+    }
+
+    /// true: read on
+    fn look(&mut self, c: &Print, lim: &Limits) -> bool {
+        if self.is_early || lim.stop.load(Relaxed) { return false; }
+        if !self.started && c.seconds() >= lim.give_up_s {
+            self.start.slide(c);
+            self.started = self.start.best.is_some_and(|(d, _)| d < START_DISTANCE);
+            if !self.started { return false; }
         }
-        // a clear match near the end of what was read may still get better with the next bits
-        best.is_none_or(|(d, o)| d >= clear || next < o + 90)
-    };
-    let c = listen(url, EVERY, lim.max_s, lim.deadline, &mut look)?;
-    look(&c);
-    best.map(|(d, o)| matched(r, &c, d, o)).ok_or_else(|| "the preview is not in it".into())
+        self.early.slide(c);
+        self.whole.slide(c);
+        self.is_early = !self.whole.within(lim.clear) && self.early.within(lim.clear * EARLY_PART);
+        !self.is_early && !self.whole.within(lim.clear)
+    }
+
+    fn found(&self, c: &Print) -> Option<Match> {
+        let p = if self.is_early { &self.early } else { &self.whole };
+        p.best.map(|(d, o)| matched(self.r, p.combs.len, c, d, o))
+    }
 }
 
 #[cfg(test)]
@@ -387,7 +424,7 @@ mod tests {
     fn against(preview: &Print, upload: &[f32], rate: u32) -> Match {
         let c = print(upload, rate, EVERY);
         let (d, at) = slide(&Combs::new(&preview.bits), &c, 0).unwrap();
-        matched(preview, &c, d, at)
+        matched(preview, preview.bits.len(), &c, d, at)
     }
 
     #[test]
@@ -401,6 +438,32 @@ mod tests {
         assert!(m.distance < 0.15 && (m.at_s - 20.0).abs() < 0.1, "another sample rate: {m:?}");
         assert!(against(&preview, &tune(8, 60.0, 44_100, 1.0, 0.5), 44_100).distance > 0.35, "another song");
         assert!(against(&preview, &tune(7, 60.0, 44_100, 1.06, 0.5), 44_100).distance > 0.25, "a semitone higher");
+    }
+
+    #[test]
+    fn a_very_close_upload_need_not_be_read_to_the_end_of_the_preview() {
+        let song = tune(7, 60.0, 44_100, 1.0, 0.5);
+        let preview = print(&song[44_100 * 15..44_100 * 45], 44_100, 1);
+        let stop = AtomicBool::new(false);
+        let lim = Limits { clear: 0.10, max_s: 60.0, give_up_s: f64::MAX, deadline: Instant::now(), stop: &stop };
+        // seconds of audio until the answer is there, and the answer
+        let read = |upload: &[f32]| {
+            let mut l = Looking::new(&preview);
+            let mut p = Printer::new(44_100, EVERY);
+            for (i, b) in upload.chunks(44_100).enumerate() {
+                p.push(b, 1);
+                if !l.look(&p.out, &lim) { return (i + 1, l.found(&p.out)); }
+            }
+            (99, l.found(&p.out))
+        };
+        let (s, m) = read(&song);
+        let m = m.unwrap();
+        assert!((28..=31).contains(&s) && m.distance < 0.08 && (m.at_s - 15.0).abs() < 0.1 && m.bass_db.abs() < 1.0, "{s} s: {m:?}");
+        // the same start, then another song: the first 12 s alone would do, a start of 11 s does not
+        let other = tune(8, 60.0, 44_100, 1.0, 0.5);
+        let (s, m) = read(&[&song[..44_100 * 24], &other[..44_100 * 36]].concat());
+        assert!(s == 99 && m.unwrap().distance > 0.25, "{s} s: {m:?}");
+        assert_eq!(read(&other).0, 99);
     }
 
     #[test]

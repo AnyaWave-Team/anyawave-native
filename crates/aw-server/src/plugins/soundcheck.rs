@@ -10,12 +10,9 @@
 //!
 //! Measured on 36 well-known songs: true copies differ from the preview in 3 to 16 % of the bits, covers and
 //! instrumentals of the same song in 23 % and more, unrelated audio in 46 % and more.
-use super::{resolve::{best, Cand, AUDIUS_API}, util};
-use aw_engine::{cpushare, sources::soundcloud as sc, soundprint::{self, Limits, Match, Print}};
-use std::{
-    sync::{atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}, Mutex, OnceLock},
-    time::{Duration, Instant},
-};
+use super::{contest::Rules, resolve::{best, Cand, AUDIUS_API}, util};
+use aw_engine::{cpushare, sources::{soundcloud as sc, SKIP_MARK}, soundprint::{self, Limits, Match, Print}};
+use std::{sync::{atomic::AtomicBool, OnceLock}, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode { Off, On, Strict }
@@ -56,6 +53,11 @@ const BUDGET: Duration = Duration::from_secs(12);
 const BUDGET_SMALL: Duration = Duration::from_secs(150);
 /// candidates heard at once
 const LISTENERS: usize = 4;
+/// The same while a player waits. Nearly all of the time is spent waiting for servers, so more at once is faster.
+const LISTENERS_HURRIED: usize = 10;
+
+pub fn budget() -> Duration { if cpushare::small() { BUDGET_SMALL } else { BUDGET } }
+pub fn listeners(hurried: bool) -> usize { if cpushare::small() { 1 } else if hurried { LISTENERS_HURRIED } else { LISTENERS } }
 /// time to fetch and read the preview
 fn preview_time() -> Duration { Duration::from_secs(if cpushare::small() { 60 } else { 8 }) }
 
@@ -83,6 +85,11 @@ pub struct Reference {
     print: Print,
     /// latest usual start of the preview in the song, if there is one
     starts_by: Option<f64>,
+}
+
+#[cfg(test)]
+impl Reference {
+    pub fn nothing() -> Self { Self { print: Print::default(), starts_by: None } }
 }
 
 fn preview_of(found: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64) -> Option<String> {
@@ -154,13 +161,20 @@ fn lead_ms(m: &Match, longer_ms: i64, deezer: bool, seekable: bool) -> Option<u6
 /// begins in a longer one, and a part of the song is not the song.
 fn length_may_do(longer_ms: i64, deezer: bool) -> bool { longer_ms >= -NEAR_SHORTER_MS && (deezer || longer_ms <= NEAR_LONGER_MS) }
 
-/// what listening to the candidates gave
-#[derive(Default)]
-pub struct Heard<'a> {
-    /// the best true copy, and how many ms to leave out at its start
-    pub copy: Option<(&'a Cand, Match, u64)>,
-    /// the upload that sounds most like the song otherwise; the number is lower for a better one
-    pub near: Option<(f32, &'a Cand, Match)>,
+/// an upload that is the song, or close to it
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// lower is better
+    pub cost: f32,
+    pub distance: f32,
+    /// what to play; says how much to leave out at the start
+    pub url: String,
+    pub title: String,
+    pub lead_ms: u64,
+    /// a true copy, not just the closest thing
+    pub copy: bool,
+    /// no other upload can be noticeably better
+    pub clear: bool,
 }
 
 /// lower is better: closeness first, then balance, then a length like the wanted one
@@ -168,47 +182,27 @@ fn cost(m: &Match, off_ms: u64) -> f32 {
     m.distance + (m.bass_db.abs() + m.presence_db.abs() + m.treble_db.abs()) / 100.0 + (off_ms.min(30_000) as f32 / 1000.0) / 100.0
 }
 
-/// Listens to `cands`. None: there is no true copy, but too many could not be heard to be sure.
-pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Heard<'a>> {
-    let (next, stop, failed) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicUsize::new(0));
-    let good: Mutex<Vec<(f32, &Cand, Match, u64)>> = Mutex::new(Vec::new());
-    let near: Mutex<Vec<(f32, &Cand, Match)>> = Mutex::new(Vec::new());
-    let (budget, listeners) = if cpushare::small() { (BUDGET_SMALL, 1) } else { (BUDGET, LISTENERS) };
-    let deadline = Instant::now() + budget;
-    std::thread::scope(|s| for _ in 0..listeners.min(cands.len()) {
-        s.spawn(|| { cpushare::set_background(); while let Some(c) = cands.get(next.fetch_add(1, Relaxed)) {
-            if stop.load(Relaxed) { return; }
-            let longer = if len_ms > 0 && c.duration_ms > 0 { c.duration_ms as i64 - len_ms as i64 } else { 0 };
-            if !length_may_do(longer, r.starts_by.is_some()) { continue; }
-            let off = longer.unsigned_abs();
-            // a longer upload may have a longer start
-            let late = off as f64 / 1000.0;
-            let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
-            match soundprint::compare(&r.print, &c.url, &Limits { clear: CLEAR, max_s, give_up_s, deadline, stop: &stop }) {
-                Ok(m) => {
-                    tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
-                    let lead = if true_copy(&m) { lead_ms(&m, longer, r.starts_by.is_some(), c.url.starts_with(AUDIUS_API)) } else { None };
-                    let Some(lead) = lead else {
-                        // a long start would be heard before the song
-                        if m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB && (-NEAR_SHORTER_MS..=NEAR_LONGER_MS).contains(&longer) {
-                            if let Ok(mut g) = near.lock() { g.push((cost(&m, off), c, m)); }
-                        }
-                        continue;
-                    };
-                    if m.distance <= CLEAR && off <= 3_000 { stop.store(true, Relaxed); }
-                    if let Ok(mut g) = good.lock() { g.push((cost(&m, off), c, m, lead)); }
-                }
-                Err(e) => {
-                    tracing::debug!("resolve: \"{}\" could not be compared: {e}", c.title);
-                    if !stop.load(Relaxed) { failed.fetch_add(1, Relaxed); }
-                }
-            }
-        } });
-    });
-    let copy = good.into_inner().unwrap_or_default().into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c, m, lead)| (c, m, lead));
-    if copy.is_none() && failed.into_inner() * 2 > cands.len() { return None; }
-    let near = near.into_inner().unwrap_or_default().into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
-    Some(Heard { copy, near })
+/// Listens to one upload. Ok(None): it is not the song.
+pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
+    let (r, len_ms) = (&rules.reference, rules.len_ms);
+    let longer = if len_ms > 0 && c.duration_ms > 0 { c.duration_ms as i64 - len_ms as i64 } else { 0 };
+    let deezer = r.starts_by.is_some();
+    if !length_may_do(longer, deezer) { return Ok(None); }
+    let off = longer.unsigned_abs();
+    // a longer upload may have a longer start
+    let late = off as f64 / 1000.0;
+    let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
+    let m = soundprint::compare(&r.print, &c.url, &Limits { clear: CLEAR, max_s, give_up_s, deadline, stop })?;
+    tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
+    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear });
+    let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, c.url.starts_with(AUDIUS_API)) } else { None };
+    Ok(match lead {
+        Some(0) => found(c.url.clone(), 0, true, m.distance <= CLEAR && off <= 3_000),
+        Some(l) => found(format!("{}{SKIP_MARK}{l}", c.url), l, true, m.distance <= CLEAR && off <= 3_000),
+        // a long start would be heard before the song
+        None if m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB && (-NEAR_SHORTER_MS..=NEAR_LONGER_MS).contains(&longer) => found(c.url.clone(), 0, false, false),
+        None => None,
+    })
 }
 
 #[cfg(test)]

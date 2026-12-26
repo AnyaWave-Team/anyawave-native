@@ -7,9 +7,10 @@
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
+use super::{shortcut, soundcloud, AUDIUS_HOST};
 
 /// most bytes taken from the connection at once (a TLS record is never longer)
 const CHUNK: usize = 16 * 1024;
@@ -30,7 +31,15 @@ fn wait_retry(fails: &mut usize, tx: &Feed) -> bool {
     true
 }
 
+/// The body from byte `pos` on, by the shorter way if one is known.
 fn fetch(agent: &ureq::Agent, url: &str, pos: u64) -> io::Result<Body> {
+    if let Some(short) = shortcut::find(url) {
+        match fetch_at(agent, &short, pos) { Ok(b) => return Ok(b), Err(_) => shortcut::drop_it(url) }
+    }
+    fetch_at(agent, url, pos)
+}
+
+fn fetch_at(agent: &ureq::Agent, url: &str, pos: u64) -> io::Result<Body> {
     let r = agent.get(url).set("Range", &format!("bytes={pos}-")).call()
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     if pos > 0 && r.status() != 206 { return Err(io::Error::new(io::ErrorKind::Other, "range not honoured")); }
@@ -203,6 +212,46 @@ fn first_request(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, Strin
     }
 }
 
+/// a shorter way that has not answered by then is not worth waiting for alone
+const SHORT_WAIT: Duration = Duration::from_millis(500);
+
+/// The first request by the shorter way if one is known. When that is slow or fails the usual way is tried beside it,
+/// and who answers first is taken.
+fn open_soonest(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, String> {
+    let Some(short) = shortcut::find(url) else { return first_request(agent, url) };
+    let (tx, rx) = mpsc::channel();
+    let ask = |to: String, usual: bool| {
+        let (agent, tx) = (agent.clone(), tx.clone());
+        std::thread::Builder::new().name("aw-open".into()).stack_size(512 * 1024).spawn(move || {
+            let r = if usual { first_request(&agent, &to) } else {
+                match agent.get(&to).set("Range", "bytes=0-").call() {
+                    Ok(r) if r.status() == 206 => Ok(r),
+                    // the usual servers all honour the range
+                    Ok(r) => Err(format!("http: status {} instead of 206", r.status())),
+                    Err(e) => Err(format!("http: {e}")),
+                }
+            };
+            let _ = tx.send((usual, r));
+        }).map_err(|e| format!("http: cannot start a thread: {e}"))
+    };
+    ask(short, false)?;
+    let early = rx.recv_timeout(SHORT_WAIT);
+    if let Ok((_, Ok(r))) = early { return Ok(r); }
+    if early.is_ok() { shortcut::drop_it(url); }
+    ask(url.to_string(), true)?;
+    drop(tx);
+    let mut why = "http: the request ended early".to_string();
+    // ends when both have answered
+    for (usual, r) in std::iter::from_fn(|| rx.recv().ok()) {
+        match r {
+            Ok(r) => return Ok(r),
+            Err(e) if usual => why = e,
+            Err(_) => shortcut::drop_it(url),
+        }
+    }
+    Err(why)
+}
+
 pub struct HttpSource {
     agent: ureq::Agent,
     url: String,
@@ -221,7 +270,8 @@ fn empty_id3(head: &[u8]) -> bool { head.len() == 10 && head.starts_with(b"ID3")
 
 impl HttpSource {
     pub fn open(agent: ureq::Agent, url: &str) -> Result<Self, String> {
-        let resp = first_request(&agent, url)?;
+        let resp = open_soonest(&agent, url)?;
+        if soundcloud::host_of(url).is_some_and(|h| h == AUDIUS_HOST) { shortcut::learn(url, resp.get_url()); }
         let (len, seekable) = if resp.status() == 206 {
             // Content-Range: bytes 0-9/100
             let total = resp.header("Content-Range").and_then(|h| h.rsplit('/').next()).and_then(|t| t.trim().parse::<u64>().ok());
@@ -506,6 +556,50 @@ mod live_tests {
         assert_eq!(s.seek(SeekFrom::Start(2)).unwrap(), 2);
         assert_eq!(all(&mut s), b"CDEFGH");
         for file in [&b"ID3\x04\0\0\0\0\0\x01ABCDEFGH"[..], b"\xff\xfb\x92\x64ABCDEFGHIJ", b"short"] { assert_eq!(all(&mut open(&[file, b"0123456789"].concat())), [file, b"0123456789"].concat()); }
+    }
+
+    /// a server that answers every request after `wait_ms` with `status`, and how often it was asked
+    fn answering(body: &'static [u8], status: &'static str, wait_ms: u64) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x.mp3", l.local_addr().unwrap().port());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
+            count.fetch_add(1, Relaxed);
+            std::thread::spawn(move || {
+                let _ = s.read(&mut [0u8; 4096]);
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                let _ = s.write_all(&[format!("HTTP/1.1 {status}\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() - 1, body.len(), body.len()).as_bytes(), body].concat());
+            });
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn a_file_is_opened_by_the_shorter_way_and_by_the_usual_one_when_that_is_slow_or_broken() {
+        const OK: &str = "206 Partial Content";
+        let read = |url: &str| { let mut v = Vec::new(); HttpSource::open(soundcloud::agent(), url).unwrap().read_to_end(&mut v).unwrap(); v };
+        let (usual, asked) = answering(b"usual usual", OK, 0);
+        let (short, _) = answering(b"short short", OK, 0);
+        shortcut::hint(&usual, &short);
+        assert_eq!((read(&usual), asked.load(Relaxed)), (b"short short".to_vec(), 0));
+        // slow: the usual way does not wait for it
+        let ((usual, _), (short, _)) = (answering(b"usual usual", OK, 0), answering(b"short short", OK, 3000));
+        shortcut::hint(&usual, &short);
+        let t = std::time::Instant::now();
+        assert_eq!(read(&usual), b"usual usual");
+        assert!((450..1500).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
+        // broken: not tried again
+        for status in ["403 Forbidden", "200 OK"] {
+            let ((usual, _), (short, asked)) = (answering(b"usual usual", OK, 0), answering(b"short short", status, 0));
+            shortcut::hint(&usual, &short);
+            assert_eq!(read(&usual), b"usual usual");
+            assert_eq!((read(&usual), asked.load(Relaxed)), (b"usual usual".to_vec(), 1), "{status}");
+        }
+        // both broken
+        let ((usual, _), (short, _)) = (answering(b"usual usual", "404 Not Found", 0), answering(b"short short", "404 Not Found", 0));
+        shortcut::hint(&usual, &short);
+        assert!(HttpSource::open(soundcloud::agent(), &usual).err().unwrap().contains("404"));
     }
 
     #[test]
