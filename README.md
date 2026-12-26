@@ -106,6 +106,19 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 1. สร้าง Web Service จากรีโปนี้ (ใช้ `Dockerfile` ที่มีให้)
 2. ใส่ Environment Variables: `AW_PASSWORD` หรือ `AW_PASSWORD_HASH`
 3. ตั้ง Health Check Path เป็น `/health`
+4. แพลนเล็กสุด (0.1 CPU / 512 MB) ที่มีหลายห้อง: เพิ่ม `AW_PACKET_MS=60` แล้วลองฟังกับบอทของคุณก่อน
+
+**เครื่องเล็ก 0.1 CPU รับได้กี่ห้อง** (วัดบนคอร์ AMD EPYC ที่จำกัดไว้ 10% แรม 512 MB ใช้ `AW_PACKET_MS=60`)
+
+| ห้อง | เพลงที่ไม่ซ้ำกันในขณะนั้น | ผล |
+|---|---|---|
+| 50 | 5 | ลื่น สเตอริโอ 128 kbps |
+| 20 | 8 | ลื่น สเตอริโอราว 80 kbps |
+| 50 | 15 | ลื่น แต่เสียงเป็นโมโน 64 kbps |
+| 20 | 20 | สุดขีดแล้ว: โมโน 64 kbps และมีสะดุดสั้นๆ (0.3-0.6 วินาที) บ้างตอนที่ทุกห้องเริ่มเพลงใหม่พร้อมกัน |
+| 50 | 50 (เพลงใหม่ทั้งหมด) | ไม่ไหว กระตุก |
+
+ตัวที่กิน CPU คือจำนวน "เพลงใหม่ที่ต้องแปลงพร้อมกัน" ไม่ใช่จำนวนห้อง ถ้า CPU ไม่พอ คุณภาพจะลดลงเองทีละขั้น (จนถึงโมโน 64 kbps) และกลับมาเองเมื่อว่าง (เพลงที่แปลงตอนเครื่องแน่นจะถูกแปลงใหม่ให้เต็มคุณภาพเมื่อเปิดอีกครั้งตอนว่าง) ห้องที่เปิดฟิลเตอร์ (ยกเว้นลดระดับเสียง) ต้องแปลงแยกของตัวเอง
 
 ### ตัวแปร environment
 
@@ -122,6 +135,10 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = ลิงก์ `watch?v=..&list=..` ให้แค่วิดีโอเดียว ไม่เปิดทั้ง playlist |
 | `AW_SOUND_CHECK` | `on` | เทียบเสียงกับตัวอย่างทางการ 30 วิ เพื่อเลือกไฟล์ที่ตรงต้นฉบับ `off` = ดูแค่ชื่อ, `strict` = ไม่เล่นถ้าเจอแต่เวอร์ชันอื่น |
 | `AW_FRAME_MS` | `20` | ความยาวแพ็กเก็ตเสียงที่ส่งไป Discord: `20`, `10` หรือ `5` มิลลิวินาที (`10` และ `5` เป็นโหมดทดลอง ใช้เน็ตและ CPU มากขึ้น ดู `application.yml`) |
+| `AW_PACKET_MS` | `20` | `60` = รวม 3 แพ็กเก็ตส่งเป็นก้อนเดียว เสียงเหมือนเดิมทุกบิต แต่ส่งน้อยลง 3 เท่า ช่วยเครื่องเล็กที่มีหลายห้อง (ถ้าเน็ตทำหาย 1 ก้อน เสียงหาย 60 ms แทน 20 ms) |
+| `AW_CPU_LIMIT` | อ่านจากคอนเทนเนอร์ | จำนวนคอร์ที่ใช้ได้ เช่น `0.1` ต่ำกว่า `0.5` = โหมดเครื่องเล็ก (`0` = ไม่จำกัด) |
+| `AW_SONG_CACHE_MB` | เครื่องเล็ก: 1/4 ของแรม ไม่เกิน `128` / เครื่องอื่น: `0` | แรมสำหรับเก็บเพลงที่แปลงแล้ว เพลงเดียวกันแปลงครั้งเดียว ใช้ร่วมกันทุกห้อง (`0` = ปิด ไม่มีการเขียนลงดิสก์) |
+| `AW_ONE_CORE` | `1` | เฉพาะเครื่องเล็ก: ให้ทุกเธรดอยู่คอร์เดียว ใช้ CPU น้อยลง (`0` = ปิด) |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -241,6 +258,19 @@ AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
 1. Create a Web Service from this repo (it uses the included `Dockerfile`).
 2. Add the environment variable `AW_PASSWORD` or `AW_PASSWORD_HASH`.
 3. Set the Health Check Path to `/health`.
+4. Smallest plan (0.1 CPU / 512 MB) with many rooms: add `AW_PACKET_MS=60`, and listen to your own bot with it first.
+
+**How many rooms does 0.1 CPU carry?** (measured on an AMD EPYC core limited to 10 %, 512 MB, `AW_PACKET_MS=60`)
+
+| Rooms | Different songs at that moment | Result |
+|---|---|---|
+| 50 | 5 | smooth, stereo at 128 kbit/s |
+| 20 | 8 | smooth, stereo at about 80 kbit/s |
+| 50 | 15 | smooth, in mono at 64 kbit/s |
+| 20 | 20 | the limit: mono at 64 kbit/s, and a few short gaps (0.3 to 0.6 s) while all rooms start a new song at the same time |
+| 50 | 50 (all of them new) | too much: it stutters |
+
+What costs CPU is the number of new songs that are encoded at the same time, not the number of rooms. When there is too little CPU the quality goes down step by step (to mono at 64 kbit/s at the lowest) and comes back when there is time (a song encoded in a hurry is encoded again the next time it is played and there is time). A room with filters (other than a lower volume) is encoded by itself.
 
 ### Environment variables
 
@@ -257,6 +287,10 @@ AW_PASSWORD='your-password' PORT=2333 ./target/release/aw-server
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = a `watch?v=..&list=..` link gives only the video, not its playlist |
 | `AW_SOUND_CHECK` | `on` | Compares uploads with the official 30 s preview to pick a true copy. `off` = by name only, `strict` = play nothing when only other versions are found |
 | `AW_FRAME_MS` | `20` | Length of the voice packets sent to Discord: `20`, `10` or `5` ms (`10` and `5` are experimental and use more network and CPU, see `application.yml`) |
+| `AW_PACKET_MS` | `20` | `60` = three packets go out as one: the very same audio with a third of the datagrams, for small hosts with many rooms (a lost datagram then costs 60 ms of sound, not 20) |
+| `AW_CPU_LIMIT` | read from the container | Cores the server may use, for example `0.1`. Below `0.5` = small host mode (`0` = no limit) |
+| `AW_SONG_CACHE_MB` | small host: 1/4 of the memory, `128` at most / others: `0` | Memory for encoded songs: a song is encoded once and shared by all rooms (`0` = off; nothing is written to disk) |
+| `AW_ONE_CORE` | `1` | Small hosts only: all threads stay on one core, which takes less CPU (`0` = off) |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot

@@ -74,6 +74,9 @@ if [ -f "$CONFIG" ]; then
       sources.apple_private_key_file) set_default AW_APPLE_PRIVATE_KEY_FILE "$val" ;;
       sources.apple_max_tracks)      set_default AW_APPLE_MAX_TRACKS "$val" ;;
       audio.frame_ms)           set_default AW_FRAME_MS "$val" ;;
+      audio.packet_ms)          set_default AW_PACKET_MS "$val" ;;
+      audio.song_cache_mb)      set_default AW_SONG_CACHE_MB "$val" ;;
+      audio.cpu_limit)          set_default AW_CPU_LIMIT "$val" ;;
       audio.ten_ms_boost)       set_default AW_10MS_BOOST "$val" ;;
       audio.ten_ms_passthrough) set_default AW_10MS_PASSTHROUGH "$val" ;;
       audio.ten_ms_lowdelay)    set_default AW_10MS_LOWDELAY "$val" ;;

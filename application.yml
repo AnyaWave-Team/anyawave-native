@@ -49,6 +49,10 @@ anyawave:
 # The three ten_ms_* settings only matter when frame_ms is 10, the five_ms_* ones when it is 5.
 audio:
   frame_ms: ''                 # -> AW_FRAME_MS               (20, 10 or 5; '' = 20)
+  # Small hosts (a container with 0.1 CPU) with many rooms:
+  packet_ms: ''                # -> AW_PACKET_MS              (60 = three 20 ms packets go out as one, same audio, far less CPU; test it on your own bot; '' = 20)
+  song_cache_mb: ''            # -> AW_SONG_CACHE_MB          (each song is encoded once for all rooms; '' = a quarter of the memory, 128 at most, on a small host, else off; 0 = off)
+  cpu_limit: ''                # -> AW_CPU_LIMIT              (cores, for example 0.1; '' = read from the container; 0 = no limit)
   ten_ms_boost: ''             # -> AW_10MS_BOOST             (percent more bitrate to pay for short frames, 0-100; '' = 15)
   ten_ms_passthrough: ''       # -> AW_10MS_PASSTHROUGH       (1 = untouched source Opus stays 20 ms and costs no CPU; '' = 0, every packet is 10 ms)
   ten_ms_lowdelay: ''          # -> AW_10MS_LOWDELAY          (1 = libopus low-delay mode; '' = 0, best for music)
