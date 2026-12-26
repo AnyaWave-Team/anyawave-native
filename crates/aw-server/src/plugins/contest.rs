@@ -211,7 +211,9 @@ impl Contest {
         // what is still going on has not been heard
         let unsure = [0, 1].map(|k| {
             let open = s.hearing[k] + s.queue[k].len();
-            s.search_failed[k] || s.searching[k] > 0 || (s.failed[k] + open) * 2 > s.heard[k] + open
+            // one file of the extra source that did not come in time may have been the one: asking again soon is cheap
+            let most = if k == 1 { 0 } else { (s.heard[k] + open) / 2 };
+            s.search_failed[k] || s.searching[k] > 0 || s.failed[k] + open > most
         });
         s.queue = Default::default();
         self.changed.notify_all();
@@ -409,6 +411,15 @@ mod tests {
         s.done();
         let o = c.outcome();
         assert!(!o.unsure && o.extra_unsure, "its files could not be read");
+        let (c, s) = run_any(&["other 10"], false);
+        s.offer(&[extra("other 5"), extra("other 6"), extra("other 9000")]);
+        s.done();
+        let o = c.outcome();
+        assert!(!o.unsure && o.extra_unsure, "one did not come in time");
+        let (c, s) = run_any(&["other 10"], false);
+        s.offer(&[extra("other 5"), extra("other 6")]);
+        s.done();
+        assert!(!c.outcome().extra_unsure, "all heard");
         let (c, s) = run_any(&["other 10"], false);
         drop(s);
         let o = c.outcome();
