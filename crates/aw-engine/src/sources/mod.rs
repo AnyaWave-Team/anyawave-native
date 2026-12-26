@@ -118,6 +118,11 @@ fn open_plain(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String>
     }
 }
 
+/// An MP3 file from byte `pos` on, see `HttpSource::open_at`. Blocking.
+pub fn open_mp3_at(u: &str, pos: u64, size: u64) -> Result<Box<dyn MediaSource>, String> {
+    Ok(Box::new(http::HttpSource::open_at(soundcloud::agent_waiting(6), u, pos, size)?))
+}
+
 fn open_stream(agent: ureq::Agent, s: Stream) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
     Ok(match s {
         Stream::Progressive(url) => (Box::new(http::HttpSource::open(agent, &url)?), Some("mp3".into())),

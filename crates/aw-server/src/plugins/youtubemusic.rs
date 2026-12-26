@@ -347,7 +347,7 @@ pub fn song_of(title: &str, author: &str) -> Option<Song> {
 
 fn find_song(found: &[Item], title: &str, author: &str) -> Option<Song> {
     let cands: Vec<Cand> = found.iter().map(|i| Cand {
-        title: i.meta.title.clone(), author: i.meta.author.clone(), duration_ms: i.meta.length_ms, preview_only: false, url: String::new(), doubtful: false
+        title: i.meta.title.clone(), author: i.meta.author.clone(), duration_ms: i.meta.length_ms, preview_only: false, url: String::new(), doubtful: false, bytes: 0
     }).collect();
     let c = resolve::same_song(&cands, title, author)?;
     Some(Song { title: c.title.clone(), author: c.author.clone(), len_ms: c.duration_ms })

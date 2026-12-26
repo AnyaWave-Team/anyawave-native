@@ -134,7 +134,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | จำนวนเพลงสูงสุดต่อ YouTube playlist (ไม่เกิน 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = ลิงก์ `watch?v=..&list=..` ให้แค่วิดีโอเดียว ไม่เปิดทั้ง playlist |
 | `AW_SOUND_CHECK` | `on` | เทียบเสียงกับตัวอย่างทางการ 30 วิ เพื่อเลือกไฟล์ที่ตรงต้นฉบับ `off` = ดูแค่ชื่อ, `strict` = ไม่เล่นถ้าเจอแต่เวอร์ชันอื่น |
-| `AW_ARCHIVE` | `on` | ถ้า SoundCloud และ Audius ไม่มีไฟล์แท้ ให้หาใน Internet Archive (archive.org) ต่อเบื้องหลัง `off` = ปิด |
+| `AW_ARCHIVE` | `on` | หาไฟล์แท้ใน Internet Archive (archive.org) ด้วย ทั้งจากชื่อเพลงและชื่ออัลบั้ม ถ้า SoundCloud และ Audius ยังไม่มีไฟล์แท้ `off` = ปิด |
 | `AW_FRAME_MS` | `20` | ความยาวแพ็กเก็ตเสียงที่ส่งไป Discord: `20`, `10` หรือ `5` มิลลิวินาที (`10` และ `5` เป็นโหมดทดลอง ใช้เน็ตและ CPU มากขึ้น ดู `application.yml`) |
 | `AW_PACKET_MS` | `20` | `60` = รวม 3 แพ็กเก็ตส่งเป็นก้อนเดียว เสียงเหมือนเดิมทุกบิต แต่ส่งน้อยลง 3 เท่า ช่วยเครื่องเล็กที่มีหลายห้อง (ถ้าเน็ตทำหาย 1 ก้อน เสียงหาย 60 ms แทน 20 ms) |
 | `AW_CPU_LIMIT` | อ่านจากคอนเทนเนอร์ | จำนวนคอร์ที่ใช้ได้ เช่น `0.1` ต่ำกว่า `0.5` = โหมดเครื่องเล็ก (`0` = ไม่จำกัด) |
@@ -158,7 +158,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 - YouTube Music เปิดลิงก์เพลง อัลบั้ม playlist ศิลปิน (เพลงยอดนิยม) และวิทยุ (`list=RDAMVM...`) ค้นหาด้วย `ytmsearch:` ถ้าลิงก์เป็น MV จะใช้ความยาวของตัวเพลงตอนหาเสียง
 - YouTube, YouTube Music และ Spotify อ่านข้อมูลจากหน้าเว็บสาธารณะ (ไม่เป็นทางการ) จึงอาจพังเมื่อเว็บเปลี่ยนหน้าตา และ IP ของโฮสต์อาจถูกบล็อก
 - `spsearch:` ของ Spotify ต้องตั้ง `AW_SPOTIFY_CLIENT_ID` และ `AW_SPOTIFY_CLIENT_SECRET` ส่วนเพลย์ลิสต์/อัลบั้มได้ประมาณ 50 เพลงแรก
-- ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่เสียงใกล้ที่สุด ถ้าไม่มีก็เล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) ถ้าหาไฟล์แท้ไม่ทันใน 1.7 วินาที จะเล่นตัวที่ดีที่สุดที่เจอไปก่อน แล้วหาต่อเบื้องหลัง (รวมถึงใน Internet Archive) ไว้ใช้ครั้งหน้า และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
+- ถ้าทั้ง SoundCloud และ Audius ไม่มีไฟล์ที่ตรงต้นฉบับ จะเล่นไฟล์ที่เสียงใกล้ที่สุด ถ้าไม่มีก็เล่นไฟล์ที่ชื่อใกล้ที่สุด ซึ่งอาจเป็นคัฟเวอร์หรือเวอร์ชันอื่น (ตั้ง `AW_SOUND_CHECK=strict` เพื่อไม่ให้เล่น) ถ้าหาไฟล์แท้ไม่ทันใน 2 วินาที (3.1 วินาทีถ้ากำลังฟังไฟล์จาก Internet Archive อยู่) จะเล่นตัวที่ดีที่สุดที่เจอไปก่อน แล้วหาต่อเบื้องหลังไว้ใช้ครั้งหน้า และถ้า SoundCloud มีแค่พรีวิวจะเล่นได้ 30 วินาที
 
 ### Git: ใช้งานพื้นฐาน
 
@@ -287,7 +287,7 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | Most tracks taken from one YouTube playlist (up to 1000) |
 | `AW_YOUTUBE_LINK_LIST` | `on` | `off` = a `watch?v=..&list=..` link gives only the video, not its playlist |
 | `AW_SOUND_CHECK` | `on` | Compares uploads with the official 30 s preview to pick a true copy. `off` = by name only, `strict` = play nothing when only other versions are found |
-| `AW_ARCHIVE` | `on` | When neither SoundCloud nor Audius has a true copy, look for one in the Internet Archive (archive.org) in the background. `off` = do not |
+| `AW_ARCHIVE` | `on` | Also look for a true copy in the Internet Archive (archive.org), by the name of the song and of its album, when SoundCloud and Audius have not shown one. `off` = do not |
 | `AW_FRAME_MS` | `20` | Length of the voice packets sent to Discord: `20`, `10` or `5` ms (`10` and `5` are experimental and use more network and CPU, see `application.yml`) |
 | `AW_PACKET_MS` | `20` | `60` = three packets go out as one: the very same audio with a third of the datagrams, for small hosts with many rooms (a lost datagram then costs 60 ms of sound, not 20) |
 | `AW_CPU_LIMIT` | read from the container | Cores the server may use, for example `0.1`. Below `0.5` = small host mode (`0` = no limit) |
@@ -311,7 +311,7 @@ Configure your Lavalink client like this:
 - YouTube Music opens songs, albums, playlists, artists (their top songs) and radios (`list=RDAMVM...`), and searches with `ytmsearch:`. For a music video the length of its song is used to find the audio.
 - YouTube, YouTube Music and Spotify read public pages (unofficial), so they can break when the site layout changes, and your host's IP may be blocked.
 - Spotify `spsearch:` needs `AW_SPOTIFY_CLIENT_ID` and `AW_SPOTIFY_CLIENT_SECRET`; playlists/albums return about the first 50 tracks.
-- When neither SoundCloud nor Audius has a true copy, the upload that sounds closest plays, then the closest name, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), when no true copy turns up within 1.7 seconds the best so far plays and the search goes on for the next time (also in the Internet Archive), and preview-only results play 30 seconds.
+- When neither SoundCloud nor Audius has a true copy, the upload that sounds closest plays, then the closest name, which can be a cover or another version (`AW_SOUND_CHECK=strict` refuses it), when no true copy turns up within 2 seconds (3.1 while files of the Internet Archive are being heard) the best so far plays and the search goes on for the next time, and preview-only results play 30 seconds.
 
 ### Git: the basics
 

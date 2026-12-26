@@ -7,10 +7,10 @@
 //!
 //! Same sound: the bits do not see missing bass or treble, so the level of a few bands is compared at the place found.
 use crate::hifi::next_block;
-use crate::sources::open_url;
+use crate::sources::{open_mp3_at, open_url};
 use realfft::{RealFftPlanner, RealToComplex};
 use std::{f32::consts::PI, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc}, time::{Duration, Instant}};
-use symphonia::core::{codecs::{DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS}, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+use symphonia::core::{codecs::{DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS}, formats::FormatOptions, io::{MediaSource, MediaSourceStream}, meta::MetadataOptions, probe::Hint};
 
 /// everything is brought to this rate for the fingerprint
 const RATE: f64 = 5512.5;
@@ -226,10 +226,12 @@ impl Printer {
     }
 }
 
-/// Decodes `url` and hands the growing print to `more` about every three seconds of audio; it stops when `more` says
+/// bytes and the file extension
+type Source = (Box<dyn MediaSource>, Option<String>);
+
+/// Decodes `src` and hands the growing print to `more` about every three seconds of audio; it stops when `more` says
 /// false, after `max_s` of audio, or at `deadline` (an error, because the answer would be about half a song).
-fn listen(url: &str, every: usize, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print) -> bool) -> Result<Print, String> {
-    let (src, ext) = open_url(url)?;
+fn listen((src, ext): Source, every: usize, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print) -> bool) -> Result<Print, String> {
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
     let mut format = symphonia::default::get_probe()
@@ -259,7 +261,7 @@ fn listen(url: &str, every: usize, max_s: f64, deadline: Instant, mut more: impl
 
 /// Print of an official preview. Blocking.
 pub fn reference(url: &str, timeout: Duration) -> Result<Print, String> {
-    let p = listen(url, 1, 60.0, Instant::now() + timeout, |_| true)?;
+    let p = listen(open_url(url)?, 1, 60.0, Instant::now() + timeout, |_| true)?;
     if p.bits.len() < MIN_REF_PRINTS { return Err("the preview is too short".into()); }
     Ok(p)
 }
@@ -342,12 +344,47 @@ pub struct Limits<'a> {
     pub deadline: Instant,
     /// set by the caller when the answer is no longer needed
     pub stop: &'a AtomicBool,
+    /// where to listen first
+    pub near: Option<Near>,
 }
+
+/// A place in an MP3 file shortly before the preview most likely begins. Reading starts there: the rest is a download that
+/// takes seconds on a slow server, and time to decode it.
+#[derive(Clone, Copy, Debug)]
+pub struct Near {
+    pub from_s: f64,
+    /// where that is in the file, about
+    pub byte: u64,
+    /// size of the whole file
+    pub size: u64,
+}
+
+/// the same recording for sure, or an altered copy of it: no other place in the file will be closer
+const HERE: f32 = 0.33;
+/// how far off `Near::byte` may be, in seconds of audio
+const NEAR_OFF_S: f64 = 5.0;
 
 /// Looks for the preview in the audio of `url`. Blocking.
 pub fn compare(r: &Print, url: &str, lim: &Limits) -> Result<Match, String> {
+    let Some(n) = lim.near.filter(|n| n.from_s > 0.0 && n.byte > 0) else { return compare_from(r, open_url(url)?, lim) };
+    let there = Limits { max_s: lim.max_s - n.from_s, give_up_s: lim.give_up_s - n.from_s, near: None, ..*lim };
+    let heard = open_mp3_at(url, n.byte, n.size).and_then(|src| compare_from(r, (src, Some("mp3".into())), &there));
+    if lim.stop.load(Relaxed) { return Err("stopped".into()); }
+    let rest = match heard {
+        Ok(m) if m.distance <= HERE => return Ok(Match { at_s: m.at_s + n.from_s as f32, ..m }),
+        // what begins later has been heard
+        Ok(_) => Limits { give_up_s: lim.give_up_s.min(n.from_s + NEAR_OFF_S + 10.0), near: None, ..*lim },
+        Err(e) => {
+            tracing::debug!("cannot listen to {url} from {:.0} s on: {e}", n.from_s);
+            Limits { near: None, ..*lim }
+        }
+    };
+    compare_from(r, open_url(url)?, &rest)
+}
+
+fn compare_from(r: &Print, src: Source, lim: &Limits) -> Result<Match, String> {
     let mut looking = Looking::new(r);
-    let c = listen(url, EVERY, lim.max_s, lim.deadline, |c| looking.look(c, lim))?;
+    let c = listen(src, EVERY, lim.max_s, lim.deadline, |c| looking.look(c, lim))?;
     looking.look(&c, lim);
     looking.found(&c).ok_or_else(|| "the preview is not in it".into())
 }
@@ -445,7 +482,7 @@ mod tests {
         let song = tune(7, 60.0, 44_100, 1.0, 0.5);
         let preview = print(&song[44_100 * 15..44_100 * 45], 44_100, 1);
         let stop = AtomicBool::new(false);
-        let lim = Limits { clear: 0.10, max_s: 60.0, give_up_s: f64::MAX, deadline: Instant::now(), stop: &stop };
+        let lim = Limits { clear: 0.10, max_s: 60.0, give_up_s: f64::MAX, deadline: Instant::now(), stop: &stop, near: None };
         // seconds of audio until the answer is there, and the answer
         let read = |upload: &[f32]| {
             let mut l = Looking::new(&preview);

@@ -194,10 +194,10 @@ fn spawn_ahead(agent: ureq::Agent, url: String, len: Option<u64>, seekable: bool
 }
 
 /// first request, with up to 2 retries for network errors, HTTP 429 and 5xx
-fn first_request(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, String> {
+fn first_request(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Response, String> {
     let mut fails = 0usize;
     loop {
-        match agent.get(url).set("Range", "bytes=0-").call() {
+        match agent.get(url).set("Range", &format!("bytes={pos}-")).call() {
             Ok(r) => return Ok(r),
             Err(e) => {
                 let retry = match &e {
@@ -217,14 +217,14 @@ const SHORT_WAIT: Duration = Duration::from_millis(500);
 
 /// The first request by the shorter way if one is known. When that is slow or fails the usual way is tried beside it,
 /// and who answers first is taken.
-fn open_soonest(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, String> {
-    let Some(short) = shortcut::find(url) else { return first_request(agent, url) };
+fn open_soonest(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Response, String> {
+    let Some(short) = shortcut::find(url) else { return first_request(agent, url, pos) };
     let (tx, rx) = mpsc::channel();
     let ask = |to: String, usual: bool| {
         let (agent, tx) = (agent.clone(), tx.clone());
         std::thread::Builder::new().name("aw-open".into()).stack_size(512 * 1024).spawn(move || {
-            let r = if usual { first_request(&agent, &to) } else {
-                match agent.get(&to).set("Range", "bytes=0-").call() {
+            let r = if usual { first_request(&agent, &to, pos) } else {
+                match agent.get(&to).set("Range", &format!("bytes={pos}-")).call() {
                     Ok(r) if r.status() == 206 => Ok(r),
                     // the usual servers all honour the range
                     Ok(r) => Err(format!("http: status {} instead of 206", r.status())),
@@ -268,13 +268,31 @@ pub struct HttpSource {
 /// ("out of bounds"), so it is left out.
 fn empty_id3(head: &[u8]) -> bool { head.len() == 10 && head.starts_with(b"ID3") && head[6..] == [0; 4] }
 
+/// Content-Range: bytes 0-9/100
+fn total_of(r: &ureq::Response) -> Option<u64> { r.header("Content-Range")?.rsplit('/').next()?.trim().parse().ok() }
+
+fn learn_way(url: &str, r: &ureq::Response) {
+    if soundcloud::host_of(url).is_some_and(|h| h == AUDIUS_HOST) { shortcut::learn(url, r.get_url()); }
+}
+
 impl HttpSource {
+    /// The file from byte `pos` on, as if it began there: for MP3, which can be entered anywhere. `size` is what the caller
+    /// takes the whole file for. When it is another one, `pos` is not the place that was meant: an error.
+    pub fn open_at(agent: ureq::Agent, url: &str, pos: u64, size: u64) -> Result<Self, String> {
+        let resp = open_soonest(&agent, url, pos)?;
+        learn_way(url, &resp);
+        let total = total_of(&resp).filter(|_| resp.status() == 206).ok_or("http: range not honoured")?;
+        if total.abs_diff(size) > size / 50 || pos >= total { return Err(format!("http: {total} bytes instead of {size}")); }
+        let ahead = spawn_ahead(agent.clone(), url.to_string(), Some(total), true, pos, Some(resp.into_reader()))
+            .map_err(|e| format!("http: cannot start the download thread: {e}"))?;
+        Ok(Self { agent, url: url.to_string(), len: Some(total), seekable: true, pos, skip: pos, ahead: Some(ahead) })
+    }
+
     pub fn open(agent: ureq::Agent, url: &str) -> Result<Self, String> {
-        let resp = open_soonest(&agent, url)?;
-        if soundcloud::host_of(url).is_some_and(|h| h == AUDIUS_HOST) { shortcut::learn(url, resp.get_url()); }
+        let resp = open_soonest(&agent, url, 0)?;
+        learn_way(url, &resp);
         let (len, seekable) = if resp.status() == 206 {
-            // Content-Range: bytes 0-9/100
-            let total = resp.header("Content-Range").and_then(|h| h.rsplit('/').next()).and_then(|t| t.trim().parse::<u64>().ok());
+            let total = total_of(&resp);
             (total, total.is_some())
         } else {
             (resp.header("Content-Length").and_then(|h| h.trim().parse::<u64>().ok()), false)
@@ -540,6 +558,22 @@ mod live_tests {
             out.extend_from_slice(&buf[..k]);
         }
         out
+    }
+
+    #[test]
+    fn a_file_is_entered_in_the_middle() {
+        let file: Vec<u8> = (0..100_000u32).map(|i| (i / 7) as u8).collect();
+        let answer = |from: usize| [format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len() - 1, file.len(), file.len() - from).as_bytes(), &file[from..]].concat();
+        let url = |p: u16| format!("http://127.0.0.1:{p}/a.mp3");
+        let mut s = HttpSource::open_at(ureq::agent(), &url(serve(vec![answer(40_000)])), 40_000, 99_500).unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        assert_eq!((got.len(), s.byte_len()), (60_000, Some(60_000)));
+        assert!(got == file[40_000..]);
+        // another size: the place is not the one that was meant
+        assert!(HttpSource::open_at(ureq::agent(), &url(serve(vec![answer(40_000)])), 40_000, 200_000).is_err());
+        let whole = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec();
+        assert!(HttpSource::open_at(ureq::agent(), &url(serve(vec![whole])), 1, 3).is_err(), "no ranges there");
     }
 
     #[test]

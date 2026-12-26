@@ -1,17 +1,20 @@
 //! The Internet Archive (archive.org) as a further source of audio: people keep whole albums and single songs there, and
-//! its search is open to programs. It takes a second or two to answer and longer to send, so resolve.rs only asks when
-//! neither SoundCloud nor Audius has a true copy, and what it finds must sound like the official preview.
+//! its search is open to programs. It takes a second or two to answer and longer to send, so resolve.rs asks it when a
+//! player waits and neither SoundCloud nor Audius has shown a true copy yet, or when they have none. What it finds must
+//! sound like the official preview.
 //!
 //! AW_ARCHIVE=off turns it off.
-use super::{resolve::Cand, util};
+use super::{resolve::{norm, Cand}, util};
 use aw_engine::sources::{shortcut, slimjson, soundcloud as sc};
 use serde_json::Value;
-use std::{sync::{Mutex, OnceLock}, time::Duration};
+use std::sync::{Mutex, OnceLock};
 
 pub const FILES: &str = "https://archive.org/download/";
 /// items whose files are looked at, and how many at once (each is a request)
-const ITEMS: usize = 12;
-const AT_ONCE: usize = 4;
+const ITEMS: usize = 10;
+const AT_ONCE: usize = 5;
+/// answers of the search: those whose names say most are looked at
+const ANSWERS: usize = 40;
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -21,9 +24,46 @@ pub fn on() -> bool {
 /// a phrase of the search language: what has a meaning in it is left out
 fn phrase(s: &str) -> String { format!("\"{}\"", s.replace(['"', '\\'], " ").trim()) }
 
-fn query(artist: &str, song: &str) -> String {
-    let by = if artist.trim().is_empty() { String::new() } else { format!(" AND {}", phrase(artist)) };
-    format!("title:{}{by} AND mediatype:audio", phrase(song))
+/// What to look for.
+pub enum Ask<'a> {
+    /// items named after the song, and those of the artist that list it
+    Song,
+    /// items named after an album that has the song
+    Albums(&'a [String]),
+}
+
+// Every pair is in brackets: the search does not know that AND binds closer than OR.
+fn query(artist: &str, song: &str, ask: &Ask) -> String {
+    let (song, by) = (phrase(song), phrase(artist));
+    let nobody = artist.trim().is_empty();
+    let of_artist = format!("(title:{by} OR creator:{by})");
+    let what = match ask {
+        Ask::Song if nobody => format!("title:{song}"),
+        Ask::Song => format!("((title:{song} AND {by}) OR ({song} AND {of_artist}))"),
+        // "V" is in many titles
+        Ask::Albums(all) => format!("({})", all.iter().map(|a| {
+            if a.chars().count() < 4 { format!("(title:{} AND {of_artist})", phrase(a)) } else { format!("(title:{} AND {by})", phrase(a)) }
+        }).collect::<Vec<_>>().join(" OR ")),
+    };
+    format!("{what} AND mediatype:audio")
+}
+
+/// The items to look at: those named after what is looked for, then the rest.
+fn likeliest(docs: &[Value], song: &str, ask: &Ask) -> Vec<String> {
+    let named = |d: &Value| {
+        let title = format!(" {} ", norm(text(&d["title"])));
+        let has = |n: &str| title.contains(&format!(" {} ", norm(n)));
+        match ask { Ask::Song => has(song), Ask::Albums(all) => all.iter().any(|a| has(a)) }
+    };
+    let (mut first, rest): (Vec<&Value>, Vec<&Value>) = docs.iter().partition(|d| named(d));
+    first.extend(rest);
+    first.into_iter().filter_map(|d| d["identifier"].as_str().map(str::to_string)).take(ITEMS).collect()
+}
+
+/// "07IDGAF (feat. X)" -> "IDGAF (feat. X)", when the song calls itself "IDGAF": the number is that of the track
+fn without_number(stem: &str, own: &str) -> String {
+    let rest = stem.trim_start_matches(|c: char| !c.is_alphabetic());
+    if !own.is_empty() && !stem.starts_with(own) && rest.starts_with(own) { rest.to_string() } else { stem.to_string() }
 }
 
 /// "293.4" or "4:53"
@@ -35,12 +75,12 @@ fn length_ms(v: &Value) -> Option<u64> {
 /// a text field, which can also be a list
 fn text(v: &Value) -> &str { v.as_str().or_else(|| v[0].as_str()).unwrap_or("") }
 
-/// The MP3 files of an item. For other formats the archive makes one, and FLAC takes too long to read.
+/// The MP3 and M4A files of an item. For other formats the archive makes an MP3, and FLAC takes too long to read.
 fn files(id: &str, v: &Value) -> Vec<Cand> {
     let meta = &v["metadata"];
     if v["is_dark"] == true || text(&meta["access-restricted-item"]) == "true" { return Vec::new(); }
     let mp3: Vec<&Value> = v["files"].as_array().into_iter().flatten()
-        .filter(|f| f["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().ends_with(".mp3")) && !text(&f["format"]).contains("64K") && f["private"] != "true").collect();
+        .filter(|f| f["name"].as_str().is_some_and(|n| [".mp3", ".m4a"].iter().any(|e| n.to_ascii_lowercase().ends_with(e))) && !text(&f["format"]).contains("64K") && f["private"] != "true").collect();
     // where it is without the redirect
     let at = v["d1"].as_str().or_else(|| v["server"].as_str()).filter(|h| h.ends_with(".archive.org") && !h.contains('/')).zip(v["dir"].as_str().filter(|d| d.starts_with('/')));
     mp3.iter().filter_map(|f| {
@@ -48,43 +88,43 @@ fn files(id: &str, v: &Value) -> Vec<Cand> {
         let stem = name.rsplit('/').next()?.rsplit_once('.')?.0.replace('_', " ");
         let own = text(&f["title"]);
         // The name of a file often says more than its tag, for example that it is a cover. A single file goes by its item.
-        let title = if own.is_empty() || stem.contains(own) { stem } else { format!("{own} ({stem})") };
+        let title = if own.is_empty() || stem.contains(own) { without_number(&stem, own) } else { format!("{own} ({stem})") };
         let title = if mp3.len() == 1 { format!("{title} | {}", text(&meta["title"])) } else { title };
         let author = [text(&f["artist"]), text(&f["creator"]), text(&meta["creator"])].into_iter().find(|a| !a.is_empty()).unwrap_or("").to_string();
+        let bytes = if name.to_ascii_lowercase().ends_with(".mp3") { f["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 };
         let path = name.split('/').map(sc::enc).collect::<Vec<_>>().join("/");
         let url = format!("{FILES}{}/{path}", sc::enc(id));
         if let Some((host, dir)) = at { shortcut::hint(&url, &format!("https://{host}{dir}/{path}")); }
-        Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url, doubtful: false })
+        Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url, doubtful: false, bytes })
     }).collect()
 }
 
-/// Files that may be the song, by the names of their items. Err: the archive did not answer.
-pub fn search(artist: &str, song: &str) -> Result<Vec<Cand>, String> {
+/// Looks for items that may have the song. `more` gets all files known so far whenever an item was read, and says whether to
+/// go on. Err: the archive did not answer.
+pub fn search(artist: &str, song: &str, ask: Ask, more: &(dyn Fn(&[Cand]) -> bool + Sync)) -> Result<(), String> {
     let a = sc::agent_waiting(8);
-    let url = format!("https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&rows={ITEMS}&output=json", sc::enc(&query(artist, song)));
-    let v = slimjson::parse(&util::get(&a, &url, &[])?, &["response", "docs", "identifier"])?;
-    let ids: Vec<String> = v["response"]["docs"].as_array().ok_or("archive.org: no list of items")?.iter().filter_map(|d| d["identifier"].as_str().map(str::to_string)).collect();
-    let (next, out) = (Mutex::new(ids.iter().enumerate()), Mutex::new(Vec::new()));
-    let lock = |m: &Mutex<Vec<_>>, x| m.lock().unwrap_or_else(|p| p.into_inner()).push(x);
+    let url = format!("https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&rows={ANSWERS}&output=json", sc::enc(&query(artist, song, &ask)));
+    let v = slimjson::parse(&util::get(&a, &url, &[])?, &["response", "docs", "identifier", "title"])?;
+    let ids = likeliest(v["response"]["docs"].as_array().ok_or("archive.org: no list of items")?, song, &ask);
+    let (next, files_of) = (Mutex::new(ids.iter()), Mutex::new((Vec::new(), 0)));
     std::thread::scope(|s| for _ in 0..AT_ONCE.min(ids.len()) {
         s.spawn(|| loop {
-            let Some((nr, id)) = next.lock().unwrap_or_else(|p| p.into_inner()).next() else { return };
+            let Some(id) = next.lock().unwrap_or_else(|p| p.into_inner()).next() else { return };
             const KEEP: [&str; 17] = ["d1", "server", "dir", "is_dark", "metadata", "access-restricted-item", "title", "creator", "artist", "files", "name", "format", "length", "private", "source", "error", "size"];
-            let item = util::get(&a, &format!("https://archive.org/metadata/{}", sc::enc(id)), &[]).and_then(|t| slimjson::parse(&t, &KEEP));
-            match item {
-                Ok(v) => lock(&out, (nr, files(id, &v))),
+            match util::get(&a, &format!("https://archive.org/metadata/{}", sc::enc(id)), &[]).and_then(|t| slimjson::parse(&t, &KEEP)) {
+                Ok(v) => {
+                    let mut g = files_of.lock().unwrap_or_else(|p| p.into_inner());
+                    g.0.extend(files(id, &v));
+                    g.1 += 1;
+                    if !more(&g.0) { return; }
+                }
                 Err(e) => tracing::debug!("resolve: {e}"),
             }
         });
     });
-    let mut found = out.into_inner().unwrap_or_else(|p| p.into_inner());
-    if found.is_empty() && !ids.is_empty() { return Err("archive.org: no item could be read".into()); }
-    found.sort_by_key(|(nr, _)| *nr);
-    Ok(found.into_iter().flat_map(|(_, c)| c).collect())
+    let read = files_of.into_inner().unwrap_or_else(|p| p.into_inner()).1;
+    if read == 0 && !ids.is_empty() { Err("archive.org: no item could be read".into()) } else { Ok(()) }
 }
-
-/// time to listen to its files, all together: they arrive slowly
-pub const TIME: Duration = Duration::from_secs(25);
 
 #[cfg(test)]
 mod tests {
@@ -93,8 +133,21 @@ mod tests {
 
     #[test]
     fn the_question_cannot_be_broken_by_a_title() {
-        assert_eq!(query("ABBA", "Gimme! (A \"Man\")"), "title:\"Gimme! (A  Man )\" AND \"ABBA\" AND mediatype:audio");
-        assert_eq!(query(" ", "x\\"), "title:\"x\" AND mediatype:audio");
+        assert_eq!(query("ABBA", "Gimme! (A \"Man\")", &Ask::Song), "((title:\"Gimme! (A  Man )\" AND \"ABBA\") OR (\"Gimme! (A  Man )\" AND (title:\"ABBA\" OR creator:\"ABBA\"))) AND mediatype:audio");
+        assert_eq!(query("ABBA", "x", &Ask::Albums(&["Gold\"".into(), "V".into()])), "((title:\"Gold\" AND \"ABBA\") OR (title:\"V\" AND (title:\"ABBA\" OR creator:\"ABBA\"))) AND mediatype:audio");
+        assert_eq!(query(" ", "x\\", &Ask::Song), "title:\"x\" AND mediatype:audio");
+    }
+
+    #[test]
+    fn items_named_after_the_song_or_its_album_come_first() {
+        let docs = json!([{"identifier": "radio", "title": "The Hits of 2017"}, {"identifier": "s1", "title": "Mercy"}, {"identifier": "s2", "title": ["Shawn Mendes - Mercy"]}, {"title": "no name"},
+            {"identifier": "a1", "title": "Illuminate (Deluxe)"}, {"identifier": "x", "title": "Merciless"}]);
+        let docs = docs.as_array().unwrap();
+        assert_eq!(likeliest(docs, "Mercy", &Ask::Song), ["s1", "s2", "radio", "a1", "x"]);
+        assert_eq!(likeliest(docs, "Mercy", &Ask::Albums(&["Illuminate".into()]))[0], "a1");
+        let many: Vec<Value> = (0..50).map(|i| json!({"identifier": i.to_string(), "title": "x"})).collect();
+        assert_eq!(likeliest(&many, "Mercy", &Ask::Song).len(), ITEMS);
+        assert!(likeliest(&[], "Mercy", &Ask::Song).is_empty());
     }
 
     #[test]
@@ -113,8 +166,11 @@ mod tests {
             {"name": "no length.mp3", "format": "VBR MP3"}, {"name": "secret.mp3", "length": "1", "private": "true"}]});
         let f: Vec<_> = files("an item", &item).into_iter().map(|c| (c.title, c.author, c.duration_ms, c.url)).collect();
         assert_eq!(f, [
-            ("01 Song é".to_string(), "Band".to_string(), 200_500, format!("{FILES}an%20item/CD%201/01%20Song_%C3%A9.mp3")),
+            ("Song é".to_string(), "Band".to_string(), 200_500, format!("{FILES}an%20item/CD%201/01%20Song_%C3%A9.mp3")),
             ("Other (02)".to_string(), "Someone".to_string(), 180_000, format!("{FILES}an%20item/02.mp3"))]);
+        let glued = json!({"metadata": {}, "files": [{"name": "07IDGAF (feat. X).mp3", "title": "IDGAF", "length": "139", "size": "5000"},
+            {"name": "08 IDGAF (feat. X) cover.m4a", "title": "IDGAF (feat. X)", "length": "139", "size": "5000"}]});
+        assert_eq!(files("x", &glued).into_iter().map(|c| (c.title, c.bytes)).collect::<Vec<_>>(), [("IDGAF (feat. X)".to_string(), 5000), ("IDGAF (feat. X) cover".to_string(), 0)]);
         let one = json!({"metadata": {"title": "Numb by Linkin Park"}, "files": [{"name": "audio.mp3", "length": "186"}]});
         assert_eq!(files("x", &one)[0].title, "audio | Numb by Linkin Park");
         assert!(files("x", &json!({"metadata": {"access-restricted-item": "true"}, "files": one["files"]})).is_empty());

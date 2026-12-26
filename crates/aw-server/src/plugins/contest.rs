@@ -3,7 +3,7 @@
 //! A player that waits takes the best so far when its patience ends, and the rest is still heard for the next time.
 //!
 //! No thread is waited for: one that hangs on a silent server ends on its own, and what it finds then is not used.
-use super::{resolve::Cand, soundcheck::{Found, Reference}};
+use super::{archive, resolve::Cand, soundcheck::{Found, Reference}};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Condvar, Mutex, MutexGuard},
@@ -23,6 +23,8 @@ pub struct Patience {
     pub for_the_best: Duration,
     /// from then on the closest upload will do, or the match by name
     pub for_a_copy: Duration,
+    /// the same while the extra source still has something: its files take longer to come
+    pub for_the_extra: Duration,
     /// nothing has been found by then: what the search by name says is the answer
     pub at_all: Duration,
 }
@@ -33,19 +35,24 @@ pub struct Outcome {
     pub heard: usize,
     /// too much could not be heard or searched to say that there is no true copy
     pub unsure: bool,
+    /// the same for the extra source
+    pub extra_unsure: bool,
 }
 
 #[derive(Default)]
 struct Inner {
     rules: Option<Arc<Rules>>,
-    queue: VecDeque<Cand>,
+    queue: [VecDeque<Cand>; 2],
     seen: HashSet<String>,
-    searching: usize,
-    search_failed: bool,
-    hearing: usize,
+    /// searches going on, listeners, and what failed: [the usual sources, the extra one]
+    searching: [usize; 2],
+    search_failed: [bool; 2],
+    hearing: [usize; 2],
+    /// a player waits
+    hurried: bool,
     at_once: usize,
-    heard: usize,
-    failed: usize,
+    heard: [usize; 2],
+    failed: [usize; 2],
     copy: Option<Found>,
     near: Option<Found>,
     /// answer of the search by name
@@ -56,10 +63,20 @@ struct Inner {
     published: bool,
 }
 
+impl Inner {
+    fn next(&mut self) -> Option<Cand> { self.queue[1].pop_front().or_else(|| self.queue[0].pop_front()) }
+}
+
+/// more listeners for the files of the extra source, while a player waits
+const EXTRA_LISTENERS: usize = 4;
+
 pub struct Contest { inner: Mutex<Inner>, changed: Condvar, stop: AtomicBool, ear: Ear, deadline: Instant }
 
 /// A search that may still bring uploads. Without `done` (an error, a panic) it counts as failed.
-pub struct Search { contest: Arc<Contest>, fine: bool }
+pub struct Search { contest: Arc<Contest>, fine: bool, kind: usize }
+
+/// the extra source is the Internet Archive
+fn kind(c: &Cand) -> usize { usize::from(c.url.starts_with(archive::FILES)) }
 
 impl Search {
     pub fn offer(&self, cands: &[Cand]) { self.contest.offer(cands); }
@@ -69,8 +86,8 @@ impl Search {
 impl Drop for Search {
     fn drop(&mut self) {
         let mut s = self.contest.lock();
-        s.searching -= 1;
-        s.search_failed |= !self.fine;
+        s.searching[self.kind] -= 1;
+        s.search_failed[self.kind] |= !self.fine;
         self.contest.changed.notify_all();
     }
 }
@@ -85,15 +102,37 @@ impl Contest {
     fn lock(&self) -> MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|p| p.into_inner()) }
 
     /// Announces a search. All must be announced before `outcome` is asked for, or by a search that is not over.
-    pub fn search(self: &Arc<Self>) -> Search {
-        self.lock().searching += 1;
-        Search { contest: self.clone(), fine: false }
+    pub fn search(self: &Arc<Self>) -> Search { self.new_search(0) }
+    /// The same in the extra source. When it fails that says little about the others.
+    pub fn extra_search(self: &Arc<Self>) -> Search { self.new_search(1) }
+
+    fn new_search(self: &Arc<Self>, kind: usize) -> Search {
+        self.lock().searching[kind] += 1;
+        Search { contest: self.clone(), fine: false, kind }
     }
+
+    /// Waits until the extra source is needed: a player waits, nothing was found by name, or all the rest was heard. false:
+    /// it is not, there is a copy.
+    pub fn needs_more(&self) -> bool {
+        let mut s = self.lock();
+        loop {
+            if s.ended { return false; }
+            let all = s.rules.is_some() && s.searching[0] == 0 && s.hearing[0] == 0 && s.queue[0].is_empty();
+            if all || s.hurried || matches!(s.named, Some(Err(_))) { return s.copy.is_none(); }
+            s = self.changed.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    /// how long the song is, once that is known
+    pub fn len_ms(&self) -> Option<u64> { self.lock().rules.as_ref().map(|r| r.len_ms) }
+
+    /// nobody has to search or listen any more
+    pub fn over(&self) -> bool { self.lock().ended }
 
     /// Uploads that may be the song, the likeliest first. Those already known are left out.
     fn offer(self: &Arc<Self>, cands: &[Cand]) {
         let mut s = self.lock();
-        for c in cands { if s.seen.insert(c.url.clone()) { s.queue.push_back(c.clone()); } }
+        for c in cands { if s.seen.insert(c.url.clone()) { s.queue[kind(c)].push_back(c.clone()); } }
         self.listen(&mut s);
     }
 
@@ -108,31 +147,38 @@ impl Contest {
     pub fn hurry(self: &Arc<Self>, at_once: usize) {
         let mut s = self.lock();
         s.at_once = s.at_once.max(at_once);
+        s.hurried = true;
+        self.changed.notify_all();
         self.listen(&mut s);
     }
 
     /// starts as many listeners as may be, each hears one upload after the other
     fn listen(self: &Arc<Self>, s: &mut Inner) {
         let Some(rules) = s.rules.clone() else { return };
-        while !s.ended && s.hearing < s.at_once && !s.queue.is_empty() {
-            let (me, rules, first) = (self.clone(), rules.clone(), s.queue.pop_front());
+        loop {
+            // the others are often still being heard when the files of the extra source come
+            let most = s.at_once + if s.hurried && !s.queue[1].is_empty() { EXTRA_LISTENERS } else { 0 };
+            if s.ended || s.hearing[0] + s.hearing[1] >= most { return; }
+            let Some(first) = s.next() else { return };
+            let (me, rules, k) = (self.clone(), rules.clone(), kind(&first));
             let started = std::thread::Builder::new().name("aw-listen".to_string()).spawn(move || {
                 super::soundcheck::be_nice();
-                let mut next = first;
+                let mut next = Some(first);
                 while let Some(c) = next {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (me.ear)(&rules, &c, me.deadline, &me.stop)));
                     next = me.heard(&c, r.unwrap_or_else(|_| Err("the comparison ended early".to_string())));
                 }
             });
-            if started.is_err() { s.failed += 1; s.heard += 1; return; }
-            s.hearing += 1;
+            if started.is_err() { s.failed[k] += 1; s.heard[k] += 1; return; }
+            s.hearing[k] += 1;
         }
     }
 
     /// takes note of a result and gives the listener its next upload
     fn heard(&self, c: &Cand, r: Result<Option<Found>, String>) -> Option<Cand> {
-        let mut s = self.lock();
-        s.heard += 1;
+        let (mut s, k) = (self.lock(), kind(c));
+        s.heard[k] += 1;
+        s.hearing[k] -= 1;
         match r {
             Ok(Some(f)) => {
                 s.ended |= f.clear;
@@ -142,12 +188,12 @@ impl Contest {
             Ok(None) => {}
             Err(e) => {
                 tracing::debug!("resolve: \"{}\" could not be compared: {e}", c.title);
-                s.failed += 1;
+                s.failed[k] += 1;
             }
         }
         if s.ended { self.stop.store(true, Relaxed); }
-        let next = if s.ended { None } else { s.queue.pop_front() };
-        if next.is_none() { s.hearing -= 1; }
+        let next = if s.ended { None } else { s.next() };
+        if let Some(n) = &next { s.hearing[kind(n)] += 1; }
         self.changed.notify_all();
         next
     }
@@ -155,7 +201,7 @@ impl Contest {
     /// Waits until a clear copy is found, everything is heard, or the time is over. Then the contest is closed.
     pub fn outcome(&self) -> Outcome {
         let mut s = self.lock();
-        while !s.ended && (s.searching > 0 || s.hearing > 0 || !s.queue.is_empty()) {
+        while !s.ended && (s.searching != [0, 0] || s.hearing != [0, 0] || s.queue.iter().any(|q| !q.is_empty())) {
             let left = self.deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { break; }
             s = self.changed.wait_timeout(s, left).unwrap_or_else(|p| p.into_inner()).0;
@@ -163,9 +209,13 @@ impl Contest {
         s.ended = true;
         self.stop.store(true, Relaxed);
         // what is still going on has not been heard
-        let (open, all) = (s.hearing + s.queue.len(), s.heard + s.hearing + s.queue.len());
-        s.queue.clear();
-        Outcome { copy: s.copy.clone(), near: s.near.clone(), heard: s.heard, unsure: s.search_failed || s.searching > 0 || (s.failed + open) * 2 > all }
+        let unsure = [0, 1].map(|k| {
+            let open = s.hearing[k] + s.queue[k].len();
+            s.search_failed[k] || s.searching[k] > 0 || (s.failed[k] + open) * 2 > s.heard[k] + open
+        });
+        s.queue = Default::default();
+        self.changed.notify_all();
+        Outcome { copy: s.copy.clone(), near: s.near.clone(), heard: s.heard[0] + s.heard[1], unsure: unsure[0], extra_unsure: unsure[1] }
     }
 
     /// The verdict is in the cache, or there will be none.
@@ -195,12 +245,13 @@ impl Contest {
             if s.published { return None; }
             let t = since.elapsed();
             if t >= p.for_the_best { if let Some(c) = &s.copy { return Some(c.clone()); } }
-            if t >= p.for_a_copy {
+            let more = s.searching[1] > 0 || s.hearing[1] > 0 || !s.queue[1].is_empty();
+            if t >= if more { p.for_the_extra } else { p.for_a_copy } {
                 if let Some(c) = &s.near { return Some(c.clone()); }
                 if matches!(s.named, Some(Ok(_))) { return None; }
             }
             if t >= p.at_all { return None; }
-            let until = [p.for_the_best, p.for_a_copy, p.at_all].into_iter().find(|d| *d > t).unwrap_or(p.at_all);
+            let until = [p.for_the_best, p.for_a_copy, p.for_the_extra, p.at_all].into_iter().find(|d| *d > t).unwrap_or(p.at_all);
             s = self.changed.wait_timeout(s, until - t).unwrap_or_else(|p| p.into_inner()).0;
         }
     }
@@ -212,7 +263,7 @@ mod tests {
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
-    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false } }
+    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, bytes: 0 } }
 
     /// "copy 100 0.05": after 100 ms a copy at this distance; also "near", "other" and "error"
     fn ear(_: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
@@ -281,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_player_takes_what_is_there_when_its_patience_ends() {
-        let p = Patience { for_the_best: MS(60), for_a_copy: MS(120), at_all: MS(200) };
+        let p = Patience { for_the_best: MS(60), for_a_copy: MS(120), for_the_extra: MS(160), at_all: MS(200) };
         let wait = |c: &Contest| { let t = Instant::now(); (url(c.best_in_time(t, p)), t.elapsed().as_millis() / 10 * 10) };
         let c = run(9, &["copy 10 0.15", "other 300"]);
         let (u, ms) = wait(&c);
@@ -298,6 +349,11 @@ mod tests {
         let (u, ms) = wait(&c);
         assert!(u.is_none() && (120..170).contains(&ms), "{u:?} {ms}");
         assert_eq!(c.named(), Ok("https://name".into()));
+        // the extra source is still at it
+        let (c, s) = run_any(&["near 10 0.3"], true);
+        s.offer(&[extra("other 300")]);
+        let (u, ms) = wait(&c);
+        assert!(u.as_deref() == Some("near 10 0.3") && (160..200).contains(&ms), "{u:?} {ms}");
         // nothing at all
         let c = run(9, &["other 300"]);
         c.set_named(Err("no match".into()));
@@ -306,6 +362,61 @@ mod tests {
         // settled: no waiting
         c.publish();
         assert!(wait(&c).1 < 30);
+    }
+
+    fn extra(url: &str) -> Cand { let c = cand(&format!("{}x {url}", archive::FILES)); Cand { title: url.into(), ..c } }
+    /// `ear` for both kinds
+    fn any_ear(r: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
+        ear(r, &cand(c.url.split_once("x ").filter(|(a, _)| *a == archive::FILES).map_or(c.url.as_str(), |(_, b)| b)), deadline, stop)
+    }
+    fn run_any(urls: &[&str], hurried: bool) -> (Arc<Contest>, Search) {
+        let c = Contest::new(any_ear, 9, MS(400));
+        if hurried { c.hurry(0); }
+        let (search, more) = (c.search(), c.extra_search());
+        search.offer(&urls.iter().map(|u| cand(u)).collect::<Vec<_>>());
+        search.done();
+        c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+        (c, more)
+    }
+
+    #[test]
+    fn the_extra_source_waits_until_it_is_needed() {
+        let asked = |c: &Contest| { let t = Instant::now(); (c.needs_more(), t.elapsed().as_millis() / 10 * 10) };
+        let (c, _s) = run_any(&["other 80", "near 20 0.3"], false);
+        let (yes, ms) = asked(&c);
+        assert!(yes && (80..130).contains(&ms), "after the rest: {ms}");
+        let (c, _s) = run_any(&["other 80"], true);
+        assert!(asked(&c).1 < 30, "a player waits");
+        let (c, _s) = run_any(&["other 80"], false);
+        c.set_named(Err("nothing".into()));
+        let (yes, ms) = asked(&c);
+        assert!(yes && ms < 30, "nothing to play: {ms}");
+        for d in ["0.05", "0.15"] {
+            let (c, _s) = run_any(&[&format!("copy 20 {d}"), "other 40"], false);
+            assert!(!asked(&c).0, "there is a copy");
+        }
+    }
+
+    #[test]
+    fn what_the_extra_source_has_counts_but_not_its_trouble() {
+        let (c, s) = run_any(&["other 10"], false);
+        s.offer(&[extra("other 5"), extra("copy 20 0.15")]);
+        s.done();
+        let o = c.outcome();
+        assert!(o.copy.is_some() && o.heard == 3 && !o.unsure && !o.extra_unsure);
+        let (c, s) = run_any(&["other 10"], false);
+        s.offer(&[extra("error 5"), extra("error 6")]);
+        s.done();
+        let o = c.outcome();
+        assert!(!o.unsure && o.extra_unsure, "its files could not be read");
+        let (c, s) = run_any(&["other 10"], false);
+        drop(s);
+        let o = c.outcome();
+        assert!(!o.unsure && o.extra_unsure, "it did not answer");
+        let (c, s) = run_any(&["error 10", "error 11"], false);
+        s.done();
+        let o = c.outcome();
+        assert!(o.unsure && !o.extra_unsure);
     }
 
     #[test]

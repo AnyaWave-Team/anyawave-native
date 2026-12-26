@@ -52,7 +52,7 @@ pub fn from_text(text: &str, settings: &str) -> Result<HashMap<String, Hit>, Str
             },
             url: https(&m[3])?,
             cands: m[4].as_array()?.iter().filter_map(|c| Some(Cand {
-                title: c[0].as_str()?.into(), author: c[1].as_str()?.into(), duration_ms: c[2].as_u64()?, preview_only: false, url: https(&c[3])?, doubtful: c[4].as_bool().unwrap_or(true)
+                title: c[0].as_str()?.into(), author: c[1].as_str()?.into(), duration_ms: c[2].as_u64()?, preview_only: false, url: https(&c[3])?, doubtful: c[4].as_bool().unwrap_or(true), bytes: 0
             })).collect(),
         };
         hit.fresh().then_some((m[0].as_str()?.to_string(), hit))
@@ -89,7 +89,7 @@ mod tests {
     use super::*;
 
     fn hit(age_s: u64, url: &str, sound: Option<Verdict>) -> Hit {
-        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into(), doubtful: false }];
+        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into(), doubtful: false, bytes: 0 }];
         Hit { at: SystemTime::now() - Duration::from_secs(age_s), url: url.into(), sound, cands }
     }
 
