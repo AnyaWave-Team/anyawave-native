@@ -7,6 +7,7 @@
 //! * a producer with half a second of audio or more in its buffer waits while the account is empty
 //! * work in the background (is this upload the song?) waits until the account is half full
 //! With more rooms than the share is good for, Opus also gets by with less (`crowded`).
+//! And all threads stay on one core (`stay_on_one_core`): the CPU caches then stay warm.
 //! On a host with half a core or more nothing here does anything.
 //!
 //! AW_CPU_LIMIT = cores this process may use, for example 0.1 (default: read from the container's limit; 0 = no limit)
@@ -53,32 +54,44 @@ fn ratio(quota: &str, period: &str) -> Option<f64> {
     (q > 0.0 && p > 0.0).then(|| q / p)
 }
 
+/// the smallest limit that `v1(folder)` / `v2(folder)` read from the control groups this process is in (`kind`: the v1 name)
 #[cfg(target_os = "linux")]
-fn container_limit() -> Option<f64> {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
+fn smallest_limit(kind: &str, v1: impl Fn(&str) -> Option<f64>, v2: impl Fn(&str) -> Option<f64>) -> Option<f64> {
     let own = read("/proc/self/cgroup").unwrap_or_default();
     let mut found: Vec<f64> = Vec::new();
     for line in own.lines() {
         let mut f = line.splitn(3, ':');
-        let (Some(_), Some(kind), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
-        let v1 = kind.split(',').any(|k| k == "cpu");
-        if !v1 && !kind.is_empty() { continue; }
+        let (Some(_), Some(kinds), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
+        let old = kinds.split(',').any(|k| k == kind);
+        if !old && !kinds.is_empty() { continue; }
         // a limit further up counts too
         let mut path = path.trim_end_matches('/');
         loop {
-            found.extend(if v1 {
-                let d = format!("/sys/fs/cgroup/cpu{path}");
-                read(&format!("{d}/cpu.cfs_quota_us")).zip(read(&format!("{d}/cpu.cfs_period_us"))).and_then(|(q, p)| ratio(&q, &p))
-            } else {
-                read(&format!("/sys/fs/cgroup{path}/cpu.max")).and_then(|t| parse_v2(&t))
-            });
+            found.extend(if old { v1(&format!("/sys/fs/cgroup/{kind}{path}")) } else { v2(&format!("/sys/fs/cgroup{path}")) });
             match path.rfind('/') { Some(i) => path = &path[..i], None => break }
         }
     }
     found.into_iter().reduce(f64::min)
 }
+#[cfg(target_os = "linux")]
+fn read(p: &str) -> Option<String> { std::fs::read_to_string(p).ok() }
+
+#[cfg(target_os = "linux")]
+fn container_limit() -> Option<f64> {
+    smallest_limit("cpu", |d| ratio(&read(&format!("{d}/cpu.cfs_quota_us"))?, &read(&format!("{d}/cpu.cfs_period_us"))?), |d| parse_v2(&read(&format!("{d}/cpu.max"))?))
+}
 #[cfg(not(target_os = "linux"))]
 fn container_limit() -> Option<f64> { None }
+
+/// memory of the container in bytes, None: no limit found
+#[cfg(target_os = "linux")]
+pub fn memory_limit() -> Option<u64> {
+    let bytes = |f: String| read(&f)?.trim().parse::<f64>().ok();
+    // v1 says "no limit" with a number near 2^63
+    smallest_limit("memory", |d| bytes(format!("{d}/memory.limit_in_bytes")), |d| bytes(format!("{d}/memory.max"))).filter(|b| *b < 1e15).map(|b| b as u64)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn memory_limit() -> Option<u64> { None }
 
 // ------------------------------------------------------------------ the account
 struct Account { cores: f64, has_ms: f64, used_ms: f64, at_ms: f64 }
@@ -100,14 +113,22 @@ impl Account {
 }
 
 #[cfg(unix)]
-fn process_ms() -> f64 {
+fn cpu_ms(clock: libc::clockid_t) -> f64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a valid pointer to a value of ours
-    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t); }
+    unsafe { libc::clock_gettime(clock, &mut t); }
     t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
 }
+#[cfg(unix)]
+fn process_ms() -> f64 { cpu_ms(libc::CLOCK_PROCESS_CPUTIME_ID) }
 #[cfg(not(unix))]
 fn process_ms() -> f64 { 0.0 }
+
+/// processor time of this thread so far
+#[cfg(unix)]
+pub fn thread_ms() -> f64 { cpu_ms(libc::CLOCK_THREAD_CPUTIME_ID) }
+#[cfg(not(unix))]
+pub fn thread_ms() -> f64 { 0.0 }
 
 fn ask(part: f64) -> Option<Duration> {
     static A: OnceLock<(Instant, Mutex<Account>)> = OnceLock::new();
@@ -120,6 +141,59 @@ fn ask(part: f64) -> Option<Duration> {
 
 /// For a producer whose buffer is well filled: how long to wait before the next frame. None: go on.
 pub fn producer_waits() -> Option<Duration> { ask(0.0) }
+
+// ------------------------------------------------------------------ one piece of work in each period
+/// The limit is counted in periods of 100 ms. The writer of a song (songs.rs) does all it may do in one go at the start of
+/// a period of our own, and leaves what the others need for the rest of it. In whatever 100 ms the limit is counted, there
+/// is then one such piece only: the process does not come to a stand, and the CPU caches are filled once, not many times.
+struct Periods { ms: f64, share: f64, begun: f64, used_at_begin: f64, used_at_stop: Option<f64>, others: f64, last: f64, piece: f64 }
+const PERIOD_MS: f64 = 100.0;
+
+impl Periods {
+    fn new(cores: f64) -> Self { Self { ms: PERIOD_MS, share: cores * PERIOD_MS * 0.96, begun: 0.0, used_at_begin: 0.0, used_at_stop: None, others: cores * PERIOD_MS * 0.15, last: 0.0, piece: 0.0 } }
+    /// None: go on; else how long until the next period. `part` of the share may be used, by all together.
+    fn ask(&mut self, now: f64, used: f64, part: f64) -> Option<f64> {
+        if now >= self.begun + self.ms {
+            // what the others used after the writer had stopped: they will again
+            if let Some(u) = self.used_at_stop.take() { self.others += ((used - u) / ((now - self.begun) / self.ms).max(1.0) - self.others) * 0.2; }
+            self.begun = (now / self.ms).floor() * self.ms;
+            self.used_at_begin = used;
+        } else if self.used_at_stop.is_none() {
+            // what the writer does between two questions
+            self.piece += (used - self.last - self.piece) * 0.1;
+        }
+        self.last = used;
+        // at least a part of the share, or nothing would ever get done
+        let may = (self.share * part - 1.15 * self.others).max(self.share * 0.3);
+        if used - self.used_at_begin + self.piece < may || used == self.used_at_begin { return None; }
+        self.used_at_stop.get_or_insert(used);
+        Some(self.begun + self.ms - now)
+    }
+}
+
+/// what the writers leave alone while no song is about to run dry: a period that is used up stops the sound of all rooms
+const CALM: f64 = 0.75;
+
+/// Waits until this period, or the next, has something left for the writer of a song. `hurry`: all of it may be used.
+pub fn work_in_one_go(hurry: bool) {
+    static P: OnceLock<(Instant, Mutex<Periods>)> = OnceLock::new();
+    let Some(cores) = limit().cores.filter(|_| small()) else { return };
+    let (start, p) = P.get_or_init(|| (Instant::now(), Mutex::new(Periods::new(cores))));
+    loop {
+        let wait = { let mut p = p.lock().unwrap_or_else(|p| p.into_inner()); p.ask(start.elapsed().as_secs_f64() * 1000.0, process_ms(), if hurry { 1.0 } else { CALM }) };
+        match wait { Some(ms) => std::thread::sleep(Duration::from_secs_f64(ms.max(1.0) / 1000.0)), None => return }
+    }
+}
+
+/// This thread can wait: those that send audio are let onto the core at once.
+pub fn step_back() {
+    // SAFETY: changes the priority of the calling thread only; a failure changes nothing
+    #[cfg(target_os = "linux")]
+    if small() { unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10); } }
+}
+
+/// Is there less than half of what the account can hold? Then only what is needed now should be done.
+pub fn is_short() -> bool { ask(0.5).is_some() }
 
 /// rooms per core that can be encoded with some care (measured: 1.5 to 2 % of a core each on a small host)
 const ROOMS_PER_CORE: f64 = 45.0;
@@ -141,12 +215,127 @@ impl Encoded {
     }
 }
 
+/// more songs at the same time than a small host can encode with care?
+pub fn crowded_with(songs: usize) -> bool { limit().cores.filter(|_| small()).is_some_and(|c| songs as f64 > c * ROOMS_PER_CORE) }
+
 /// A producer is about to encode `ms` of audio. True: a small host has more rooms than it can encode with care.
 pub fn crowded(ms: u32) -> bool {
     static E: OnceLock<(Instant, Mutex<Encoded>)> = OnceLock::new();
     let Some(cores) = limit().cores.filter(|_| small()) else { return false };
     let (start, e) = E.get_or_init(|| (Instant::now(), Mutex::new(Encoded { since_ms: 0.0, sum_ms: 0.0, crowded: false })));
     e.lock().unwrap_or_else(|p| p.into_inner()).add(start.elapsed().as_secs_f64() * 1000.0, ms as f64, cores)
+}
+
+// ------------------------------------------------------------------ one core
+/// A core that others use this much (part of its time) is left, when another one is this much less busy.
+const TOO_BUSY: f64 = 0.35;
+const LESS_BUSY: f64 = 0.20;
+const LOOK_EVERY: Duration = Duration::from_secs(4);
+
+/// On a small host all threads stay on ONE core. A share of a tenth of a core is used up just as fast on several cores,
+/// but what the CPU caches hold then has to be fetched again and again: with 20 rooms that is a quarter of all the work.
+/// Call it before other threads are started (they stay where the thread that starts them is). A core that turns out to be
+/// busy with other programs is left for a quieter one. AW_ONE_CORE=0 turns it off. The text is for the start-up log.
+pub fn stay_on_one_core() -> Option<String> {
+    if !small() || std::env::var("AW_ONE_CORE").is_ok_and(|v| v.trim() == "0") { return None; }
+    #[cfg(target_os = "linux")]
+    return onecore::start();
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// "cpu3 user nice system idle iowait irq softirq steal ..." -> core 3: (busy, all) since the start of the machine
+fn parse_stat(text: &str) -> Vec<(usize, u64, u64)> {
+    text.lines().filter_map(|l| {
+        let mut f = l.strip_prefix("cpu")?.split_ascii_whitespace();
+        let core = f.next()?.parse().ok()?;
+        let v: Vec<u64> = f.take(8).filter_map(|x| x.parse().ok()).collect();
+        let all: u64 = v.iter().sum();
+        Some((core, all.saturating_sub(v.get(3)? + v.get(4).unwrap_or(&0)), all))
+    }).collect()
+}
+
+/// Which core to go to, None: stay. `busy` = (core, part of the time it was busy), `ours` = what we used of `now`.
+fn better_core(now: usize, ours: f64, busy: &[(usize, f64)]) -> Option<usize> {
+    let others = busy.iter().find(|(c, _)| *c == now)?.1 - ours;
+    let (core, b) = busy.iter().filter(|(c, _)| *c != now).copied().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    (others > TOO_BUSY && b < others - LESS_BUSY).then_some(core)
+}
+
+#[cfg(target_os = "linux")]
+mod onecore {
+    use super::*;
+
+    fn allowed() -> Vec<usize> {
+        // SAFETY: a zeroed cpu_set_t is an empty set; the pointer is to a value of ours
+        unsafe {
+            let mut s: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of_val(&s), &mut s) != 0 { return Vec::new(); }
+            (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &s)).collect()
+        }
+    }
+
+    /// all threads of this process: to these cores
+    fn go_to(cores: &[usize]) -> bool {
+        // SAFETY: as above, only cores below CPU_SETSIZE are set
+        let set = unsafe {
+            let mut s: libc::cpu_set_t = std::mem::zeroed();
+            for &c in cores { libc::CPU_SET(c, &mut s); }
+            s
+        };
+        // twice: a thread may have been started by one that was still on the old core
+        let mut ok = true;
+        for _ in 0..2 {
+            let Ok(d) = std::fs::read_dir("/proc/self/task") else { return false };
+            for tid in d.flatten().filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok()) {
+                // a thread that has ended meanwhile is no problem
+                // SAFETY: only reads the set
+                let r = unsafe { libc::sched_setaffinity(tid, std::mem::size_of_val(&set), &set) };
+                ok &= r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            }
+        }
+        ok
+    }
+
+    fn stat() -> Vec<(usize, u64, u64)> { parse_stat(&std::fs::read_to_string("/proc/stat").unwrap_or_default()) }
+
+    /// how busy the allowed cores were since `before`
+    fn busy(before: &[(usize, u64, u64)], now: &[(usize, u64, u64)], allowed: &[usize]) -> Vec<(usize, f64)> {
+        now.iter().filter(|n| allowed.contains(&n.0)).filter_map(|n| {
+            let b = before.iter().find(|b| b.0 == n.0)?;
+            let all = n.2.saturating_sub(b.2);
+            (all > 0).then(|| (n.0, n.1.saturating_sub(b.1) as f64 / all as f64))
+        }).collect()
+    }
+
+    pub fn start() -> Option<String> {
+        let cores = allowed();
+        if cores.len() < 2 { return None; }
+        // only where it can be seen how busy the cores are (not in every sandbox), or we could not leave a busy one
+        let before = stat();
+        std::thread::sleep(Duration::from_millis(100));
+        let core = busy(&before, &stat(), &cores).into_iter().min_by(|a, b| a.1.total_cmp(&b.1))?.0;
+        if !go_to(&[core]) { go_to(&cores); return None; }
+        let watch = std::thread::Builder::new().name("aw-core".into()).stack_size(256 << 10).spawn(move || watch(core, cores));
+        if watch.is_err() { return None; }
+        Some(format!("core {core} (AW_ONE_CORE=0 turns this off)"))
+    }
+
+    fn watch(mut core: usize, cores: Vec<usize>) {
+        let (mut before, mut used, mut at) = (stat(), process_ms(), Instant::now());
+        loop {
+            std::thread::sleep(LOOK_EVERY);
+            let (now, u) = (stat(), process_ms());
+            let ours = (u - used) / (at.elapsed().as_secs_f64() * 1000.0);
+            let b = busy(&before, &now, &cores);
+            (before, used, at) = (now, u, Instant::now());
+            if let Some(c) = better_core(core, ours, &b) {
+                tracing::debug!("core {core} is busy with other programs, going on on core {c}");
+                if !go_to(&[c]) { tracing::warn!("could not leave core {core}: using all cores again"); go_to(&cores); return; }
+                core = c;
+            }
+        }
+    }
 }
 
 thread_local! { static BACKGROUND: Cell<bool> = const { Cell::new(false) }; }
@@ -181,6 +370,19 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_core_is_left_for_a_quiet_one() {
+        let t = "cpu  9 9 9 9\ncpu0 10 0 10 70 10 0 0 0 0 0\ncpu12 50 0 0 50 0 0 0 0 0 0\nintr 5 5\n";
+        assert_eq!(parse_stat(t), [(0, 20, 100), (12, 50, 100)]);
+        assert!(parse_stat("").is_empty());
+        let busy = [(0, 0.60), (1, 0.30), (2, 0.05)];
+        assert_eq!(better_core(0, 0.10, &busy), Some(2));
+        assert_eq!(better_core(0, 0.40, &busy), None, "most of it is our own work");
+        assert_eq!(better_core(1, 0.10, &busy), None, "not busy enough to leave");
+        assert_eq!(better_core(0, 0.0, &[(0, 0.60), (1, 0.55)]), None, "nowhere better");
+        assert_eq!(better_core(7, 0.0, &busy), None);
+    }
+
+    #[test]
     fn the_account_keeps_the_process_below_its_share() {
         // 0.1 cores, work in pieces of 0.4 ms whenever it is allowed, for 10 s
         for (part, others) in [(0.0, 0.0), (0.5, 0.0), (0.5, 0.05)] {
@@ -191,6 +393,25 @@ mod tests {
             let all = (mine + now * others) / now;
             assert!((0.07..=0.092).contains(&all), "part {part}, others {others}: {all}");
         }
+    }
+
+    #[test]
+    fn there_is_one_piece_of_work_in_every_period() {
+      // 0.1 cores; the others need 0.02 of a core, evenly
+      for (part, most, least) in [(1.0, 10.0, 0.065), (CALM, 7.8, 0.042)] {
+        let (mut p, mut now, mut mine) = (Periods::new(0.1), 0.0f64, 0.0f64);
+        let mut worked: Vec<(f64, f64)> = Vec::new();   // (at, ms)
+        while now < 20_000.0 {
+            match p.ask(now, mine + now * 0.02, part) { None => { worked.push((now, 0.5)); mine += 0.5; now += 0.5; } Some(d) => now += d.max(1.0) }
+        }
+        // whatever 100 ms are looked at: never more than the limit
+        for from in (10_000..19_900).step_by(7) {
+            let from = from as f64;
+            let used: f64 = worked.iter().filter(|w| w.0 >= from && w.0 < from + 100.0).map(|w| w.1).sum::<f64>() + 2.0;
+            assert!(used <= most, "{used} ms from {from} on");
+        }
+        assert!(mine / now > least, "{} of a core is used", mine / now);
+      }
     }
 
     #[test]

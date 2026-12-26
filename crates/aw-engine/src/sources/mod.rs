@@ -28,6 +28,25 @@ pub fn set_open_failed(f: fn(&str)) {
     let _ = OPEN_FAILED.set(f);
 }
 
+/// (address asked for, address it was resolved to) -> what identifies the song, always the same for the same audio.
+/// None: not known, the song is not shared between rooms (see songs.rs).
+pub type SongKey = fn(&str, &str) -> Option<String>;
+static SONG_KEY: OnceLock<SongKey> = OnceLock::new();
+
+pub fn set_song_key(f: SongKey) { let _ = SONG_KEY.set(f); }
+
+/// For a track that rooms may share: the address to open (looked up here, open that one) and its key, if it has one.
+/// None: rooms share nothing.
+pub fn look_up(u: &str) -> Option<Result<(String, Option<String>), String>> {
+    let f = SONG_KEY.get()?;
+    let real = match RESOLVER.get().and_then(|r| r(u)) { Some(Ok(r)) => r, Some(Err(e)) => return Some(Err(e)), None => u.to_string() };
+    let key = f(u, &real);
+    Some(Ok((real, key)))
+}
+
+/// The address `real` that `u` was resolved to could not be opened.
+pub fn open_failed(u: &str, real: &str) { if u != real { if let Some(f) = OPEN_FAILED.get() { f(u) } } }
+
 /// A resolver (plugin) marks a radio station's stream address with this suffix: the engine then opens it as a live
 /// stream. The suffix is a URL fragment, so it is never sent to the server.
 pub const LIVE_MARK: &str = "#aw-live";

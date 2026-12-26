@@ -143,9 +143,14 @@ fn authed(app: &App, h: &HeaderMap) -> bool {
 }
 fn unauthorized() -> (StatusCode, Json<Value>) { (StatusCode::UNAUTHORIZED, Json(json!({"error":"Unauthorized"}))) }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     use_little_memory();
+    // before any other thread is started
+    let core = aw_engine::cpushare::stay_on_one_core();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the async runtime cannot start").block_on(serve(core));
+}
+
+async fn serve(core: Option<String>) {
     // `aw-server --make-hash` (password on stdin) prints the value for AW_PASSWORD_HASH and exits.
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--make-hash") {
@@ -210,8 +215,9 @@ async fn main() {
     let Some(auth) = auth else { std::process::exit(1) };
 
     bootlog::ok("CPU share (AW_CPU_LIMIT)", &aw_engine::cpushare::describe());
+    if let Some(c) = &core { bootlog::ok("All threads on one core (AW_ONE_CORE)", c); }
     let stop = Arc::new(AtomicBool::new(false));
-    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
+    let n = if aw_engine::cpushare::small() { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4) };
     bootlog::ok("Audio shards", &format!("{n} thread(s)"));
     {
         let (fine, text) = aw_engine::framemode::describe();

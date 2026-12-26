@@ -282,6 +282,17 @@ pub fn init() {
     let _ = REG.set(reg);
     aw_engine::sources::set_url_resolver(resolve_any);
     aw_engine::sources::set_open_failed(resolve::forget);
+    aw_engine::sources::set_song_key(song_key);
+    bootlog::ok("Songs in memory (AW_SONG_CACHE_MB)", &aw_engine::songs::describe());
+}
+
+/// Which songs rooms may share: `asked` is the hidden play URL of a track, `real` what it was resolved to. A match is
+/// known by the upload that is played (it can change, and it can be a preview); a Bandcamp link is signed anew every
+/// time, its token is not. What any web address delivers can be different the next time: never shared.
+fn song_key(asked: &str, real: &str) -> Option<String> {
+    let host = aw_engine::sources::soundcloud::host_of(real)?;
+    if aw_engine::sources::soundcloud::is_soundcloud(real) || host == "api.audius.co" { return Some(real.to_string()); }
+    asked.starts_with(bandcamp::PREFIX).then(|| asked.to_string())
 }
 
 /// The one engine hook: Bandcamp tokens first (their MP3 URL is read from the page at play time), then radio
@@ -388,6 +399,18 @@ pub fn play_url_of_track(track: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_songs_with_a_lasting_address_are_shared() {
+        let sc = "https://soundcloud.com/a/b#aw-skip=4000";
+        assert_eq!(song_key("aw-match:x", sc).as_deref(), Some(sc));
+        assert_eq!(song_key(sc, sc).as_deref(), Some(sc));
+        assert_eq!(song_key("aw-bandcamp:x", "https://t4.bcbits.com/stream/1?token=2").as_deref(), Some("aw-bandcamp:x"));
+        // a preview that stands in for a song, a file on the web, a radio station
+        assert_eq!(song_key("aw-match:x", "https://cdn-preview.dzcdn.net/p.mp3?hdnea=1"), None);
+        assert_eq!(song_key("https://a.b/c.mp3", "https://a.b/c.mp3"), None);
+        assert_eq!(song_key("aw-radio:1", "https://a.b/live#aw-live"), None);
+    }
 
     #[test]
     fn identifiers_are_checked() {

@@ -22,6 +22,7 @@
 //! * Hand-offs are reported through `Control::on_handoff`, and `Control::track_seq` counts them.
 use crate::cpushare;
 use crate::framemode;
+use crate::songs;
 use crate::vlog;
 use crate::crossfade::{self, apply_fade_in, leading_silence_frames, mix_block, plan, rms_db, Level, PlanIn, Silence};
 use audiopus_sys as opus;
@@ -32,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -94,6 +95,7 @@ const OPUS_SET_VBR: i32 = 4006;
 const OPUS_SET_COMPLEXITY: i32 = 4010;
 const OPUS_SET_SIGNAL: i32 = 4024;
 const OPUS_SET_MAX_BANDWIDTH: i32 = 4004;
+const OPUS_SET_PREDICTION_DISABLED: i32 = 4046;
 const OPUS_SET_VBR_CONSTRAINT: i32 = 4020;
 const OPUS_SET_LSB_DEPTH: i32 = 4036;
 const OPUS_BANDWIDTH_FULLBAND: i32 = 1105;
@@ -249,13 +251,16 @@ impl Control {
 pub struct Stats { pub frames: u64, pub passthrough_frames: u64, pub codec: String, pub source_rate: u32, pub crossfades: u32, pub handoffs: u32 }
 
 // ---------------------------------------------------------------- libopus wrappers
-struct OpusEnc(*mut opus::OpusEncoder);
+struct OpusEnc { e: *mut opus::OpusEncoder, stereo: bool, complexity: i32, bitrate: i32 }
+// SAFETY: libopus keeps nothing outside of the encoder it was given
 unsafe impl Send for OpusEnc {}
 impl OpusEnc {
-    fn new() -> Result<Self, String> {
+    fn new() -> Result<Self, String> { Self::with(true) }
+    /// An encoder made for mono takes a fifth less time than one for stereo that is told to write mono.
+    fn with(stereo: bool) -> Result<Self, String> {
         let mut err: i32 = 0;
         let app = if framemode::lowdelay() { OPUS_APPLICATION_RESTRICTED_LOWDELAY } else { OPUS_APPLICATION_AUDIO };
-        let p = unsafe { opus::opus_encoder_create(48000, 2, app, &mut err) };
+        let p = unsafe { opus::opus_encoder_create(48000, if stereo { 2 } else { 1 }, app, &mut err) };
         if p.is_null() || err != 0 { return Err(format!("opus_encoder_create failed ({err})")); }
         unsafe {
             opus::opus_encoder_ctl(p, OPUS_SET_BITRATE, cfg().bitrate);
@@ -266,16 +271,21 @@ impl OpusEnc {
             if cfg().unconstrained_vbr { opus::opus_encoder_ctl(p, OPUS_SET_VBR_CONSTRAINT, 0i32); }
             opus::opus_encoder_ctl(p, OPUS_SET_SIGNAL, OPUS_SIGNAL_MUSIC);
         }
-        Ok(Self(p))
+        Ok(Self { e: p, stereo, complexity: cfg().complexity, bitrate: cfg().bitrate })
     }
-    fn set_complexity(&mut self, c: i32) { unsafe { opus::opus_encoder_ctl(self.0, OPUS_SET_COMPLEXITY, c); } }
+    fn set_complexity(&mut self, c: i32) {
+        self.complexity = c;
+        // SAFETY: a valid encoder, and a value libopus knows
+        unsafe { opus::opus_encoder_ctl(self.e, OPUS_SET_COMPLEXITY, c); }
+    }
     /// `pcm` holds exactly `frame` stereo frames (960 = 20 ms, 480 = 10 ms, 240 = 5 ms)
     fn encode(&mut self, pcm: &[f32], frame: usize, out: &mut [u8]) -> i32 {
-        debug_assert_eq!(pcm.len(), frame * 2);
-        unsafe { opus::opus_encode_float(self.0, pcm.as_ptr(), frame as i32, out.as_mut_ptr(), out.len() as i32) }
+        assert_eq!(pcm.len(), frame * if self.stereo { 2 } else { 1 });
+        // SAFETY: `pcm` has as many samples as the encoder reads
+        unsafe { opus::opus_encode_float(self.e, pcm.as_ptr(), frame as i32, out.as_mut_ptr(), out.len() as i32) }
     }
 }
-impl Drop for OpusEnc { fn drop(&mut self) { unsafe { opus::opus_encoder_destroy(self.0) } } }
+impl Drop for OpusEnc { fn drop(&mut self) { unsafe { opus::opus_encoder_destroy(self.e) } } }
 
 /// Made by the first `decode`: a track that is only forwarded never needs one (150 KB).
 struct OpusDec(*mut opus::OpusDecoder);
@@ -295,8 +305,18 @@ impl OpusDec {
 impl Drop for OpusDec { fn drop(&mut self) { if !self.0.is_null() { unsafe { opus::opus_decoder_destroy(self.0) } } } }
 
 // ---------------------------------------------------------------- resampler
-struct Resamp { r: FftFixedIn<f32>, planar: [Vec<f32>; 2], out: Vec<Vec<f32>> }
+/// to 48 kHz: 44.1 kHz has its own way (resample.rs), it is what nearly all songs have
+enum Resamp { Usual(crate::resample::To48), Other(Box<AnyRate>) }
 impl Resamp {
+    fn new(rate: u32) -> Result<Self, String> {
+        Ok(if rate == 44_100 { Resamp::Usual(crate::resample::To48::new()) } else { Resamp::Other(Box::new(AnyRate::new(rate)?)) })
+    }
+    fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process(left, right), Resamp::Other(r) => r.process(left, right) } }
+    fn process_mono(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process_mono(left, right), Resamp::Other(r) => r.process(left, right) } }
+    fn reset(&mut self) { match self { Resamp::Usual(r) => r.reset(), Resamp::Other(r) => r.reset() } }
+}
+struct AnyRate { r: FftFixedIn<f32>, planar: [Vec<f32>; 2], out: Vec<Vec<f32>> }
+impl AnyRate {
     fn new(rate: u32) -> Result<Self, String> {
         let r = FftFixedIn::<f32>::new(rate as usize, 48000, 1024, 2, 2).map_err(|e| e.to_string())?;
         let out = r.output_buffer_allocate(true);
@@ -364,8 +384,11 @@ impl Pipe {
             } else {
                 self.idle = true;
             }
-            // the ring holds ~1 s: waking every 2 ms per room just to find it full burns CPU
-            let nap = if self.throttle && cfg().target_ahead >= 10 { 40 } else { 5 };
+            // the ring holds ~1 s: waking every 2 ms per room just to find it full burns CPU. On a small host even 25
+            // times a second are too many (50 rooms): until there is room for the next burst nothing can be done
+            let nap = if self.throttle && cfg().target_ahead >= 10 {
+                if cpushare::small() { ((limit + cfg().burst + 1).saturating_sub(free) as u64 * framemode::frame_ms() as u64).clamp(20, 160) } else { 40 }
+            } else { 5 };
             std::thread::sleep(Duration::from_millis(nap));
         }
     }
@@ -416,7 +439,8 @@ impl Pipe {
         }
     }
 
-    fn identity(&self) -> bool { self.chain.lock().map(|c| c.is_identity()).unwrap_or(false) }
+    /// Some(volume) when the room changes nothing but the volume
+    fn volume(&self) -> Option<f64> { self.chain.lock().ok()?.only_volume() }
 
     /// feed stereo 48 kHz PCM; encodes as many whole frames as available
     fn feed(&mut self, stereo48: &[f32]) -> bool {
@@ -635,6 +659,9 @@ fn probe_failure(e: &SymError, head: &Arc<Mutex<Head>>) -> (String, bool) {
     (format!("probe: {e} - the source delivered {bytes} bytes and {what}"), retry)
 }
 
+/// takes a volume out again that a song was written with: the room has another one now, or a filter
+fn without(gain: f32, pcm: &mut [f32]) { if gain != 1.0 { for s in pcm { *s /= gain; } } }
+
 fn to_stereo(inter: &[f32], ch: usize, out: &mut Vec<f32>) {
     match ch {
         0 => {}
@@ -681,6 +708,9 @@ struct Track {
     label: String,        // redacted source name, for log lines
     decode_errors: u32,   // packets the decoder refused (skipped)
     inelig_logged: bool,  // 'opus packet not eligible for passthrough' is logged once per track
+    mono: bool,           // both sides may be the same: what is encoded is mono (a writer that has no time for more)
+    gain: f32,            // the volume is in the packets already (a song written for rooms with this volume)
+    alone: Option<Input>, // the track is a song of the store (see songs.rs); this is what to open without it
 }
 
 impl Track {
@@ -699,6 +729,48 @@ impl Track {
                 })
             }
             Err((e, false)) => { tracing::warn!("track open failed for {}: {e}", Track::shown(input)); Err(e) }
+        }
+    }
+
+    /// Like `open`, for a room: a song that another room plays, or that was played a while ago, is not encoded again.
+    /// `volume`: Some = the room changes nothing but the volume. Rooms with the same volume share the song with that volume
+    /// in it: with it applied later, each of them would have to encode the song again.
+    fn open_shared(input: &Input, start_ms: i64, len_hint: Option<u64>, volume: Option<f64>) -> Result<Track, String> {
+        let (Input::Url(u), Some(gain)) = (input, volume.filter(|v| (0.05..=1.0).contains(v))) else { return Track::open(input, start_ms, len_hint) };
+        if !songs::on() { return Track::open(input, start_ms, len_hint); }
+        let (real, key) = match crate::sources::look_up(u) {
+            Some(r) => r?,
+            None => return Track::open(input, start_ms, len_hint),
+        };
+        let key = key.map(|k| if gain == 1.0 { k } else { format!("{k} {gain:.3}") });
+        let gain = gain as f32;
+        let from = start_ms.max(0) as u64;
+        let real_input = Input::Url(real.clone());
+        if let Some(r) = key.as_ref().and_then(|k| songs::find(k, from)) { return Ok(Track::of_song(r, real_input, from, len_hint, gain)); }
+        let t = Track::open(&real_input, start_ms, len_hint).inspect_err(|_| crate::sources::open_failed(u, &real))?;
+        // Opus needs no encoding; a song that is begun in the middle would only be written in part
+        let Some(key) = key.filter(|_| from == 0 && t.opus_dec.is_none()) else { return Ok(t) };
+        match songs::begin(&key, t.len_ms, cfg().bitrate) {
+            songs::Begin::No => Ok(t),
+            songs::Begin::Read(r) => Ok(Track::of_song(r, real_input, 0, len_hint, gain)),
+            songs::Begin::Write(song, r) => {
+                let (len, codec, rate) = (t.len_ms, t.codec.clone(), t.source_rate);
+                let s2 = song.clone();
+                let w = std::thread::Builder::new().name("aw-song".into()).stack_size(1 << 20).spawn(move || write_song(t, s2, gain));
+                if let Err(e) = w { song.finish(Err(format!("cannot start decoder: {e}"))); }
+                Ok(Track { codec, source_rate: rate, ..Track::of_song(r, real_input, 0, len, gain) })
+            }
+        }
+    }
+
+    /// a song of the store looks like an Opus file
+    fn of_song(r: songs::Reader, alone: Input, start_ms: u64, len_hint: Option<u64>, gain: f32) -> Track {
+        let label = Track::shown(&alone);
+        tracing::debug!("track ready: {label}: from the song store, at {start_ms} ms");
+        Track {
+            len_ms: r.len_ms().or(len_hint), format: Box::new(r), track_id: 0, sym_dec: None, opus_dec: Some(OpusDec(std::ptr::null_mut())), resamp: None, sbuf: None,
+            pcm_opus: Vec::new(), codec: "opus".into(), source_rate: 48_000, skip_ms: 0, start_ms, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
+            rms_in_db: -120.0, warm_frames: 0, force_decode: false, label, decode_errors: 0, inelig_logged: false, mono: false, gain, alone: Some(alone),
         }
     }
 
@@ -748,7 +820,7 @@ impl Track {
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
             len_ms, skip_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false,
-            label: label.clone(), decode_errors: 0, inelig_logged: false,
+            label: label.clone(), decode_errors: 0, inelig_logged: false, mono: false, gain: 1.0, alone: None,
         };
         tracing::debug!("track ready: {label}: codec={} source_rate={} Hz length={:?} ms, opened in {} ms", codec_name(track.codec_params.codec), t.source_rate, t.len_ms, t_open.elapsed().as_millis());
         if start_ms > 0 || skip_ms > 0 {
@@ -772,7 +844,16 @@ impl Track {
     }
 
     fn seek(&mut self, ms: i64) -> Result<(), String> {
-        self.seek_to(ms)?;
+        if let Err(e) = self.seek_to(ms) {
+            // that part of the song is not encoded yet: from here on this room plays by itself
+            let Some(input) = self.alone.take() else { return Err(e) };
+            let force_decode = self.force_decode;
+            tracing::debug!("track {}: {ms} ms is not in the song store yet, opening the source", self.label);
+            match Track::open(&input, ms, self.len_ms) {
+                Ok(t) => { *self = Track { force_decode, ..t }; return Ok(()) }
+                Err(e) => { self.alone = Some(input); return Err(e) }
+            }
+        }
         self.start_ms = ms.max(0) as u64;
         self.frames = 0;
         self.pre.clear();
@@ -814,7 +895,8 @@ impl Track {
                 if buf.is_empty() { continue; }
                 let nb = unsafe { opus::opus_packet_get_nb_samples(buf.as_ptr(), buf.len() as i32, 48000) };
                 let st = unsafe { opus::opus_packet_get_nb_channels(buf.as_ptr()) };
-                let eligible = nb == FRAME_SAMPLES as i32 && st == 2 && buf.len() <= MAX_PACKET;
+                // our own songs are mono only when there was no time for more
+                let eligible = nb == FRAME_SAMPLES as i32 && (st == 2 || self.alone.is_some()) && buf.len() <= MAX_PACKET;
                 if !eligible && !self.inelig_logged {
                     self.inelig_logged = true;
                     tracing::debug!("track {}: opus packet not eligible for passthrough (samples={nb}, channels={st}, {} bytes; needs {} samples, 2 channels, <= {MAX_PACKET} bytes): this track is decoded and re-encoded",
@@ -823,7 +905,7 @@ impl Track {
                 if eligible && mode != Mode::Decode {
                     if mode == Mode::Warm {
                         let n = od.decode(buf, &mut self.pcm_opus);
-                        if n > 0 { self.warm_frames = n as usize; }
+                        if n > 0 { self.warm_frames = n as usize; without(self.gain, &mut self.pcm_opus[..n as usize * 2]); }
                     }
                     self.frames += FRAME_SAMPLES as u64;
                     return Ok(Item::Opus(buf.into()));
@@ -831,6 +913,7 @@ impl Track {
                 let n = od.decode(buf, &mut self.pcm_opus);
                 if n <= 0 { tracing::trace!("track {}: opus decoder returned {n} for a {} byte packet", self.label, buf.len()); continue; }
                 self.frames += n as u64;
+                without(self.gain, &mut self.pcm_opus[..n as usize * 2]);
                 return Ok(Item::Pcm(self.pcm_opus[..(n as usize) * 2].to_vec()));
             } else if let Some(d) = self.sym_dec.as_mut() {
                 match d.decode(&packet) {
@@ -843,9 +926,13 @@ impl Track {
                         }
                         if need == 0 { continue; }
                         let n = decoded.frames();
+                        if spec.rate != 48000 && self.resamp.is_none() { self.resamp = Some(Resamp::new(spec.rate)?); }
                         let sb = self.sbuf.as_mut().unwrap();
-                        let out = if spec.rate != 48000 {
-                            if self.resamp.is_none() { self.resamp = Some(Resamp::new(spec.rate)?); }
+                        let out = if let (Some(r), AudioBufferRef::F32(b)) = (self.resamp.as_mut().filter(|_| spec.rate != 48000), &decoded) {
+                            // MP3, AAC: straight from the decoder's own buffer
+                            let (l, right) = (b.chan(0), b.chan(if ch > 1 { 1 } else { 0 }));
+                            if self.mono { r.process_mono(l, right) } else { r.process(l, right) }
+                        } else if spec.rate != 48000 {
                             // one channel after the other: left, right (mono: the same one twice)
                             sb.copy_planar_ref(decoded);
                             let right = if ch > 1 { n } else { 0 };
@@ -924,11 +1011,140 @@ impl Track {
     }
 }
 
+// ---------------------------------------------------------------- a song for all rooms
+/// packets: a room that has heard this much is past the start of the song (2 s)
+const HURRY: usize = 100;
+/// packets that are written without waiting for a turn when a song starts
+const AT_ONCE: u32 = 15;
+/// packets a writer may write in one go, however much the others need the turn (1 s)
+const TURN: u32 = 50;
+/// this much a writer has ready at most: more would be for nothing when the song is skipped. It grows as the song is played.
+const AHEAD: std::ops::RangeInclusive<usize> = 250..=1500;
+/// packets between two looks at how things stand (half a millisecond of work)
+const PIECE: usize = 6;
+
+/// The encoder of a song. It can go from stereo to mono and back within the song.
+struct SongEnc { enc: OpusEnc, last: Vec<f32> }
+
+impl SongEnc {
+    /// complexity, bit/s, stereo
+    fn set(&mut self, (complexity, bitrate, stereo): (i32, i32, bool)) -> Result<(), String> {
+        if stereo != self.enc.stereo {
+            self.enc = OpusEnc::with(stereo)?;
+            // it has heard what came just before, and its first packet does not refer to packets the listener never got
+            let last = std::mem::take(&mut self.last);
+            if !last.is_empty() { self.encode(&last, &mut [0u8; MAX_PACKET]); }
+            // SAFETY: a valid encoder
+            unsafe { opus::opus_encoder_ctl(self.enc.e, OPUS_SET_PREDICTION_DISABLED, 1i32); }
+        }
+        if complexity != self.enc.complexity { self.enc.set_complexity(complexity); }
+        if bitrate != self.enc.bitrate {
+            self.enc.bitrate = bitrate;
+            // SAFETY: a valid encoder
+            unsafe { opus::opus_encoder_ctl(self.enc.e, OPUS_SET_BITRATE, bitrate); }
+        }
+        Ok(())
+    }
+    /// 20 ms of interleaved stereo
+    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> i32 {
+        let fresh = self.last.is_empty();
+        let n = if self.enc.stereo { self.enc.encode(pcm, FRAME_SAMPLES, out) } else {
+            let mut mono = [0f32; FRAME_SAMPLES];
+            for (m, f) in mono.iter_mut().zip(pcm.chunks_exact(2)) { *m = (f[0] + f[1]) * 0.5; }
+            self.enc.encode(&mono, FRAME_SAMPLES, out)
+        };
+        // SAFETY: a valid encoder
+        if fresh { unsafe { opus::opus_encoder_ctl(self.enc.e, OPUS_SET_PREDICTION_DISABLED, 0i32); } }
+        self.last.clear();
+        self.last.extend_from_slice(pcm);
+        n
+    }
+}
+
+/// Encodes a song into the store, some seconds ahead of the rooms that play it. Runs on a thread of its own.
+fn write_song(mut t: Track, song: Arc<songs::Song>, gain: f32) {
+    static WRITERS: AtomicU32 = AtomicU32::new(0);
+    let label = t.label.clone();
+    cpushare::step_back();
+    WRITERS.fetch_add(1, SeqCst);
+    let t0 = Instant::now();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<u32, String> {
+        let mut enc = SongEnc { enc: OpusEnc::new()?, last: Vec::new() };
+        let mut acc: Vec<f32> = Vec::new();
+        let mut out = [0u8; MAX_PACKET];
+        let (mut written, mut ends) = (Vec::new(), Vec::new());
+        let (mut n, mut in_turn) = (0u32, 0);
+        let (mut told, mut used_then) = (0, cpushare::thread_ms());
+        let mut turn: Option<songs::Turn> = None;
+        let time = |packets: usize| Duration::from_millis(packets.min(100_000) as u64 * songs::PACKET_MS);
+        loop {
+            // ---- is it time?
+            let (lead, played) = match song.need() { (songs::Need::Lead(l), p) => (l, p), _ => return Err("nobody listens any more".into()) };
+            let most = (played / 2).clamp(*AHEAD.start(), *AHEAD.end());
+            // once a writer is at it, it fills up all of it. More than the first seconds only when the host has nothing
+            // better to do
+            if lead >= if turn.is_some() { most } else { most * 2 / 3 } || (lead >= *AHEAD.start() && cpushare::is_short()) {
+                turn = None;
+                song.wait_for_less(most * 2 / 3);
+                continue;
+            }
+            // the very first packets are waited for: at once
+            if cpushare::small() && n >= AT_ONCE {
+                if !turn.as_ref().is_some_and(|t| t.keep(time(lead), in_turn >= TURN)) {
+                    drop(turn.take());
+                    turn = Some(songs::Turn::take(time(lead)));
+                    in_turn = 0;
+                    continue;
+                }
+                cpushare::work_in_one_go(lead < songs::LOW);
+            }
+            enc.set(songs::quality(lead, played > HURRY, cfg().complexity, cfg().bitrate, cpushare::crowded_with(WRITERS.load(Relaxed) as usize)))?;
+            t.mono = !enc.enc.stereo;
+            if t.mono || enc.enc.bitrate < cfg().bitrate { song.is_poor(); }
+            // ---- a few packets
+            let mut over = false;
+            let loud = acc.len();   // from here on the volume is not applied yet
+            while acc.len() < PIECE * FRAME_SAMPLES * 2 && !over {
+                match t.next(Mode::Decode)? {
+                    Item::Pcm(v) => if acc.is_empty() { acc = v } else { acc.extend_from_slice(&v) },
+                    Item::Eof => over = true,
+                    Item::Opus(_) => {}
+                }
+            }
+            if gain != 1.0 { for s in &mut acc[loud..] { *s *= gain; } }
+            if over { acc.resize(acc.len().next_multiple_of(FRAME_SAMPLES * 2), 0.0); }
+            let whole = acc.len() - acc.len() % (FRAME_SAMPLES * 2);
+            for pcm in acc[..whole].chunks_exact(FRAME_SAMPLES * 2) {
+                let len = enc.encode(pcm, &mut out);
+                if len <= 0 { return Err(format!("the Opus encoder failed ({len})")); }
+                written.extend_from_slice(&out[..len as usize]);
+                ends.push(written.len());
+            }
+            song.push(&written, &ends);
+            n += ends.len() as u32;
+            in_turn += ends.len() as u32;
+            written.clear();
+            ends.clear();
+            acc.drain(..whole);
+            if n - told >= 500 {
+                let used = cpushare::thread_ms();
+                tracing::debug!("song {label}: {n} packets written, {lead} ready, complexity {}, {} bit/s, {}, {:.2} % of a core", enc.enc.complexity, enc.enc.bitrate, if enc.enc.stereo { "stereo" } else { "mono" }, (used - used_then) / ((n - told) as f64 * 0.2));
+                (told, used_then) = (n, used);
+            }
+            if over { return Ok(n); }
+        }
+    })).unwrap_or_else(|_| Err("decoder crashed on this track".into()));
+    WRITERS.fetch_sub(1, SeqCst);
+    tracing::debug!("song {label}: {} after {:.1} s ({} songs, {} MB in the store)", match &res { Ok(n) => format!("complete, {n} packets"), Err(e) => format!("ended: {e}") },
+        t0.elapsed().as_secs_f64(), songs::holds().0, songs::holds().1 >> 20);
+    song.finish(res.map(|_| ()));
+}
+
 /// open + analyse the next track off the producer thread, so a slow network never starves the ring
-fn spawn_prefetch(nt: NextTrack, smart: bool) -> mpsc::Receiver<Result<Track, String>> {
+fn spawn_prefetch(nt: NextTrack, smart: bool, volume: Option<f64>) -> mpsc::Receiver<Result<Track, String>> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("aw-prefetch".into()).stack_size(1 << 20).spawn(move || {
-        let res = Track::open(&nt.input, nt.start_ms, nt.len_ms).and_then(|mut t| {
+        let res = Track::open_shared(&nt.input, nt.start_ms, nt.len_ms, volume).and_then(|mut t| {
             if smart && nt.start_ms == 0 { t.prepare_lead()?; }
             Ok(t)
         });
@@ -1017,7 +1233,9 @@ pub fn run(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produce
 
 fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Producer<Packet>, ctl: Arc<Control>, start_ms: i64, throttle: bool) -> Result<Stats, String> {
     let hint0 = ctl.len_hint_ms.load(Relaxed);
-    let mut cur = Track::open(&input, start_ms, if hint0 > 0 { Some(hint0) } else { None })?;
+    let hint0 = (hint0 > 0).then_some(hint0);
+    // as fast as possible = a benchmark: that measures the encoder
+    let mut cur = if throttle { Track::open_shared(&input, start_ms, hint0, chain.lock().unwrap_or_else(|e| e.into_inner()).only_volume()) } else { Track::open(&input, start_ms, hint0) }?;
     ctl.cur_len_ms.store(cur.len_ms.unwrap_or(0), Relaxed);
 
     let mut pipe = Pipe {
@@ -1087,6 +1305,8 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         let smart = ctl.xfade_smart.load(Relaxed);
         let manual = ctl.skip_fade.load(SeqCst) && cached_next.is_some();
         let xf_eff = if manual { xf.max(crossfade::MIN_FADE_MS) } else { xf };
+        // on a small host the first seconds are not decoded only to cut off some silence
+        let analyse = smart && (xf_eff > 0 || !cpushare::small());
         let remaining_ms = cur.len_ms.map(|l| l.saturating_sub(cur.pos_ms()));
 
         // ---- start the loader shortly before it is needed
@@ -1095,7 +1315,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                 let soon = manual || remaining_ms.map(|r| r <= xf as u64 + PREFETCH_LEAD_MS).unwrap_or(false);
                 if soon {
                     tracing::debug!("prefetch: loading the next track {} now (remaining {:?} ms, fade {} ms, manual skip={manual})", Track::shown(&nt.input), remaining_ms, xf);
-                    pref = Some(spawn_prefetch(nt.clone(), smart));
+                    pref = Some(spawn_prefetch(nt.clone(), analyse, pipe.volume()));
                 }
             }
         }
@@ -1163,7 +1383,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         }
 
         // ---- normal playback of the current track
-        let mode = if cur.force_decode || !framemode::allow_passthrough() || !(pipe.acc.is_empty() && pipe.identity()) { Mode::Decode }
+        let mode = if cur.force_decode || !framemode::allow_passthrough() || !(pipe.acc.is_empty() && pipe.volume().is_some_and(|v| v as f32 == cur.gain)) { Mode::Decode }
                    else if warm { Mode::Warm } else { Mode::Pass };
         if cur.opus_dec.is_some() && last_mode != Some(mode) {
             last_mode = Some(mode);
@@ -1197,8 +1417,8 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     let Some(nt) = cached_next.clone() else { break 'play };
                     let loaded = match ready.take() {
                         Some(t) => Ok(t),
-                        None => Track::open(&nt.input, nt.start_ms, nt.len_ms).and_then(|mut t| {
-                            if smart && nt.start_ms == 0 { t.prepare_lead()?; }
+                        None => Track::open_shared(&nt.input, nt.start_ms, nt.len_ms, pipe.volume()).and_then(|mut t| {
+                            if analyse && nt.start_ms == 0 { t.prepare_lead()?; }
                             Ok(t)
                         }),
                     };
