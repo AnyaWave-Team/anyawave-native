@@ -101,5 +101,6 @@ env:
   # AW_SOMETHING: value
   # AW_YOUTUBE_LINK_LIST: off  # watch?v=..&list=.. gives only the video, not its playlist
   # AW_SOUND_CHECK: strict     # never play a cover or remake when no true copy is found (on = default, off = match by name only)
+  # AW_ARCHIVE: off            # do not look for true copies in the Internet Archive when SoundCloud and Audius have none
   # AW_SP_SEARCH_FALLBACK: off # spsearch: without Spotify keys gives an error instead of Deezer results
   # AW_MIXCLOUD_AUDIO: 1       # play Mixcloud shows through yt-dlp (against Mixcloud's terms; search and titles work without)

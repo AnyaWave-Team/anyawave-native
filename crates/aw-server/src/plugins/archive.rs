@@ -54,7 +54,7 @@ fn files(id: &str, v: &Value) -> Vec<Cand> {
         let path = name.split('/').map(sc::enc).collect::<Vec<_>>().join("/");
         let url = format!("{FILES}{}/{path}", sc::enc(id));
         if let Some((host, dir)) = at { shortcut::hint(&url, &format!("https://{host}{dir}/{path}")); }
-        Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url })
+        Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url, doubtful: false })
     }).collect()
 }
 

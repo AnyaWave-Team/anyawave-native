@@ -3,7 +3,7 @@
 //! then look every song up through the same API. Search: `amsearch:` (storefront: AW_APPLE_COUNTRY, default us).
 //! Stability: the page URL is rebuilt from checked path parts (never the raw user text), and a playlist still loads
 //! when one of its lookup batches fails.
-use super::util::{get, get_json, meta_track, path_segments, query_param, Meta};
+use super::util::{get, get_json, heard_track, path_segments, query_param, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use serde_json::Value;
@@ -48,7 +48,7 @@ fn song_meta(r: &Value) -> Option<Meta> {
 }
 
 fn tracks_from(v: &Value) -> Vec<Value> {
-    v["results"].as_array().map(|a| a.iter().filter_map(song_meta).map(|m| meta_track("applemusic", &m)).collect()).unwrap_or_default()
+    v["results"].as_array().map(|a| a.iter().filter_map(|r| Some(heard_track("applemusic", &song_meta(r)?, r["previewUrl"].as_str()))).collect()).unwrap_or_default()
 }
 
 fn lookup(a: &ureq::Agent, ids: &str, cc: &str, songs: bool) -> Result<Value, String> {
@@ -137,13 +137,28 @@ fn server_data_song(i: &Value) -> Option<Meta> {
     })
 }
 
+/// The previews of songs that a page lists without them. They only help to find the audio: without an answer the list is as good.
+fn previews_of(a: &ureq::Agent, songs: &[Meta], cc: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for part in songs.chunks(100) {
+        let ids: Vec<&str> = part.iter().map(|m| m.identifier.as_str()).collect();
+        match lookup(a, &ids.join(","), cc, false) {
+            Ok(v) => out.extend(v["results"].as_array().into_iter().flatten().filter_map(|r| Some((r["trackId"].as_u64()?.to_string(), r["previewUrl"].as_str()?.to_string())))),
+            Err(e) => { tracing::debug!("apple music: no previews: {e}"); break }
+        }
+    }
+    out
+}
+
 /// `page_url` must already be a checked https://music.apple.com/... URL (see `load`)
 fn playlist(a: &ureq::Agent, page_url: &str, cc: &str) -> Result<Loaded, String> {
     let html = get(a, page_url, &[("Accept-Language", "en-US,en;q=0.9")])?;
     let Some(block) = ld_blocks(&html).into_iter().find(|b| b["@type"] == "MusicPlaylist") else {
         let (name, songs) = server_data_playlist(&html)
             .ok_or("apple music: playlist page not readable (not shared publicly, empty, or the layout changed)")?;
-        let tracks = songs.iter().take(300).map(|m| meta_track("applemusic", m)).collect();
+        let songs = &songs[..songs.len().min(300)];
+        let previews = previews_of(a, songs, cc);
+        let tracks = songs.iter().map(|m| heard_track("applemusic", m, previews.get(&m.identifier).map(String::as_str))).collect();
         return Ok(Loaded::Playlist { name, tracks });
     };
     let name = block["name"].as_str().unwrap_or("Apple Music playlist").to_string();
@@ -161,7 +176,7 @@ fn playlist(a: &ureq::Agent, page_url: &str, cc: &str) -> Result<Loaded, String>
         match lookup(a, &chunk.join(","), cc, false) {
             Ok(v) => {
                 for r in v["results"].as_array().cloned().unwrap_or_default() {
-                    if let Some(m) = song_meta(&r) { let tv = meta_track("applemusic", &m); by_id.insert(m.identifier.clone(), tv); }
+                    if let Some(m) = song_meta(&r) { let tv = heard_track("applemusic", &m, r["previewUrl"].as_str()); by_id.insert(m.identifier.clone(), tv); }
                 }
             }
             Err(e) => last_err = Some(e),

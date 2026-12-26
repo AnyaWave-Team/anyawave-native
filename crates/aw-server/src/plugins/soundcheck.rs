@@ -10,9 +10,9 @@
 //!
 //! Measured on 36 well-known songs: true copies differ from the preview in 3 to 16 % of the bits, covers and
 //! instrumentals of the same song in 23 % and more, unrelated audio in 46 % and more.
-use super::{archive, contest::Rules, resolve::{best, Cand, AUDIUS_API}, util};
+use super::{archive, contest::Rules, resolve::{best, same_song, Cand, AUDIUS_API, DOUBTFUL_MS}, util};
 use aw_engine::{cpushare, sources::{soundcloud as sc, SKIP_MARK}, soundprint::{self, Limits, Match, Print}};
-use std::{sync::{atomic::AtomicBool, OnceLock}, time::{Duration, Instant}};
+use std::{cell::Cell, sync::{atomic::AtomicBool, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode { Off, On, Strict }
@@ -92,20 +92,18 @@ pub struct Reference {
     print: Print,
     /// latest usual start of the preview in the song, if there is one
     starts_by: Option<f64>,
+    /// how long the song is, says the shop
+    pub song_ms: Option<u64>,
 }
 
 #[cfg(test)]
 impl Reference {
-    pub fn nothing() -> Self { Self { print: Print::default(), starts_by: None } }
-}
-
-fn preview_of(found: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64) -> Option<String> {
-    best(found, pairs, full, len_ms, MIN_PREVIEW).map(|(_, c)| c.url.clone())
+    pub fn nothing() -> Self { Self { print: Print::default(), starts_by: None, song_ms: None } }
 }
 
 fn cand(title: &serde_json::Value, author: &serde_json::Value, duration_ms: u64, url: &serde_json::Value) -> Option<Cand> {
     let url = url.as_str().filter(|u| u.starts_with("https://"))?.to_string();
-    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url })
+    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false })
 }
 
 /// iTunes only finds a song in the shops that sell it
@@ -114,33 +112,104 @@ fn shop(text: &str) -> &'static str {
     if has('\u{0E00}'..='\u{0E7F}') { "TH" } else if has('\u{3040}'..='\u{30FF}') { "JP" } else if has('\u{AC00}'..='\u{D7AF}') { "KR" } else { "US" }
 }
 
-/// The official preview of a track. Ok(None): there is none. Err: the services did not answer.
-pub fn reference(pairs: &[(String, String)], full: &str, len_ms: u64) -> Result<Option<Reference>, String> {
-    let a = sc::agent();
+/// a song as a shop lists it
+#[derive(Clone, Debug)]
+pub struct Listed { pub artist: String, pub title: String, pub len_ms: u64, preview: String }
+
+#[cfg(test)]
+impl Listed { pub fn preview_url(&self) -> &str { &self.preview } }
+
+/// a video is this much shorter than its song at most, the lengths are rounded
+const VIDEO_SHORTER_MS: u64 = 5_000;
+
+/// The wanted song among what a shop found. `video`: title and channel, when `len_ms` is the length of a video. That holds
+/// the song and often more, so the length says little unless it is the same.
+fn listed_in(found: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64, video: Option<(&str, &str)>) -> Option<Listed> {
+    let usual = best(found, pairs, full, len_ms, MIN_PREVIEW).map(|(_, c)| c);
+    let c = match video {
+        Some((title, channel)) if len_ms > 0 => usual.filter(|c| c.duration_ms.abs_diff(len_ms) <= 3_000).or_else(|| {
+            let shorter: Vec<Cand> = found.iter().filter(|c| c.duration_ms <= len_ms + VIDEO_SHORTER_MS).cloned().collect();
+            let url = &same_song(&shorter, title, channel)?.url;
+            found.iter().find(|c| c.url == *url)
+        }),
+        _ => usual,
+    }?;
+    Some(Listed { artist: c.author.clone(), title: c.title.clone(), len_ms: c.duration_ms, preview: c.url.clone() })
+}
+
+/// The song on Deezer. The search by name and the comparison ask the same: Deezer gets the question once a minute.
+pub fn listed(pairs: &[(String, String)], full: &str, len_ms: u64, video: Option<(&str, &str)>) -> Result<Option<Listed>, String> {
+    type Answer = Arc<Mutex<Option<Option<Listed>>>>;
+    static ASKED: Mutex<Vec<(String, Instant, Answer)>> = Mutex::new(Vec::new());
+    let key = format!("{pairs:?}{full}{len_ms}");
+    let answer = {
+        let mut g = ASKED.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(60));
+        match g.iter().find(|(k, ..)| *k == key) {
+            Some((_, _, a)) => a.clone(),
+            None => { let a = Answer::default(); g.push((key, Instant::now(), a.clone())); a }
+        }
+    };
+    let mut g = answer.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(l) = &*g { return Ok(l.clone()); }
     let mut trouble = None;
-    for (artist, song) in pairs {
-        let q = sc::enc(format!("{artist} {song}").trim());
-        match util::get_json(&a, &format!("https://api.deezer.com/search?q={q}&limit=15")) {
+    // the first two are the two ways to read a title, the others only write the same in another way
+    for (artist, song) in pairs.iter().take(2) {
+        pace_deezer();
+        match util::get_json(&sc::agent(), &format!("https://api.deezer.com/search?q={}&limit=15", sc::enc(format!("{artist} {song}").trim()))) {
             Ok(v) if v.get("error").is_none() => {
                 let found: Vec<Cand> = v["data"].as_array().into_iter().flatten()
                     .filter_map(|t| cand(&t["title"], &t["artist"]["name"], t["duration"].as_u64()? * 1000, &t["preview"])).collect();
-                if let Some(u) = preview_of(&found, pairs, full, len_ms) {
-                    return soundprint::reference(&u, preview_time()).map(|print| Some(Reference { print, starts_by: Some(DEEZER_START_S) }));
-                }
+                if let Some(l) = listed_in(&found, pairs, full, len_ms, video) { *g = Some(Some(l.clone())); return Ok(Some(l)); }
             }
             Ok(_) => trouble = Some("deezer: too many requests".to_string()),
             Err(e) => trouble = Some(e),
         }
     }
+    if let Some(e) = trouble { return Err(e); }
+    *g = Some(None);
+    Ok(None)
+}
+
+/// Deezer answers 50 questions in 5 seconds. A long list that is looked up ahead of time must leave some for who waits.
+fn pace_deezer() {
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    if !AHEAD.with(Cell::get) { return; }
+    let at = {
+        let mut g = NEXT.lock().unwrap_or_else(|p| p.into_inner());
+        let at = g.unwrap_or_else(Instant::now).max(Instant::now());
+        *g = Some(at + Duration::from_millis(150));
+        at
+    };
+    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+}
+thread_local! { static AHEAD: Cell<bool> = const { Cell::new(false) }; }
+/// this thread works for nobody who waits
+pub fn ahead_of_time() { AHEAD.with(|a| a.set(true)); }
+
+/// A preview on the servers of Spotify or Apple. A token comes back from the clients: no other address is opened for it.
+pub fn is_preview(url: &str) -> bool {
+    url.starts_with("https://") && sc::host_of(url).is_some_and(|h| h == "p.scdn.co" || h == "audio-ssl.itunes.apple.com")
+}
+
+/// The official preview of a track. Ok(None): there is none. Err: the services did not answer. `video`: see `listed_in`.
+/// `known`: what `listed` has said already.
+pub fn reference(pairs: &[(String, String)], full: &str, len_ms: u64, video: Option<(&str, &str)>, known: Option<&Listed>, exact: Option<&str>) -> Result<Option<Reference>, String> {
+    let print = |l: Listed, starts_by| soundprint::reference(&l.preview, preview_time()).map(|print| Some(Reference { print, starts_by, song_ms: Some(l.len_ms) }));
+    let mut trouble = None;
+    match known.map_or_else(|| listed(pairs, full, len_ms, video), |l| Ok(Some(l.clone()))) {
+        Ok(Some(l)) => return print(l, Some(DEEZER_START_S)),
+        Ok(None) => {}
+        Err(e) => trouble = Some(e),
+    }
+    if let Some(u) = exact { return soundprint::reference(u, preview_time()).map(|print| Some(Reference { print, starts_by: None, song_ms: None })); }
     let Some((artist, song)) = pairs.first() else { return Ok(None) };
     let q = sc::enc(format!("{artist} {song}").trim());
-    match util::get_json(&a, &format!("https://itunes.apple.com/search?term={q}&entity=song&limit=15&country={}", shop(full))) {
+    match util::get_json(&sc::agent(), &format!("https://itunes.apple.com/search?term={q}&entity=song&limit=15&country={}", shop(full))) {
         Ok(v) => {
             let found: Vec<Cand> = v["results"].as_array().into_iter().flatten()
                 .filter_map(|t| cand(&t["trackName"], &t["artistName"], t["trackTimeMillis"].as_u64()?, &t["previewUrl"])).collect();
-            if let Some(u) = preview_of(&found, pairs, full, len_ms) {
-                return soundprint::reference(&u, preview_time()).map(|print| Some(Reference { print, starts_by: None }));
-            }
+            if let Some(l) = listed_in(&found, pairs, full, len_ms, video) { return print(l, None); }
         }
         Err(e) => trouble = Some(e),
     }
@@ -200,8 +269,11 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     // a longer upload may have a longer start
     let late = longer.clamp(0, if seekable { START_MOST_MS } else { START_FIXED_MS }) as f64 / 1000.0;
     let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
-    let m = soundprint::compare(&r.print, &c.url, &Limits { clear: CLEAR, max_s, give_up_s, deadline, stop })?;
+    // whose name speaks against it is heard to the end of the preview: an instrumental can begin like the song
+    let clear = if c.doubtful { 0.0 } else { CLEAR };
+    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
+    if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(None); }
     let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear });
     let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, seekable) } else { None };
     Ok(match lead {

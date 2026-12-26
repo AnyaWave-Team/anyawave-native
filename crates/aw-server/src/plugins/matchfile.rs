@@ -28,7 +28,7 @@ fn verdict_name(v: Option<Verdict>) -> &'static str {
 /// `settings`: matches found under other settings are not reused
 pub fn to_text(hits: &HashMap<String, Hit>, settings: &str) -> String {
     let list: Vec<Value> = hits.iter().filter(|(_, h)| h.fresh()).map(|(key, h)| {
-        let cands: Vec<Value> = h.cands.iter().map(|c| json!([c.title, c.author, c.duration_ms, c.url])).collect();
+        let cands: Vec<Value> = h.cands.iter().map(|c| json!([c.title, c.author, c.duration_ms, c.url, c.doubtful])).collect();
         json!([key, h.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()), verdict_name(h.sound), h.url, cands])
     }).collect();
     json!({"version": VERSION, "settings": settings, "matches": list}).to_string()
@@ -52,7 +52,7 @@ pub fn from_text(text: &str, settings: &str) -> Result<HashMap<String, Hit>, Str
             },
             url: https(&m[3])?,
             cands: m[4].as_array()?.iter().filter_map(|c| Some(Cand {
-                title: c[0].as_str()?.into(), author: c[1].as_str()?.into(), duration_ms: c[2].as_u64()?, preview_only: false, url: https(&c[3])?,
+                title: c[0].as_str()?.into(), author: c[1].as_str()?.into(), duration_ms: c[2].as_u64()?, preview_only: false, url: https(&c[3])?, doubtful: c[4].as_bool().unwrap_or(true)
             })).collect(),
         };
         hit.fresh().then_some((m[0].as_str()?.to_string(), hit))
@@ -89,7 +89,7 @@ mod tests {
     use super::*;
 
     fn hit(age_s: u64, url: &str, sound: Option<Verdict>) -> Hit {
-        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into() }];
+        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into(), doubtful: false }];
         Hit { at: SystemTime::now() - Duration::from_secs(age_s), url: url.into(), sound, cands }
     }
 

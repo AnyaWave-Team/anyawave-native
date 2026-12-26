@@ -6,7 +6,7 @@
 //! AW_SPOTIFY_CLIENT_SECRET (developer.spotify.com/dashboard; Spotify asks the app owner for Premium) and
 //! optionally AW_SPOTIFY_MARKET (2 letters, default US). It returns at most 10 tracks. Links never need the keys.
 //! Without the keys Deezer's public catalogue answers `spsearch:` (AW_SP_SEARCH_FALLBACK=off turns that off).
-use super::util::{get, meta_track, path_segments, Meta};
+use super::util::{get, heard_track, meta_track, path_segments, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -79,6 +79,8 @@ fn track_meta(t: &Value, sid: &str, cover: Option<String>) -> Option<Meta> {
         artwork: cover_of(t).or(cover), isrc: None,
     })
 }
+
+fn preview_of(t: &Value) -> Option<&str> { t["audioPreview"]["url"].as_str() }
 
 // ------------------------------------------------------------------ search (official API, client credentials)
 fn env_trim(name: &str) -> Option<String> {
@@ -189,7 +191,7 @@ impl Plugin for Spotify {
 
         if kind == "track" {
             let m = track_meta(e, &sid, None).ok_or("spotify: track data missing")?;
-            return Ok(Loaded::Track(meta_track("spotify", &m)));
+            return Ok(Loaded::Track(heard_track("spotify", &m, preview_of(e))));
         }
         let list = e["trackList"].as_array().ok_or("spotify: track list missing (layout changed?)")?;
         let cover = cover_of(e);
@@ -197,7 +199,7 @@ impl Plugin for Spotify {
         for t in list {
             let tid = t["uri"].as_str().and_then(|u| u.rsplit(':').next()).unwrap_or("").to_string();
             if tid.is_empty() { continue; }
-            if let Some(m) = track_meta(t, &tid, cover.clone()) { tracks.push(meta_track("spotify", &m)); }
+            if let Some(m) = track_meta(t, &tid, cover.clone()) { tracks.push(heard_track("spotify", &m, preview_of(t))); }
         }
         if tracks.is_empty() { return Err("spotify: no tracks found".into()); }
         let name = pick(e, &["name", "title"]).unwrap_or_else(|| "Spotify playlist".to_string());
