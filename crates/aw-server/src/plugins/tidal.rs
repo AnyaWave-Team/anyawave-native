@@ -273,7 +273,7 @@ impl Plugin for Tidal {
         if let Some(p) = config_problem() {
             return Err(format!("tidal: {p}"));
         }
-        let a = sc::agent();
+        let a = sc::new_agent(20);   // it also posts
         let cc = country();
         if let Some(q) = id.strip_prefix("tidalsearch:") { return search(&a, q.trim(), &cc); }
         let (kind, tid) = parse_ref(id).ok_or("tidal: unsupported link (tracks, albums, playlists and artists only)")?;

@@ -312,7 +312,7 @@ impl Plugin for Bandcamp {
     fn source_name(&self) -> &'static str { SRC }
     fn handles(&self, id: &str) -> bool { search_query(id).is_some() || is_bandcamp(id) }
     fn load(&self, id: &str) -> Result<Loaded, String> {
-        let a = sc::agent();
+        let a = sc::new_agent(20);   // it also posts
         if let Some(q) = search_query(id) { return search(&a, q.trim()); }
         let page = clean_url(id);
         if !page_url_ok(&page) { return Err("bandcamp: unsupported link (track and album pages of <artist>.bandcamp.com only)".to_string()); }

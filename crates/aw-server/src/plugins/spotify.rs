@@ -178,10 +178,10 @@ impl Plugin for Spotify {
     fn load(&self, id: &str) -> Result<Loaded, String> {
         if let Some(q) = id.strip_prefix("spsearch:") {
             if !has_keys() && search_fallback() { return super::deezer::search(&sc::agent(), q.trim()); }
-            return search(&sc::agent(), q.trim());
+            return search(&sc::new_agent(20), q.trim());
         }
         let (kind, sid) = parse_ref(id).ok_or("spotify: unsupported link (tracks, albums, playlists and artists only)")?;
-        let a = sc::agent();
+        let a = sc::new_agent(20);   // it also posts
         let html = get(&a, &format!("https://open.spotify.com/embed/{kind}/{sid}"), &[("Accept-Language", "en-US,en;q=0.9")])?;
         let data = next_data(&html).ok_or("spotify: embed page not readable (layout changed or blocked)")?;
         let e = &data["props"]["pageProps"]["state"]["data"]["entity"];

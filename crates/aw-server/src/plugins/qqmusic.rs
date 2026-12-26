@@ -199,7 +199,7 @@ impl Plugin for QqMusic {
     fn source_name(&self) -> &'static str { SRC }
     fn handles(&self, id: &str) -> bool { search_query(id).is_some() || is_qq(id) }
     fn load(&self, id: &str) -> Result<Loaded, String> {
-        let a = sc::agent();
+        let a = sc::new_agent(20);   // it also posts
         if let Some(q) = search_query(id) { return search(&a, q.trim()); }
         let url = if is_short(id) { resolve_short(&a, id)? } else { id.to_string() };
         let (kind, rid) = parse_ref(&url).ok_or("qqmusic: unsupported link (songs, albums, playlists, toplists and singers only)")?;

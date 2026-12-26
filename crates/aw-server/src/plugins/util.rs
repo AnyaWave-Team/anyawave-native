@@ -50,7 +50,7 @@ pub fn get(a: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Result<Strin
             req = req.set(k, v);
         }
         let err = match req.call() {
-            Ok(r) => return r.into_string().map_err(|e| e.to_string()),
+            Ok(r) => return aw_engine::sources::soundcloud::body_text(r),
             Err(ureq::Error::Status(c, _)) => {
                 let m = format!("GET {}: HTTP {c}", short_url(url));
                 if !(c == 429 || c >= 500) { return Err(m); }

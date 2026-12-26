@@ -8,6 +8,7 @@ url = "2"
 rtrb.workspace = true
 tracing.workspace = true
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 audiopus_sys = "0.2"      # libopus (C)
 symphonia = { version = "0.5", features = ["mp3", "aac", "alac", "flac", "ogg", "vorbis", "wav", "isomp4", "mkv", "opt-simd"] }   # opt-simd: SSE / AVX / NEON, chosen at run time

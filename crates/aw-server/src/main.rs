@@ -54,7 +54,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// * With transparent huge pages set to "always" (Debian's default) the kernel backs the small heap of every thread
 ///   with 2 MB pages: a room took 5-7 MB instead of about 1. Children (ffmpeg, yt-dlp) inherit the setting.
 /// * mimalloc gives freed memory back after a second, and only if it is called again then. After a burst (a playlist
-///   whose audio is looked up) nobody calls, and the memory stayed. MIMALLOC_PURGE_DELAY still overrides this.
+///   whose audio is looked up) nobody calls, and the memory stayed. 10 ms costs less CPU time than 0 and returns
+///   nearly as much. MIMALLOC_PURGE_DELAY still overrides this.
 fn use_little_memory() {
     #[cfg(target_os = "linux")]
     unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0); }
@@ -64,7 +65,7 @@ fn use_little_memory() {
     }
     const PURGE_DELAY: i32 = 15;   // mi_option_purge_delay
     // the known default also proves that the number still means this option
-    unsafe { if mi_option_get(PURGE_DELAY) == 1000 { mi_option_set(PURGE_DELAY, 0); } }
+    unsafe { if mi_option_get(PURGE_DELAY) == 1000 { mi_option_set(PURGE_DELAY, 10); } }
 }
 
 /// Lavalink protocol level this server speaks (REST + WebSocket v4, voice with DAVE).

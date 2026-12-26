@@ -6,6 +6,7 @@ pub mod fmp4;
 pub mod hls;
 pub mod http;
 pub mod net;
+pub mod slimjson;
 pub mod soundcloud;
 
 use soundcloud::Stream;

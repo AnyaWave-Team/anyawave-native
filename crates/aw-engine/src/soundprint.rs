@@ -72,7 +72,19 @@ struct Printer {
 fn hann(n: usize) -> Vec<f32> { (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()).collect() }
 
 fn energy(bins: &[realfft::num_complex::Complex<f32>], from: usize, to: usize) -> f32 {
-    bins[from.min(bins.len() - 1)..to.max(from + 1).min(bins.len())].iter().map(|c| c.norm_sqr()).sum()
+    let bins = &bins[from.min(bins.len() - 1)..to.max(from + 1).min(bins.len())];
+    // four sums side by side, see `dot`
+    let (four, rest) = (bins.chunks_exact(4), bins.chunks_exact(4).remainder());
+    let mut s = [0f32; 4];
+    for c in four { for i in 0..4 { s[i] += c[i].re * c[i].re + c[i].im * c[i].im; } }
+    s.iter().sum::<f32>() + rest.iter().map(|c| c.norm_sqr()).sum::<f32>()
+}
+
+/// sum of products, in eight lanes: the compiler may not reorder a plain float sum, so that takes one step at a time
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0f32; 8];
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) { for i in 0..8 { s[i] += x[i] * y[i]; } }
+    s.iter().sum()
 }
 
 impl Printer {
@@ -115,7 +127,7 @@ impl Printer {
         while self.pos as usize + TAPS < self.src.len() {
             let i = self.pos as usize;
             let k = &self.kernel[((self.pos - i as f64) * PHASES as f64) as usize];
-            self.low.push(self.src[i..i + TAPS].iter().zip(k).map(|(a, b)| a * b).sum());
+            self.low.push(dot(&self.src[i..i + TAPS], k));
             self.pos += self.step;
         }
         let gone = (self.pos as usize).min(self.src.len());
@@ -198,12 +210,31 @@ pub fn reference(url: &str, timeout: Duration) -> Result<Print, String> {
 
 /// best place of `r` among the starts `from..` of `c`: (distance, start)
 fn slide(r: &[u32], c: &[u32], from: usize) -> Option<(f32, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "popcnt")]
+        unsafe fn fast(r: &[u32], c: &[u32], from: usize) -> Option<(f32, usize)> { slide_any(r, c, from) }
+        // SAFETY: the instruction is there
+        if std::arch::is_x86_feature_detected!("popcnt") { return unsafe { fast(r, c, from) }; }
+    }
+    slide_any(r, c, from)
+}
+
+#[inline(always)]
+fn slide_any(r: &[u32], c: &[u32], from: usize) -> Option<(f32, usize)> {
     if r.is_empty() || c.len() < r.len() { return None; }
+    let mut best: Option<(u32, usize)> = None;
+    // plain loops: iterator adapters are compiled apart, without the instruction that `slide` asks for
+    let mut o = from;
+    while o + r.len() <= c.len() {
+        let at = &c[o..o + r.len()];
+        let (mut d, mut i) = (0, 0);
+        while i < r.len() { d += (r[i] ^ at[i]).count_ones(); i += 4; }
+        if best.is_none_or(|(b, _)| d < b) { best = Some((d, o)); }
+        o += 1;
+    }
     let n = r.len().div_ceil(4) as f32 * 32.0;
-    (from..=c.len() - r.len())
-        .map(|o| (r.iter().zip(&c[o..]).step_by(4).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>(), o))
-        .min_by_key(|x| x.0)
-        .map(|(d, o)| (d as f32 / n, o))
+    best.map(|(d, o)| (d as f32 / n, o))
 }
 
 fn band_levels(p: &Print, from_s: f64, len_s: f64) -> [f32; 4] {

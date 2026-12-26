@@ -4,6 +4,7 @@
 //! Playable streams: MP3 (progressive or HLS) and, since most tracks only offer it, AAC in fragmented MP4 over HLS.
 //! DRM streams (`*-encrypted-hls`) are never played.
 use serde_json::{json, Value};
+use std::io::Read;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,14 +13,35 @@ static CID: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 pub fn agent() -> ureq::Agent { agent_waiting(20) }
 
-/// the same, giving up on a silent server after `read_s` seconds
+/// an agent nobody asked for this long is replaced, and one older than this: servers close idle connections
+const AGENT_IDLE: Duration = Duration::from_secs(20);
+const AGENT_AGE: Duration = Duration::from_secs(60);
+
+/// The same, giving up on a silent server after `read_s` seconds. Callers share it, and with it the open connections:
+/// a TLS handshake costs more CPU time than the rest of a search.
 pub fn agent_waiting(read_s: u64) -> ureq::Agent {
+    struct Shared { read_s: u64, agent: ureq::Agent, born: Instant, used: Instant }
+    static AGENTS: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
+    let mut g = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|s| s.used.elapsed() < AGENT_IDLE && s.born.elapsed() < AGENT_AGE);
+    let now = Instant::now();
+    if let Some(s) = g.iter_mut().find(|s| s.read_s == read_s) { s.used = now; return s.agent.clone(); }
+    let agent = new_agent(read_s);
+    g.push(Shared { read_s, agent: agent.clone(), born: now, used: now });
+    agent
+}
+
+/// An agent of its own, for requests that must not meet a connection the server has just closed: ureq repeats a GET
+/// then, but not a POST.
+pub fn new_agent(read_s: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10.min(read_s)))
         .timeout_read(Duration::from_secs(read_s))
         .user_agent(UA)
         .redirects(5)
         .resolver(super::net::resolve)
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(16)
         .build()
 }
 
@@ -67,8 +89,17 @@ pub fn enc(s: &str) -> String {
     o
 }
 
+/// The body as text. `ureq::Response::into_string` does the same, but looks at the bytes one character at a time.
+pub fn body_text(r: ureq::Response) -> Result<String, String> {
+    const MAX: u64 = 10 << 20;
+    let mut b = Vec::with_capacity(64 * 1024);
+    r.into_reader().take(MAX + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    if b.len() as u64 > MAX { return Err("the answer is too large".into()); }
+    Ok(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 fn get_text(a: &ureq::Agent, url: &str) -> Result<String, String> {
-    a.get(url).call().map_err(|e| format!("GET {url}: {e}"))?.into_string().map_err(|e| e.to_string())
+    a.get(url).call().map_err(|e| format!("GET {url}: {e}")).and_then(body_text)
 }
 
 /// finds `client_id` followed by a quote/colon/equals and an alphanumeric token (tolerates `client_id:"x"`, `client_id: "x"`, `client_id="x"`)
@@ -153,15 +184,20 @@ fn endpoint_label(url: &str) -> String {
 }
 
 /// GET an api-v2 URL with client_id appended; refreshes the client_id once on 401/403
-fn api(a: &ureq::Agent, base: &str) -> Result<Value, String> {
+fn api(a: &ureq::Agent, base: &str) -> Result<Value, String> { api_with(a, base, |t| serde_json::from_str(t).map_err(|e| format!("json: {e}"))) }
+
+/// every field that `parse_track` and `has_stream` read
+const TRACK_FIELDS: [&str; 17] = ["collection", "id", "title", "policy", "user", "username", "full_duration", "duration", "permalink_url", "artwork_url",
+    "media", "transcodings", "format", "protocol", "mime_type", "preset", "kind"];
+
+fn api_with(a: &ureq::Agent, base: &str, parse: impl Fn(&str) -> Result<Value, String>) -> Result<Value, String> {
     let label = endpoint_label(base);
     for attempt in 0..2 {
         let cid = client_id(a, attempt == 1)?;
         let sep = if base.contains('?') { '&' } else { '?' };
         match a.get(&format!("{base}{sep}client_id={cid}")).call() {
             Ok(r) => {
-                let t = r.into_string().map_err(|e| e.to_string())?;
-                return serde_json::from_str(&t).map_err(|e| format!("json: {e}"));
+                return parse(&body_text(r)?);
             }
             Err(ureq::Error::Status(c, _)) if (c == 401 || c == 403) && attempt == 0 => continue,
             Err(ureq::Error::Status(404, _)) => return Err(format!("soundcloud: not found (404 from {label})")),
@@ -228,7 +264,7 @@ pub fn has_stream(v: &Value) -> bool {
 
 pub fn search(q: &str, limit: usize) -> Result<Vec<ScTrack>, String> {
     let a = agent();
-    let v = api(&a, &format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={}", enc(q), limit))?;
+    let v = api_with(&a, &format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={}", enc(q), limit), |t| super::slimjson::parse(t, &TRACK_FIELDS))?;
     Ok(v["collection"].as_array().map(|c| c.iter().filter_map(parse_track).collect()).unwrap_or_default())
 }
 
@@ -236,7 +272,7 @@ pub fn search(q: &str, limit: usize) -> Result<Vec<ScTrack>, String> {
 /// `scsearch:` never pick a track that will fail at playback.
 pub fn search_streamable(q: &str, limit: usize) -> Result<Vec<ScTrack>, String> {
     let a = agent();
-    let v = api(&a, &format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={}", enc(q), limit))?;
+    let v = api_with(&a, &format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={}", enc(q), limit), |t| super::slimjson::parse(t, &TRACK_FIELDS))?;
     Ok(v["collection"].as_array()
         .map(|c| c.iter().filter(|t| has_stream(t)).filter_map(parse_track).collect())
         .unwrap_or_default())

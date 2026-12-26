@@ -106,6 +106,7 @@ dependencies = [
  "realfft",
  "rtrb",
  "rubato",
+ "serde",
  "serde_json",
  "symphonia",
  "tracing",

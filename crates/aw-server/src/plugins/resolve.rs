@@ -6,7 +6,7 @@
 //! Runs on the producer thread (blocking). A match is reused for some hours, or until it cannot be opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
 use super::{soundcheck::{self, Mode, Verdict}, util, youtubemusic};
-use aw_engine::sources::{soundcloud::{self as sc, ScTrack}, SKIP_MARK};
+use aw_engine::sources::{slimjson, soundcloud::{self as sc, ScTrack}, SKIP_MARK};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
@@ -745,7 +745,8 @@ fn ranked(cands: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64, n
 fn audius_search(q: &str) -> Result<Vec<Cand>, String> {
     let a = sc::agent();
     let url = format!("{AUDIUS_API}/tracks/search?query={}&limit=15&app_name={AUDIUS_APP}", sc::enc(q));
-    let v = util::get_json(&a, &url)?;
+    let v = slimjson::parse(&util::get(&a, &url, &[])?, &["data", "id", "is_streamable", "is_stream_gated", "access", "stream", "is_delete", "is_unlisted",
+        "title", "user", "name", "duration"])?;
     let mut out = Vec::new();
     for t in v["data"].as_array().into_iter().flatten() {
         let Some(id) = t["id"].as_str() else { continue };

@@ -194,7 +194,7 @@ pub(super) fn next_token(data: &Value) -> Option<String> {
 
 fn next_page(token: &str, version: &str) -> Result<Value, String> {
     let body = json!({"context": {"client": {"clientName": "WEB", "clientVersion": version, "hl": "en"}}, "continuation": token});
-    let text = sc::agent().post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+    let text = sc::new_agent(20).post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
         .set("Content-Type", "application/json").send_string(&body.to_string())
         .map_err(|e| match e { ureq::Error::Status(c, _) => format!("HTTP {c}"), ureq::Error::Transport(t) => t.kind().to_string() })?
         .into_string().map_err(|e| e.to_string())?;
