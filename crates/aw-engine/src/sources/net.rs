@@ -24,12 +24,20 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// YouTube often refuses the IPv6 addresses of hosting companies (HTTP 403 after some seconds) and answers the IPv4
+/// address of the same server, so IPv4 is tried first there. IPv6 stays as the second choice.
+fn wants_v4_first(netloc: &str) -> bool {
+    let host = netloc.rsplit_once(':').map_or(netloc, |(h, _)| h).to_ascii_lowercase();
+    host == "youtube.com" || host.ends_with(".youtube.com")
+}
+
 pub fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
     let mut all: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
     if std::env::var("AW_ALLOW_PRIVATE").map(|v| v != "1").unwrap_or(true) {
         // unit tests run their fake servers on 127.0.0.1
         all.retain(|a| is_public(a.ip()) || (cfg!(test) && a.ip().is_loopback()));
     }
+    if wants_v4_first(netloc) { all.sort_by_key(SocketAddr::is_ipv6); }
     if all.is_empty() { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "address is private or reserved")); }
     Ok(all)
 }
@@ -37,6 +45,12 @@ pub fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_youtube_is_asked_over_ipv4_first() {
+        for h in ["music.youtube.com:443", "www.YouTube.com:443", "youtube.com:443"] { assert!(wants_v4_first(h), "{h}"); }
+        for h in ["notyoutube.com:443", "youtube.com.example.org:443", "api-v2.soundcloud.com:443"] { assert!(!wants_v4_first(h), "{h}"); }
+    }
+
     #[test]
     fn blocks_internal_addresses() {
         for a in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
