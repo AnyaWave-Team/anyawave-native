@@ -47,6 +47,9 @@ const LENGTH_MS: i64 = 6_000;
 /// an altered copy of the recording: still the song, for want of a better one (unrelated audio starts at 0.40)
 const NEAR: f32 = 0.33;
 const NEAR_BASS_DB: f32 = 12.0;
+/// how much shorter or longer than the song that one may be
+const NEAR_SHORTER_MS: i64 = 30_000;
+const NEAR_LONGER_MS: i64 = 12_000;
 /// time for one song, all candidates together
 const BUDGET: Duration = Duration::from_secs(12);
 /// candidates heard at once
@@ -142,6 +145,10 @@ fn lead_ms(m: &Match, longer_ms: i64, deezer: bool, seekable: bool) -> Option<u6
     (late > 0 && late <= longer_ms + 2_000 && seekable).then_some((late - 500) as u64)
 }
 
+/// Can an upload of this length still win? If not it need not be heard: only a Deezer preview tells where the song
+/// begins in a longer one, and a part of the song is not the song.
+fn length_may_do(longer_ms: i64, deezer: bool) -> bool { longer_ms >= -NEAR_SHORTER_MS && (deezer || longer_ms <= NEAR_LONGER_MS) }
+
 /// what listening to the candidates gave
 #[derive(Default)]
 pub struct Heard<'a> {
@@ -166,6 +173,7 @@ pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Heard<'
         s.spawn(|| while let Some(c) = cands.get(next.fetch_add(1, Relaxed)) {
             if stop.load(Relaxed) { return; }
             let longer = if len_ms > 0 && c.duration_ms > 0 { c.duration_ms as i64 - len_ms as i64 } else { 0 };
+            if !length_may_do(longer, r.starts_by.is_some()) { continue; }
             let off = longer.unsigned_abs();
             // a longer upload may have a longer start
             let late = off as f64 / 1000.0;
@@ -176,7 +184,7 @@ pub fn pick<'a>(r: &Reference, cands: &'a [Cand], len_ms: u64) -> Option<Heard<'
                     let lead = if true_copy(&m) { lead_ms(&m, longer, r.starts_by.is_some(), c.url.starts_with(AUDIUS_API)) } else { None };
                     let Some(lead) = lead else {
                         // a long start would be heard before the song
-                        if m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB && (-30_000..=12_000).contains(&longer) {
+                        if m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB && (-NEAR_SHORTER_MS..=NEAR_LONGER_MS).contains(&longer) {
                             if let Ok(mut g) = near.lock() { g.push((cost(&m, off), c, m)); }
                         }
                         continue;
@@ -224,6 +232,16 @@ mod tests {
         assert_eq!(lead_ms(&at(89.32), 20_000, true, true), None, "more start than was added");
         assert_eq!(lead_ms(&at(20.0), 20_000, true, true), None);
         assert_eq!(lead_ms(&at(48.0), -20_000, true, true), None, "a part of the song");
+    }
+
+    #[test]
+    fn only_uploads_that_can_win_are_heard() {
+        assert!([-30_000, 0, 12_000].iter().all(|l| length_may_do(*l, true) && length_may_do(*l, false)));
+        assert!(length_may_do(43_000, true) && !length_may_do(43_000, false), "a music video, with and without a Deezer preview");
+        assert!(!length_may_do(-30_001, true) && !length_may_do(-30_001, false));
+        // nothing that is left out could have been a true copy
+        let m = Match { distance: 0.01, at_s: 48.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0 };
+        for l in (-90_000..90_000).step_by(500) { for d in [true, false] { assert!(length_may_do(l, d) || lead_ms(&m, l, d, true).is_none(), "{l}"); } }
     }
 
     #[test]

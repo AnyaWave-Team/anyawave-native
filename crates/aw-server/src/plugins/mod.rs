@@ -31,6 +31,7 @@
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
 //!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
 //!           AW_SOUND_CHECK=on (compare uploads with the official 30 s preview; off, or strict = never play another version)
+//!           AW_MATCH_FILE=aw-matches.json (matches found so far, reused after a restart; off = in memory only)
 //!           AW_PREFETCH=16 (searches at once when a playlist is loaded, to have its audio ready; 0 = off)
 //!           AW_PLUGIN_TIMEOUT_SECONDS=30 (a load that takes longer gives an error; 0 = no deadline)
 //!           AW_PLUGIN_MAX_PARALLEL=16 (loads running at the same time; more get "busy"; 0 = no limit)
@@ -52,6 +53,7 @@ mod bandcamp;
 mod deezer;
 mod health;
 mod joox;
+mod matchfile;
 mod mixcloud;
 mod qqmusic;
 mod radio;
@@ -200,6 +202,9 @@ fn run_with_deadline<T: Send + 'static>(d: Duration, f: impl FnOnce() -> T + Sen
     }
 }
 
+/// the server stops: keep what was found
+pub fn shutdown() { resolve::save_now(); }
+
 /// Build the plugin list, print it, and install the audio resolver hook into the engine.
 pub fn init() {
     let want: Vec<String> = match std::env::var("AW_PLUGINS") {
@@ -251,6 +256,10 @@ pub fn init() {
     }
     remote::start(remote_plugins);
     bootlog::ok("Audio matching", &resolve::describe());
+    match resolve::open_file() {
+        Ok(t) => bootlog::ok("Known matches (AW_MATCH_FILE)", &t),
+        Err(t) => bootlog::warn("Known matches (AW_MATCH_FILE)", &t),
+    }
     if let Some((fine, text)) = ytdirect::describe() {
         let name = "YouTube direct audio (AW_YOUTUBE_DIRECT)";
         if fine { bootlog::ok(name, &text); } else { bootlog::warn(name, &text); }

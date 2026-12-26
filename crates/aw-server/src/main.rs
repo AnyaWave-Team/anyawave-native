@@ -271,6 +271,7 @@ async fn main() {
             tracing::info!("shutdown signal received: closing voice connections");
             shutdown_all(&app);
             stop.store(true, Relaxed);
+            plugins::shutdown();
             tokio::time::sleep(Duration::from_millis(500)).await;
             std::process::exit(0);
         });

@@ -3,16 +3,18 @@
 //! By sound (soundcheck.rs, AW_SOUND_CHECK): names cannot tell a cover from the song, so the best candidates of both are
 //! compared with the official preview, and a true copy replaces the match by name. That runs on a thread of its own; the
 //! player waits a few seconds for it at most, and it starts early for a loaded track and for the next one of a playlist.
-//! Runs on the producer thread (blocking). A match is reused for some hours, or until it cannot be opened. Misses are remembered for a few minutes so a
+//! Runs on the producer thread (blocking). A match is reused, also after a restart (matchfile.rs), until it is old or cannot be
+//! opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
-use super::{soundcheck::{self, Mode, Verdict}, util, youtubemusic};
+use super::{matchfile, soundcheck::{self, Mode, Verdict}, util, youtubemusic};
 use aw_engine::sources::{slimjson, soundcloud::{self as sc, ScTrack}, SKIP_MARK};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{mpsc, Condvar, Mutex, OnceLock},
-    time::{Duration, Instant},
+    path::PathBuf,
+    sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Condvar, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const PREFIX: &str = "aw-resolve:";
@@ -20,31 +22,56 @@ static CACHE: Mutex<Option<HashMap<String, Hit>>> = Mutex::new(None);
 static MISSES: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
 
 /// a match in the cache
-struct Hit {
-    at: Instant,
-    url: String,
+pub(super) struct Hit {
+    pub at: SystemTime,
+    pub url: String,
     /// None: only matched by name so far
-    sound: Option<Verdict>,
+    pub sound: Option<Verdict>,
     /// what else could be the song, kept until the sound is compared
-    cands: Vec<Cand>,
+    pub cands: Vec<Cand>,
 }
 
 impl Hit {
-    fn fresh(&self) -> bool { self.at.elapsed() < HIT_TTL }
+    pub fn fresh(&self) -> bool {
+        let ttl = match self.sound {
+            Some(Verdict::TrueCopy) => COPY_TTL,
+            Some(_) => OTHER_TTL,
+            None => NAME_TTL,
+        };
+        self.at.elapsed().map_or(true, |age| age < ttl)
+    }
+}
+
+/// What the caches know a track by. Not the token itself: that can carry a last-resort URL, and Deezer signs its links
+/// anew at every load, so the same song would never be found again.
+fn key_of(token: &str) -> String {
+    decode_token(token).map_or_else(|_| token.to_string(), |w| [w.src, w.title, w.author, w.len_ms.to_string()].join("\t"))
 }
 
 fn cache_put(token: &str, hit: Hit) {
     let Ok(mut g) = CACHE.lock() else { return };
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() >= CACHE_MAX { m.retain(|_, h| h.fresh()); }
-    if m.len() >= CACHE_MAX { m.clear(); }
+    if m.len() >= CACHE_MAX {
+        let mut ages: Vec<SystemTime> = m.values().map(|h| h.at).collect();
+        ages.sort_unstable();
+        let old = ages[ages.len() / 4];
+        m.retain(|_, h| h.at > old);
+    }
+    let key = key_of(token);
     // a slow search by name must not replace what the sound has settled
-    if hit.sound.is_none() && m.get(token).is_some_and(|h| h.fresh() && h.sound.is_some()) { return; }
-    m.insert(token.to_string(), hit);
+    if hit.sound.is_none() && m.get(&key).is_some_and(|h| h.fresh() && h.sound.is_some()) { return; }
+    m.insert(key, hit);
+    drop(g);
+    save_soon();
 }
 
-/// how long a match is reused
-const HIT_TTL: Duration = Duration::from_secs(6 * 3600);
+/// how long a match is reused: a true copy cannot get better, for the others a better upload may appear
+const COPY_TTL: Duration = Duration::from_secs(30 * 86_400);
+const OTHER_TTL: Duration = Duration::from_secs(2 * 86_400);
+const NAME_TTL: Duration = Duration::from_secs(86_400);
+/// changes are collected this long before the file is written
+const SAVE_DELAY: Duration = Duration::from_secs(60);
 /// how long a "no match" answer is remembered
 const MISS_TTL: Duration = Duration::from_secs(300);
 /// stop trying new searches after this long (the player is waiting for audio)
@@ -126,14 +153,15 @@ fn resolve_core(u: &str) -> Option<Result<String, String>> {
 
 /// The match by name. `cands` gets the uploads worth comparing by sound.
 fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
+    let key = key_of(rest);
     if let Ok(g) = CACHE.lock() {
-        if let Some(h) = g.as_ref().and_then(|m| m.get(rest)).filter(|h| h.fresh()) {
+        if let Some(h) = g.as_ref().and_then(|m| m.get(&key)).filter(|h| h.fresh()) {
             cands.clone_from(&h.cands);
             return Ok(h.url.clone());
         }
     }
     if let Ok(g) = MISSES.lock() {
-        if let Some((t, msg)) = g.as_ref().and_then(|m| m.get(rest)) {
+        if let Some((t, msg)) = g.as_ref().and_then(|m| m.get(&key)) {
             if t.elapsed() < MISS_TTL { return Err(msg.clone()); }
         }
     }
@@ -143,7 +171,7 @@ fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
         Ok((_, false)) => {}
         Ok((url, true)) => {
             let keep = if soundcheck::mode() == Mode::Off { Vec::new() } else { cands.clone() };
-            cache_put(rest, Hit { at: Instant::now(), url: url.clone(), sound: None, cands: keep });
+            cache_put(rest, Hit { at: SystemTime::now(), url: url.clone(), sound: None, cands: keep });
         }
         Err((msg, cacheable)) => {
             if *cacheable {
@@ -151,7 +179,7 @@ fn by_name(rest: &str, cands: &mut Vec<Cand>) -> Result<String, String> {
                     let m = g.get_or_insert_with(HashMap::new);
                     if m.len() >= 500 { m.retain(|_, (t, _)| t.elapsed() < MISS_TTL); }
                     if m.len() >= 500 { m.clear(); }
-                    m.insert(rest.to_string(), (Instant::now(), msg.clone()));
+                    m.insert(key, (Instant::now(), msg.clone()));
                 }
             }
         }
@@ -171,12 +199,13 @@ const SOUND_JOBS_AHEAD: usize = 1;
 /// the next track of a playlist is compared this long after the one before it was opened, when that one has its audio
 const NEXT_DELAY: Duration = Duration::from_secs(8);
 
+/// what is being compared, by key
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static FINISHED: Condvar = Condvar::new();
-/// playlist order: hash of a token -> the token after it
+/// playlist order: hash of a track -> the token after it
 static FOLLOWS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 
-/// takes the token out of RUNNING and wakes who waits, also when the comparison panics
+/// takes the track out of RUNNING and wakes who waits, also when the comparison panics
 struct Running(String);
 
 impl Running {
@@ -184,38 +213,39 @@ impl Running {
     fn start(token: &str, max: usize) -> Option<Self> {
         let mut g = RUNNING.lock().ok()?;
         let set = g.get_or_insert_with(HashSet::new);
-        (set.len() < max && set.insert(token.to_string())).then(|| Self(token.to_string()))
+        let key = key_of(token);
+        (set.len() < max && set.insert(key.clone())).then(|| Self(key))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(s) = RUNNING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { s.remove(&self.0); }
+        if let Some(m) = RUNNING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { m.remove(&self.0); }
         FINISHED.notify_all();
     }
 }
 
 fn verdict(token: &str) -> Option<(String, Verdict)> {
     let g = CACHE.lock().ok()?;
-    let h = g.as_ref()?.get(token).filter(|h| h.fresh())?;
+    let h = g.as_ref()?.get(&key_of(token)).filter(|h| h.fresh())?;
     Some((h.url.clone(), h.sound?))
 }
 
 fn missed(token: &str) -> bool {
-    MISSES.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(token).is_some_and(|(t, _)| t.elapsed() < MISS_TTL)))
+    MISSES.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(&key_of(token)).is_some_and(|(t, _)| t.elapsed() < MISS_TTL)))
 }
 
 /// Starts the comparison for `token` on its own thread. The uploads found by name are sent to the returned channel.
 fn start_comparison(token: &str, max: usize) -> Option<mpsc::Sender<Vec<Cand>>> {
     let run = Running::start(token, max)?;
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new().name("aw-sound".to_string()).spawn(move || compare_sound(run, rx)).ok()?;
+    let token = token.to_string();
+    std::thread::Builder::new().name("aw-sound".to_string()).spawn(move || compare_sound(run, &token, rx)).ok()?;
     Some(tx)
 }
 
-fn compare_sound(run: Running, named: mpsc::Receiver<Vec<Cand>>) {
+fn compare_sound(_run: Running, token: &str, named: mpsc::Receiver<Vec<Cand>>) {
     soundcheck::be_nice();
-    let token = &run.0;
     let Ok(want) = wanted(token) else { return };
     let pairs = parse_pairs(&want.src, &want.title, &want.author);
     let full = norm(&format!("{} {}", want.title, want.author));
@@ -269,11 +299,11 @@ fn compare_sound(run: Running, named: mpsc::Receiver<Vec<Cand>>) {
     }
     let url = url.or(near.map(|(_, u)| u)).or_else(|| {
         let _ = named.recv();       // the sender is gone once the match by name is in the cache
-        CACHE.lock().ok().and_then(|g| Some(g.as_ref()?.get(token)?.url.clone()))
+        CACHE.lock().ok().and_then(|g| Some(g.as_ref()?.get(&key_of(token))?.url.clone()))
     });
     if sound == Verdict::NoTrueCopy { tracing::info!("resolve: \"{}\": none of {heard} uploads is a true copy", want.title); }
     // without a match by name or by sound the track stays a miss
-    if let Some(url) = url { cache_put(token, Hit { at: Instant::now(), url, sound: Some(sound), cands: Vec::new() }); }
+    if let Some(url) = url { cache_put(token, Hit { at: SystemTime::now(), url, sound: Some(sound), cands: Vec::new() }); }
 }
 
 /// play time: the true copy if it is known or found in time, else the match by name
@@ -289,7 +319,8 @@ fn by_sound(token: &str) -> Result<String, String> {
     let named = search_aside(token, start_comparison(token, SOUND_JOBS).unwrap_or_else(|| mpsc::channel().0));
     let wait = if soundcheck::mode() == Mode::Strict { SOUND_WAIT_STRICT } else { SOUND_WAIT };
     if let Ok(g) = RUNNING.lock() {
-        let _ = FINISHED.wait_timeout_while(g, wait.saturating_sub(t0.elapsed()), |r| r.as_ref().is_some_and(|s| s.contains(token)));
+        let key = key_of(token);
+        let _ = FINISHED.wait_timeout_while(g, wait.saturating_sub(t0.elapsed()), |r| r.as_ref().is_some_and(|s| s.contains(&key)));
     }
     match verdict(token) {
         Some((url, v)) => answer(url, Some(v)),
@@ -320,7 +351,7 @@ pub fn prepare(url: &str) {
 fn hash_of(token: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    token.hash(&mut h);
+    key_of(token).hash(&mut h);
     h.finish()
 }
 
@@ -347,7 +378,54 @@ fn prepare_next(token: &str) {
 /// engine hook: the audio matched for `u` could not be opened (deleted, made private, ...), so search again next time
 pub fn forget(u: &str) {
     let Some(token) = u.find(PREFIX).map(|i| &u[i + PREFIX.len()..]) else { return };
-    if let Ok(mut g) = CACHE.lock() { if let Some(m) = g.as_mut() { m.remove(token); } }
+    let gone = CACHE.lock().is_ok_and(|mut g| g.as_mut().is_some_and(|m| m.remove(&key_of(token)).is_some()));
+    if gone { save_soon(); }
+}
+
+// ------------------------------------------------------------------ the matches on disk
+/// set once by `open_file`; without it (tests, AW_MATCH_FILE=off) nothing is written
+static FILE: OnceLock<PathBuf> = OnceLock::new();
+/// a save is on its way
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+/// settings that change what is found
+fn file_settings() -> String { format!("sound={} audius={}", soundcheck::mode() != Mode::Off, fallback_enabled()) }
+
+/// Reads the matches of the last run and keeps the file up to date from now on. The text is for the start-up log.
+pub fn open_file() -> Result<String, String> {
+    let Some(path) = matchfile::path() else { return Ok("in memory only (AW_MATCH_FILE=off)".into()) };
+    let shown = path.display().to_string();
+    let old = matchfile::read(&path).and_then(|t| t.map_or(Ok(HashMap::new()), |t| matchfile::from_text(&t, &file_settings())));
+    let (known, trouble) = match old { Ok(m) => (m, None), Err(e) => (HashMap::new(), Some(e)) };
+    // said once here, not at every save: a container often may not write to its folder
+    let writable = matchfile::write(&path, &matchfile::to_text(&known, &file_settings()));
+    let n = known.len();
+    if let Ok(mut g) = CACHE.lock() { g.get_or_insert_with(HashMap::new).extend(known); }
+    if let Err(e) = writable { return Err(format!("{shown} cannot be written ({e}), kept in memory only")); }
+    let _ = FILE.set(path);
+    match trouble {
+        Some(e) => Err(format!("{shown}: {e}, starting with an empty list")),
+        None => Ok(format!("{shown}, {n} known (AW_MATCH_FILE=off to disable)")),
+    }
+}
+
+fn save_soon() {
+    if FILE.get().is_none() || SAVING.swap(true, Relaxed) { return; }
+    let started = std::thread::Builder::new().name("aw-matches".to_string()).spawn(|| {
+        std::thread::sleep(SAVE_DELAY);
+        save_now();
+    });
+    if started.is_err() { SAVING.store(false, Relaxed); }
+}
+
+/// Writes the matches if there are new ones. Also called when the server stops.
+pub fn save_now() {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    // cleared first: a match that comes in from here on starts the next save
+    let (Some(path), true) = (FILE.get(), SAVING.swap(false, Relaxed)) else { return };
+    let Some(text) = CACHE.lock().ok().and_then(|g| Some(matchfile::to_text(g.as_ref()?, &file_settings()))) else { return };
+    if let Err(e) = matchfile::write(path, &text) { tracing::warn!("resolve: cannot write {}: {e}", path.display()); }
 }
 
 // ------------------------------------------------------------------ matching ahead of time
@@ -391,7 +469,7 @@ pub fn prefetch(urls: impl IntoIterator<Item = String>) {
 
 /// already matched, or recently found to have no match
 fn known(token: &str) -> bool {
-    CACHE.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(token).is_some_and(Hit::fresh)))
+    CACHE.lock().is_ok_and(|g| g.as_ref().is_some_and(|m| m.get(&key_of(token)).is_some_and(Hit::fresh)))
         || missed(token)
 }
 
@@ -923,7 +1001,7 @@ mod tests {
 
     #[test]
     fn a_late_search_by_name_does_not_replace_the_true_copy() {
-        let hit = |url: &str, sound| Hit { at: Instant::now(), url: url.into(), sound, cands: vec![] };
+        let hit = |url: &str, sound| Hit { at: SystemTime::now(), url: url.into(), sound, cands: vec![] };
         cache_put("late-test", hit("https://true", Some(Verdict::TrueCopy)));
         cache_put("late-test", hit("https://name", None));
         assert_eq!(verdict("late-test"), Some(("https://true".to_string(), Verdict::TrueCopy)));
@@ -931,6 +1009,20 @@ mod tests {
         cache_put("late-test", hit("https://name", None));
         assert_eq!(verdict("late-test"), None, "matched by name only: not settled");
         assert!(known("late-test"));
+    }
+
+    #[test]
+    fn a_song_is_known_again_when_its_last_resort_url_is_signed_anew() {
+        let token = |f| play_url_with_fallback("deezer", "Signed", "Artist", 1000, f).strip_prefix(PREFIX).unwrap().to_string();
+        let (a, b) = (token(Some("https://cdn.example/p.mp3?exp=1")), token(Some("https://cdn.example/p.mp3?exp=2")));
+        assert_ne!(a, b);
+        cache_put(&a, Hit { at: SystemTime::now(), url: "https://song".into(), sound: Some(Verdict::TrueCopy), cands: vec![] });
+        assert_eq!(verdict(&b), Some(("https://song".to_string(), Verdict::TrueCopy)));
+        assert_eq!(verdict(&token(None)).map(|v| v.1), Some(Verdict::TrueCopy));
+        let other = play_url("deezer", "Signed", "Artist", 2000);
+        assert_eq!(verdict(other.strip_prefix(PREFIX).unwrap()), None, "another length is another track");
+        forget(&format!("{PREFIX}{b}"));
+        assert_eq!(verdict(&a), None);
     }
 
     #[test]
@@ -956,7 +1048,7 @@ mod tests {
     #[test]
     fn a_match_that_cannot_be_opened_is_forgotten() {
         let token = "forget-test";
-        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(token.into(), Hit { at: Instant::now(), url: "https://x".into(), sound: None, cands: vec![] });
+        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(token.into(), Hit { at: SystemTime::now(), url: "https://x".into(), sound: None, cands: vec![] });
         assert_eq!(resolve_core(&format!("{PREFIX}{token}")), Some(Ok("https://x".into())));
         forget(&format!("aw-youtube:dQw4w9WgXcQ:{PREFIX}{token}"));
         assert!(!known(token));

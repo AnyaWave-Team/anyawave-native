@@ -16,6 +16,9 @@ use symphonia::core::{codecs::{DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS}
 const RATE: f64 = 5512.5;
 const WIN: usize = 2048;
 const HOP: usize = 64;
+/// Of an upload only every so many prints are made: they overlap by 97 %, and the preview has all of its own, so the place
+/// is still found to 11.6 ms. That is a quarter of the work.
+const EVERY: usize = 8;
 /// taps of the low-pass in front of the rate change, and how finely its positions are tabulated
 const TAPS: usize = 128;
 const PHASES: usize = 32;
@@ -29,6 +32,8 @@ const MIN_REF_PRINTS: usize = 12 * 86;
 #[derive(Default, Clone)]
 pub struct Print {
     bits: Vec<u32>,
+    /// `bits` holds one of so many prints
+    every: usize,
     /// energy per band, one entry per METER samples
     bands: Vec<[f32; 4]>,
     /// seconds per entry of `bands`
@@ -36,7 +41,9 @@ pub struct Print {
 }
 
 impl Print {
-    pub fn seconds(&self) -> f64 { self.bits.len() as f64 * HOP as f64 / RATE }
+    /// how many prints long the audio is
+    fn len(&self) -> usize { self.bits.len() * self.every }
+    pub fn seconds(&self) -> f64 { self.len() as f64 * HOP as f64 / RATE }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +69,9 @@ struct Printer {
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
     edges: Vec<usize>,
-    prev: Option<[f32; 33]>,
+    /// the energies of the last window, and the number of the next one
+    prev: [f32; 33],
+    nr: usize,
     meter_in: Vec<f32>,
     meter_fft: Arc<dyn RealToComplex<f32>>,
     meter_window: Vec<f32>,
@@ -71,24 +80,48 @@ struct Printer {
 
 fn hann(n: usize) -> Vec<f32> { (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()).collect() }
 
+// The loops below are plain and in lanes: the compiler may not reorder a plain float sum, so that takes one step at a time,
+// and iterator adapters are compiled apart, without the instructions `push` asks for. The results do not depend on them.
+#[inline(always)]
 fn energy(bins: &[realfft::num_complex::Complex<f32>], from: usize, to: usize) -> f32 {
     let bins = &bins[from.min(bins.len() - 1)..to.max(from + 1).min(bins.len())];
-    // four sums side by side, see `dot`
-    let (four, rest) = (bins.chunks_exact(4), bins.chunks_exact(4).remainder());
-    let mut s = [0f32; 4];
-    for c in four { for i in 0..4 { s[i] += c[i].re * c[i].re + c[i].im * c[i].im; } }
-    s.iter().sum::<f32>() + rest.iter().map(|c| c.norm_sqr()).sum::<f32>()
+    let (mut s, mut at) = ([0f32; 4], 0);
+    while at + 4 <= bins.len() {
+        let c = &bins[at..at + 4];
+        let mut i = 0;
+        while i < 4 { s[i] += c[i].re * c[i].re + c[i].im * c[i].im; i += 1; }
+        at += 4;
+    }
+    let mut sum = s[0] + s[1] + s[2] + s[3];
+    while at < bins.len() { sum += bins[at].re * bins[at].re + bins[at].im * bins[at].im; at += 1; }
+    sum
 }
 
-/// sum of products, in eight lanes: the compiler may not reorder a plain float sum, so that takes one step at a time
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut s = [0f32; 8];
-    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) { for i in 0..8 { s[i] += x[i] * y[i]; } }
-    s.iter().sum()
+/// sum of products
+#[inline(always)]
+fn dot(a: &[f32], b: &[f32; TAPS]) -> f32 {
+    let a = &a[..TAPS];
+    let (mut s, mut at) = ([0f32; 8], 0);
+    while at < TAPS {
+        let mut i = 0;
+        while i < 8 { s[i] += a[at + i] * b[at + i]; i += 1; }
+        at += 8;
+    }
+    s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7]
+}
+
+/// out = a * w
+#[inline(always)]
+fn windowed(out: &mut [f32], a: &[f32], w: &[f32]) {
+    let n = out.len();
+    let (a, w) = (&a[..n], &w[..n]);
+    let mut i = 0;
+    while i < n { out[i] = a[i] * w[i]; i += 1; }
 }
 
 impl Printer {
-    fn new(rate: u32) -> Self {
+    /// `every`: 1 for a preview, EVERY for an upload
+    fn new(rate: u32, every: usize) -> Self {
         let rate_f = rate as f64;
         let cut = 2600.0 / rate_f;                       // cycles per source sample
         let mid = (TAPS / 2) as f64;
@@ -105,17 +138,29 @@ impl Printer {
         let mut planner = RealFftPlanner::<f32>::new();
         let bin = |hz: f32| (hz * METER as f32 / rate as f32) as usize;
         Self {
-            out: Print { meter_s: METER as f64 / rate_f, ..Default::default() },
+            out: Print { every, meter_s: METER as f64 / rate_f, ..Default::default() },
             kernel, step: rate_f / RATE, src: Vec::new(), pos: 0.0, low: Vec::new(),
             fft: planner.plan_fft_forward(WIN), window: hann(WIN),
             edges: (0..=33).map(|i| (300.0 * (2000f32 / 300.0).powf(i as f32 / 33.0) * WIN as f32 / RATE as f32) as usize).collect(),
-            prev: None, meter_in: Vec::new(), meter_fft: planner.plan_fft_forward(METER), meter_window: hann(METER),
+            prev: [0.0; 33], nr: 0, meter_in: Vec::new(), meter_fft: planner.plan_fft_forward(METER), meter_window: hann(METER),
             meter_edges: BANDS.map(|(a, b)| (bin(a), bin(b))),
         }
     }
 
     /// interleaved samples of any channel count
     fn push(&mut self, x: &[f32], ch: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx")]
+            unsafe fn fast(p: &mut Printer, x: &[f32], ch: usize) { p.push_any(x, ch) }
+            // SAFETY: the instructions are there
+            if std::arch::is_x86_feature_detected!("avx") { return unsafe { fast(self, x, ch) }; }
+        }
+        self.push_any(x, ch)
+    }
+
+    #[inline(always)]
+    fn push_any(&mut self, x: &[f32], ch: usize) {
         let ch = ch.max(1);
         let used = ch.min(2);                             // surround: the front pair
         let mono = x.chunks_exact(ch).map(|f| f[..used].iter().sum::<f32>() / used as f32);
@@ -136,11 +181,14 @@ impl Printer {
         self.prints();
     }
 
+    #[inline(always)]
     fn meter(&mut self) {
+        if self.meter_in.len() < METER { return; }
         let mut at = 0;
+        let mut b = vec![0f32; METER];
         let mut spec = self.meter_fft.make_output_vec();
         while at + METER <= self.meter_in.len() {
-            let mut b: Vec<f32> = self.meter_in[at..at + METER].iter().zip(&self.meter_window).map(|(a, w)| a * w).collect();
+            windowed(&mut b, &self.meter_in[at..at + METER], &self.meter_window);
             if self.meter_fft.process(&mut b, &mut spec).is_ok() {
                 self.out.bands.push(self.meter_edges.map(|(a, z)| energy(&spec, a, z)));
             }
@@ -149,22 +197,29 @@ impl Printer {
         self.meter_in.drain(..at);
     }
 
+    #[inline(always)]
     fn prints(&mut self) {
+        if self.low.len() < WIN { return; }
         let mut at = 0;
         let mut spec = self.fft.make_output_vec();
         let mut b = vec![0f32; WIN];
         while at + WIN <= self.low.len() {
-            for (o, (a, w)) in b.iter_mut().zip(self.low[at..at + WIN].iter().zip(&self.window)) { *o = a * w; }
-            if self.fft.process(&mut b, &mut spec).is_ok() {
+            // print n is made of the windows n and n + 1
+            let (first, second) = (self.nr % self.out.every == 0, self.nr > 0 && (self.nr - 1) % self.out.every == 0);
+            if first || second {
+                windowed(&mut b, &self.low[at..at + WIN], &self.window);
+                // cannot fail: the lengths are right
+                let _ = self.fft.process(&mut b, &mut spec);
                 let mut e = [0f32; 33];
                 for (m, v) in e.iter_mut().enumerate() { *v = energy(&spec, self.edges[m], self.edges[m + 1]); }
-                if let Some(p) = &self.prev {
-                    let mut h = 0u32;
+                if second {
+                    let (p, mut h) = (&self.prev, 0u32);
                     for m in 0..32 { if e[m] - e[m + 1] - (p[m] - p[m + 1]) > 0.0 { h |= 1 << m; } }
                     self.out.bits.push(h);
                 }
-                self.prev = Some(e);
+                self.prev = e;
             }
+            self.nr += 1;
             at += HOP;
         }
         self.low.drain(..at);
@@ -173,7 +228,7 @@ impl Printer {
 
 /// Decodes `url` and hands the growing print to `more` about every five seconds of audio; it stops when `more` says
 /// false, after `max_s` of audio, or at `deadline` (an error, because the answer would be about half a song).
-fn listen(url: &str, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print) -> bool) -> Result<Print, String> {
+fn listen(url: &str, every: usize, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print) -> bool) -> Result<Print, String> {
     let (src, ext) = open_url(url)?;
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
@@ -188,7 +243,7 @@ fn listen(url: &str, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print)
     let mut asked = 0.0;
     while let Some((x, rate, ch)) = next_block(&mut format, &mut dec, track.id, &mut sbuf)? {
         if Instant::now() > deadline { return Err("comparing took too long".into()); }
-        let (pr, r) = p.get_or_insert_with(|| (Printer::new(rate), rate));
+        let (pr, r) = p.get_or_insert_with(|| (Printer::new(rate, every), rate));
         if *r != rate { return Err("the sample rate changes".into()); }
         pr.push(&x, ch);
         let s = pr.out.seconds();
@@ -203,17 +258,28 @@ fn listen(url: &str, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print)
 
 /// Print of an official preview. Blocking.
 pub fn reference(url: &str, timeout: Duration) -> Result<Print, String> {
-    let p = listen(url, 60.0, Instant::now() + timeout, |_| true)?;
+    let p = listen(url, 1, 60.0, Instant::now() + timeout, |_| true)?;
     if p.bits.len() < MIN_REF_PRINTS { return Err("the preview is too short".into()); }
     Ok(p)
 }
 
+/// The prints of a preview (all of them), sorted by the place in the grid of an upload's prints that they fall on.
+struct Combs { by_phase: Vec<Vec<u32>>, len: usize }
+
+impl Combs {
+    fn new(bits: &[u32]) -> Self {
+        let n = bits.len() / EVERY;
+        Self { by_phase: (0..EVERY).map(|p| bits.iter().skip(p).step_by(EVERY).take(n).copied().collect()).collect(), len: bits.len() }
+    }
+}
+
 /// best place of `r` among the starts `from..` of `c`: (distance, start)
-fn slide(r: &[u32], c: &[u32], from: usize) -> Option<(f32, usize)> {
+fn slide(r: &Combs, c: &Print, from: usize) -> Option<(f32, usize)> {
+    debug_assert_eq!(c.every, EVERY);
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "popcnt")]
-        unsafe fn fast(r: &[u32], c: &[u32], from: usize) -> Option<(f32, usize)> { slide_any(r, c, from) }
+        unsafe fn fast(r: &Combs, c: &Print, from: usize) -> Option<(f32, usize)> { slide_any(r, c, from) }
         // SAFETY: the instruction is there
         if std::arch::is_x86_feature_detected!("popcnt") { return unsafe { fast(r, c, from) }; }
     }
@@ -221,20 +287,22 @@ fn slide(r: &[u32], c: &[u32], from: usize) -> Option<(f32, usize)> {
 }
 
 #[inline(always)]
-fn slide_any(r: &[u32], c: &[u32], from: usize) -> Option<(f32, usize)> {
-    if r.is_empty() || c.len() < r.len() { return None; }
+fn slide_any(r: &Combs, c: &Print, from: usize) -> Option<(f32, usize)> {
+    let n = r.by_phase[0].len();
+    if n == 0 { return None; }
     let mut best: Option<(u32, usize)> = None;
     // plain loops: iterator adapters are compiled apart, without the instruction that `slide` asks for
     let mut o = from;
-    while o + r.len() <= c.len() {
-        let at = &c[o..o + r.len()];
+    while o + r.len <= c.len() {
+        // the first print of the upload at or after the start `o`
+        let k = o.div_ceil(EVERY);
+        let (x, at) = (&r.by_phase[k * EVERY - o][..n], &c.bits[k..k + n]);
         let (mut d, mut i) = (0, 0);
-        while i < r.len() { d += (r[i] ^ at[i]).count_ones(); i += 4; }
+        while i < n { d += (x[i] ^ at[i]).count_ones(); i += 1; }
         if best.is_none_or(|(b, _)| d < b) { best = Some((d, o)); }
         o += 1;
     }
-    let n = r.len().div_ceil(4) as f32 * 32.0;
-    best.map(|(d, o)| (d as f32 / n, o))
+    best.map(|(d, o)| (d as f32 / (n as f32 * 32.0), o))
 }
 
 fn band_levels(p: &Print, from_s: f64, len_s: f64) -> [f32; 4] {
@@ -253,7 +321,7 @@ fn matched(r: &Print, c: &Print, distance: f32, at: usize) -> Match {
 
 /// prints of the start of the preview (8 s) that must show up by `give_up_s`, and how well
 const START_PRINTS: usize = 8 * 86;
-const START_DISTANCE: f32 = 0.36;
+const START_DISTANCE: f32 = 0.38;
 
 /// How far to read an upload. Reading it all costs a download and a second of CPU time.
 pub struct Limits<'a> {
@@ -272,20 +340,21 @@ pub fn compare(r: &Print, url: &str, lim: &Limits) -> Result<Match, String> {
     let clear = lim.clear;
     let (mut best, mut next): (Option<(f32, usize)>, usize) = (None, 0);
     let mut started = false;
+    let (whole, start) = (Combs::new(&r.bits), Combs::new(&r.bits[..START_PRINTS.min(r.bits.len())]));
     let mut look = |c: &Print| {
         if lim.stop.load(Relaxed) { return false; }
         if !started && c.seconds() >= lim.give_up_s {
-            started = slide(&r.bits[..START_PRINTS.min(r.bits.len())], &c.bits, 0).is_some_and(|(d, _)| d < START_DISTANCE);
+            started = slide(&start, c, 0).is_some_and(|(d, _)| d < START_DISTANCE);
             if !started { return false; }
         }
-        if let Some((d, o)) = slide(&r.bits, &c.bits, next) {
-            next = c.bits.len() - r.bits.len() + 1;
+        if let Some((d, o)) = slide(&whole, c, next) {
+            next = c.len() - r.bits.len() + 1;
             if best.is_none_or(|(b, _)| d < b) { best = Some((d, o)); }
         }
         // a clear match near the end of what was read may still get better with the next bits
         best.is_none_or(|(d, o)| d >= clear || next < o + 90)
     };
-    let c = listen(url, lim.max_s, lim.deadline, &mut look)?;
+    let c = listen(url, EVERY, lim.max_s, lim.deadline, &mut look)?;
     look(&c);
     best.map(|(d, o)| matched(r, &c, d, o)).ok_or_else(|| "the preview is not in it".into())
 }
@@ -307,23 +376,23 @@ mod tests {
         out
     }
 
-    fn print(x: &[f32], rate: u32) -> Print {
-        let mut p = Printer::new(rate);
+    fn print(x: &[f32], rate: u32, every: usize) -> Print {
+        let mut p = Printer::new(rate, every);
         // odd block sizes, two equal channels
         for b in x.chunks(1153) { p.push(&b.iter().flat_map(|v| [*v, *v]).collect::<Vec<_>>(), 2); }
         p.out
     }
 
     fn against(preview: &Print, upload: &[f32], rate: u32) -> Match {
-        let c = print(upload, rate);
-        let (d, at) = slide(&preview.bits, &c.bits, 0).unwrap();
+        let c = print(upload, rate, EVERY);
+        let (d, at) = slide(&Combs::new(&preview.bits), &c, 0).unwrap();
         matched(preview, &c, d, at)
     }
 
     #[test]
     fn a_copy_is_found_at_its_place_and_other_audio_is_not() {
         let song = tune(7, 60.0, 44_100, 1.0, 0.5);
-        let preview = print(&song[44_100 * 20..44_100 * 35], 44_100);
+        let preview = print(&song[44_100 * 20..44_100 * 35], 44_100, 1);
         let m = against(&preview, &song, 44_100);
         assert!(m.distance < 0.1 && (m.at_s - 20.0).abs() < 0.1, "{m:?}");
         assert!(m.bass_db.abs() < 1.0 && m.treble_db.abs() < 1.0, "{m:?}");
@@ -336,16 +405,36 @@ mod tests {
     #[test]
     fn missing_bass_is_measured() {
         let song = tune(7, 40.0, 44_100, 1.0, 0.5);
-        let preview = print(&song[44_100 * 10..44_100 * 25], 44_100);
+        let preview = print(&song[44_100 * 10..44_100 * 25], 44_100, 1);
         let m = against(&preview, &tune(7, 40.0, 44_100, 1.0, 0.005), 44_100);
         assert!(m.distance < 0.1 && m.bass_db < -20.0 && m.treble_db.abs() < 1.0, "{m:?}");
     }
 
     #[test]
+    fn an_upload_has_the_same_prints_but_fewer() {
+        let song = tune(9, 12.0, 44_100, 1.0, 0.5);
+        let (all, some) = (print(&song, 44_100, 1), print(&song, 44_100, EVERY));
+        assert_eq!(some.bits, all.bits.iter().step_by(EVERY).copied().collect::<Vec<_>>());
+        assert_eq!(some.bands, all.bands);
+        assert!((some.seconds() - all.seconds()).abs() < 0.1);
+    }
+
+    #[test]
+    fn every_start_is_tried() {
+        let all: Vec<u32> = (0..400u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+        let c = Print { bits: all.iter().step_by(EVERY).copied().collect(), every: EVERY, ..Default::default() };
+        for at in (0..=300).chain([333]) { assert_eq!(slide(&Combs::new(&all[at..at + 67]), &c, 0), Some((0.0, at)), "{at}"); }
+        assert_eq!(slide(&Combs::new(&all[333..400]), &c, 334), None);
+    }
+
+    #[test]
     fn too_little_audio_gives_no_place() {
-        assert_eq!(slide(&[1, 2, 3], &[1, 2], 0), None);
-        assert_eq!(slide(&[], &[1, 2], 0), None);
-        assert_eq!(slide(&[1, 2], &[1, 2, 3], 5), None);
-        assert_eq!(slide(&[5, 6, 7, 8, 9], &[0, 5, 6, 7, 8, 9], 0), Some((0.0, 1)));
+        let c = |n: u32| Print { bits: (0..n).collect(), every: EVERY, ..Default::default() };
+        let r = |n: u32| Combs::new(&(0..n).collect::<Vec<_>>());
+        assert_eq!(slide(&r(17), &c(2), 0), None);
+        assert_eq!(slide(&r(0), &c(2), 0), None);
+        assert_eq!(slide(&r(7), &c(2), 0), None, "less than one print of the upload");
+        assert_eq!(slide(&r(16), &c(3), 9), None);
+        assert!(slide(&r(16), &c(3), 8).is_some());
     }
 }
