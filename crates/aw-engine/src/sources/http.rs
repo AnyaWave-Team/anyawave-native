@@ -1,18 +1,20 @@
 //! HTTP source with real seeking: every seek re-opens the stream with a `Range:` request.
 //! Servers that ignore Range are still playable, just not seekable.
 //!
-//! Robustness: a background thread reads the body ahead of the decoder (about 1 MiB), so a short network hiccup
+//! Robustness: a background thread reads the body ahead of the decoder (256 KB to 1 MB), so a short network hiccup
 //! no longer drains the audio buffer (= stutter). If the connection breaks or the server cuts the body short, the
 //! thread reconnects with `Range: bytes=<position>-` (up to 4 tries with a growing pause) and carries on.
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
 
-const CHUNK: usize = 32 * 1024;
-const AHEAD_CHUNKS: usize = 32;                 // ~1 MiB downloaded in front of the decoder
+/// most bytes taken from the connection at once (a TLS record is never longer)
+const CHUNK: usize = 16 * 1024;
+const AHEAD_MIN: usize = 256 * 1024;
+const AHEAD_MAX: usize = 1024 * 1024;
 const WAITS_MS: [u64; 4] = [150, 400, 1000, 2000];
 
 type Body = Box<dyn Read + Send + Sync>;
@@ -21,8 +23,8 @@ type Body = Box<dyn Read + Send + Sync>;
 fn max_bytes() -> u64 { std::env::var("AW_MAX_SOURCE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024).saturating_mul(1 << 20) }
 
 /// pause before the next try; false = out of tries (or the reader was dropped)
-fn wait_retry(fails: &mut usize, stop: &AtomicBool) -> bool {
-    if *fails >= WAITS_MS.len() || stop.load(Relaxed) { return false; }
+fn wait_retry(fails: &mut usize, tx: &Feed) -> bool {
+    if *fails >= WAITS_MS.len() || tx.stopped() { return false; }
     std::thread::sleep(Duration::from_millis(WAITS_MS[*fails]));
     *fails += 1;
     true
@@ -35,68 +37,132 @@ fn fetch(agent: &ureq::Agent, url: &str, pos: u64) -> io::Result<Body> {
     Ok(r.into_reader())
 }
 
-/// Receiving end of the background download. (The Receiver sits in a Mutex only because symphonia needs `Sync`.)
-struct Ahead {
-    rx: Mutex<mpsc::Receiver<io::Result<Vec<u8>>>>,
-    stop: Arc<AtomicBool>,
-    cur: Vec<u8>,
-    off: usize,
-    done: bool,
+/// The bytes between the download thread and the decoder: one ring, allocated once.
+struct Ring {
+    buf: Vec<u8>,
+    head: usize,
+    len: usize,
+    /// the download is over; what is in the ring can still be read
+    over: bool,
+    error: Option<io::Error>,
+    /// the reader is gone
+    stop: bool,
 }
 
+struct Shared { ring: Mutex<Ring>, filled: Condvar, drained: Condvar, stop: AtomicBool }
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Ring> { self.ring.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+/// Writing end, owned by the download thread. The stream ends when it is dropped.
+struct Feed(Arc<Shared>);
+
+impl Feed {
+    fn stopped(&self) -> bool { self.0.stop.load(Relaxed) }
+
+    /// Waits for room. false = the reader was dropped (seek / track change).
+    fn send(&self, mut data: &[u8]) -> bool {
+        let mut r = self.0.lock();
+        while !data.is_empty() {
+            let cap = r.buf.len();
+            if r.len == cap {
+                // refill in larger pieces instead of waking up for every few bytes the decoder takes
+                while r.len > refill_at(cap) && !r.stop { r = self.0.drained.wait(r).unwrap_or_else(|e| e.into_inner()); }
+            }
+            if r.stop { return false; }
+            let at = (r.head + r.len) % cap;
+            let n = data.len().min(cap - r.len).min(cap - at);
+            r.buf[at..at + n].copy_from_slice(&data[..n]);
+            r.len += n;
+            data = &data[n..];
+            self.0.filled.notify_one();
+        }
+        !r.stop
+    }
+
+    fn fail(&self, e: io::Error) { self.0.lock().error = Some(e); }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) { self.0.lock().over = true; self.0.filled.notify_one(); }
+}
+
+/// Receiving end of the background download.
+struct Ahead(Arc<Shared>);
+
 impl Drop for Ahead {
-    fn drop(&mut self) { self.stop.store(true, Relaxed); }
+    fn drop(&mut self) {
+        self.0.stop.store(true, Relaxed);
+        self.0.lock().stop = true;
+        self.0.drained.notify_one();
+    }
+}
+
+fn ahead_ring(size: usize) -> (Feed, Ahead) {
+    let ring = Ring { buf: vec![0; size.max(1)], head: 0, len: 0, over: false, error: None, stop: false };
+    let s = Arc::new(Shared { ring: Mutex::new(ring), filled: Condvar::new(), drained: Condvar::new(), stop: AtomicBool::new(false) });
+    (Feed(s.clone()), Ahead(s))
+}
+
+/// a full ring is filled again once no more than this is left in it
+fn refill_at(size: usize) -> usize { size - (size / 4).max(1) }
+
+/// How much is downloaded in front of the decoder: 1/16 of the file (about 15 s of a 4 minute song, whatever its
+/// bitrate) within limits, and never more than is left of it.
+fn ahead_size(len: Option<u64>, pos: u64) -> usize {
+    match len {
+        Some(l) => (l / 16).clamp(AHEAD_MIN as u64, AHEAD_MAX as u64).min(l.saturating_sub(pos)) as usize,
+        None => AHEAD_MIN,
+    }
 }
 
 impl Ahead {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.off < self.cur.len() {
-                let n = (self.cur.len() - self.off).min(out.len());
-                out[..n].copy_from_slice(&self.cur[self.off..self.off + n]);
-                self.off += n;
-                return Ok(n);
-            }
-            if self.done || out.is_empty() { return Ok(0); }
-            let rx = match self.rx.get_mut() { Ok(r) => r, Err(p) => p.into_inner() };
-            match rx.recv() {
-                Ok(Ok(chunk)) => { self.cur = chunk; self.off = 0; }
-                Ok(Err(e)) => { self.done = true; return Err(e); }
-                Err(_) => { self.done = true; return Ok(0); }   // worker finished: end of the stream
-            }
+        if out.is_empty() { return Ok(0); }
+        let mut r = self.0.lock();
+        while r.len == 0 {
+            if let Some(e) = r.error.take() { return Err(e); }
+            if r.over { return Ok(0); }
+            r = self.0.filled.wait(r).unwrap_or_else(|e| e.into_inner());
         }
+        let (cap, head) = (r.buf.len(), r.head);
+        let n = r.len.min(out.len()).min(cap - head);
+        out[..n].copy_from_slice(&r.buf[head..head + n]);
+        r.head = (head + n) % cap;
+        r.len -= n;
+        if r.len <= refill_at(cap) { self.0.drained.notify_one(); }
+        Ok(n)
     }
 }
 
 /// Start the download thread at byte `pos`. `first` = an already open response body for that position.
 fn spawn_ahead(agent: ureq::Agent, url: String, len: Option<u64>, seekable: bool, mut pos: u64, first: Option<Body>) -> io::Result<Ahead> {
-    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(AHEAD_CHUNKS);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop2 = stop.clone();
+    let (tx, ahead) = ahead_ring(ahead_size(len, pos));
     std::thread::Builder::new().name("aw-http".into()).stack_size(512 * 1024).spawn(move || {
         let mut rd: Option<Body> = first;
         let mut fails = 0usize;
+        let mut buf = [0u8; CHUNK];
         loop {
-            if stop2.load(Relaxed) { return; }
+            if tx.stopped() { return; }
             if len.map(|l| pos >= l).unwrap_or(false) { return; }      // every byte delivered
             if rd.is_none() {
                 match fetch(&agent, &url, pos) {
                     Ok(r) => rd = Some(r),
                     Err(e) => {
-                        if !wait_retry(&mut fails, &stop2) { let _ = tx.send(Err(e)); return; }
+                        if !wait_retry(&mut fails, &tx) { tx.fail(e); return; }
                         continue;
                     }
                 }
             }
-            let mut buf = vec![0u8; CHUNK];
             let res = match rd.as_mut() { Some(r) => r.read(&mut buf), None => continue };
             match res {
                 Ok(0) => match len {
                     // the server closed early although we know the total size: reconnect where we stopped
                     Some(l) if pos < l && seekable => {
                         rd = None;
-                        if !wait_retry(&mut fails, &stop2) {
-                            let _ = tx.send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the server kept cutting the stream short")));
+                        if !wait_retry(&mut fails, &tx) {
+                            tx.fail(io::Error::new(io::ErrorKind::ConnectionAborted, "the server kept cutting the stream short"));
                             return;
                         }
                     }
@@ -105,18 +171,17 @@ fn spawn_ahead(agent: ureq::Agent, url: String, len: Option<u64>, seekable: bool
                 Ok(n) => {
                     fails = 0;
                     pos += n as u64;
-                    buf.truncate(n);
-                    if tx.send(Ok(buf)).is_err() { return; }           // reader dropped (seek / track change)
+                    if !tx.send(&buf[..n]) { return; }           // reader dropped (seek / track change)
                 }
                 Err(e) => {
                     rd = None;
                     // cannot resume a non-seekable stream; otherwise reconnect
-                    if !seekable || !wait_retry(&mut fails, &stop2) { let _ = tx.send(Err(e)); return; }
+                    if !seekable || !wait_retry(&mut fails, &tx) { tx.fail(e); return; }
                 }
             }
         }
     })?;
-    Ok(Ahead { rx: Mutex::new(rx), stop, cur: Vec::new(), off: 0, done: false })
+    Ok(ahead)
 }
 
 /// first request, with up to 2 retries for network errors, HTTP 429 and 5xx
@@ -312,48 +377,45 @@ fn open_live_body(agent: &ureq::Agent, url: &str) -> Result<Body, String> {
 }
 
 /// pause before the next reconnect; false = give up (too many failures in a row, or the reader was dropped)
-fn wait_live(fails: &mut usize, stop: &AtomicBool) -> bool {
-    if *fails >= LIVE_WAITS_MS.len() || stop.load(Relaxed) { return false; }
+fn wait_live(fails: &mut usize, tx: &Feed) -> bool {
+    if *fails >= LIVE_WAITS_MS.len() || tx.stopped() { return false; }
     std::thread::sleep(Duration::from_millis(LIVE_WAITS_MS[*fails]));
     *fails += 1;
     true
 }
 
 fn spawn_live(agent: ureq::Agent, url: String, first: Body) -> io::Result<Ahead> {
-    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(AHEAD_CHUNKS);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop2 = stop.clone();
+    let (tx, ahead) = ahead_ring(ahead_size(None, 0));
     std::thread::Builder::new().name("aw-live".into()).stack_size(512 * 1024).spawn(move || {
         let mut rd: Option<Body> = Some(first);
         let mut fails = 0usize;      // failures in a row: reset as soon as audio arrives again
+        let mut buf = [0u8; CHUNK];
         loop {
-            if stop2.load(Relaxed) { return; }
+            if tx.stopped() { return; }
             if rd.is_none() {
                 match open_live_body(&agent, &url) {
                     Ok(b) => rd = Some(b),
                     Err(e) => {
-                        if !wait_live(&mut fails, &stop2) { let _ = tx.send(Err(io::Error::new(io::ErrorKind::Other, e))); return; }
+                        if !wait_live(&mut fails, &tx) { tx.fail(io::Error::new(io::ErrorKind::Other, e)); return; }
                         continue;
                     }
                 }
             }
-            let mut buf = vec![0u8; CHUNK];
             let res = match rd.as_mut() { Some(r) => r.read(&mut buf), None => continue };
             match res {
                 Ok(0) | Err(_) => {
                     // a station never ends: the connection broke, open it again
                     rd = None;
-                    if !wait_live(&mut fails, &stop2) { return; }
+                    if !wait_live(&mut fails, &tx) { return; }
                 }
                 Ok(n) => {
                     fails = 0;
-                    buf.truncate(n);
-                    if tx.send(Ok(buf)).is_err() { return; }               // reader dropped (track change)
+                    if !tx.send(&buf[..n]) { return; }               // reader dropped (track change)
                 }
             }
         }
     })?;
-    Ok(Ahead { rx: Mutex::new(rx), stop, cur: Vec::new(), off: 0, done: false })
+    Ok(ahead)
 }
 
 /// A live radio stream (endless, not seekable, reconnects by itself).
@@ -513,5 +575,58 @@ mod live_tests {
         assert!(check_content_type("text/html; charset=utf-8").is_err());
         assert!(check_content_type("Application/Vnd.Apple.Mpegurl").is_err());
         assert!(check_content_type("video/mp2t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    #[test]
+    fn the_ring_keeps_the_bytes_in_order() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        for size in [1, 3, 5, 1000, 65_536, 300_000] {
+            let data = if size < 1000 { &data[..3000] } else { &data[..] };
+            let (tx, mut rx) = ahead_ring(size);
+            let sent = data.to_vec();
+            let h = std::thread::spawn(move || { for c in sent.chunks(1777) { assert!(tx.send(c)); } });
+            let (mut got, mut b, mut k) = (Vec::new(), [0u8; 4096], 0);
+            loop {
+                k = k % 4096 + 1;
+                match rx.read(&mut b[..k]).unwrap() { 0 => break, n => got.extend_from_slice(&b[..n]) }
+            }
+            h.join().unwrap();
+            assert!(got == data, "ring of {size}");
+        }
+    }
+
+    #[test]
+    fn what_was_downloaded_is_read_before_the_error() {
+        let (tx, mut rx) = ahead_ring(100);
+        assert!(tx.send(b"abc"));
+        tx.fail(io::Error::new(io::ErrorKind::ConnectionAborted, "cut"));
+        drop(tx);
+        let mut b = [0u8; 10];
+        assert_eq!(rx.read(&mut b).unwrap(), 3);
+        assert_eq!(rx.read(&mut b).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(rx.read(&mut b).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_dropped_reader_ends_the_download() {
+        let (tx, rx) = ahead_ring(10);
+        let h = std::thread::spawn(move || tx.send(&[0; 100]));
+        std::thread::sleep(Duration::from_millis(20));
+        drop(rx);
+        assert!(!h.join().unwrap());
+    }
+
+    #[test]
+    fn the_download_stays_about_15_seconds_ahead() {
+        assert_eq!(ahead_size(Some(3_840_000), 0), AHEAD_MIN);        // 4 min at 128 kbps
+        assert_eq!(ahead_size(Some(9_600_000), 0), 600_000);          // 4 min at 320 kbps
+        assert_eq!(ahead_size(Some(40_000_000), 0), AHEAD_MAX);       // FLAC
+        assert_eq!(ahead_size(Some(3_840_000), 3_839_000), 1000);     // the end of a file
+        assert_eq!(ahead_size(None, 0), AHEAD_MIN);
     }
 }

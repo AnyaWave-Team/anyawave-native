@@ -79,7 +79,7 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
         };
         let mut v = Vec::new();
         match r.into_reader().take(MAX_SEGMENT).read_to_end(&mut v) {
-            Ok(_) => return Ok(v),
+            Ok(_) => { v.shrink_to_fit(); return Ok(v) }   // up to half of it is spare room
             Err(e) => last = format!("hls: read failed: {e}"),   // connection broke half-way: download it again
         }
     }

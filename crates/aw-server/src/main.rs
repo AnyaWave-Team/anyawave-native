@@ -50,6 +50,23 @@ mod xfade;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Two defaults that cost much memory and gave no measurable speed:
+/// * With transparent huge pages set to "always" (Debian's default) the kernel backs the small heap of every thread
+///   with 2 MB pages: a room took 5-7 MB instead of about 1. Children (ffmpeg, yt-dlp) inherit the setting.
+/// * mimalloc gives freed memory back after a second, and only if it is called again then. After a burst (a playlist
+///   whose audio is looked up) nobody calls, and the memory stayed. MIMALLOC_PURGE_DELAY still overrides this.
+fn use_little_memory() {
+    #[cfg(target_os = "linux")]
+    unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0); }
+    extern "C" {
+        fn mi_option_get(option: i32) -> std::ffi::c_long;
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+    }
+    const PURGE_DELAY: i32 = 15;   // mi_option_purge_delay
+    // the known default also proves that the number still means this option
+    unsafe { if mi_option_get(PURGE_DELAY) == 1000 { mi_option_set(PURGE_DELAY, 0); } }
+}
+
 /// Lavalink protocol level this server speaks (REST + WebSocket v4, voice with DAVE).
 /// Shown by /version and /v4/info so clients do not warn about "older than 4.2.0".
 const API_VERSION: &str = "4.2.2";
@@ -127,6 +144,7 @@ fn unauthorized() -> (StatusCode, Json<Value>) { (StatusCode::UNAUTHORIZED, Json
 
 #[tokio::main]
 async fn main() {
+    use_little_memory();
     // `aw-server --make-hash` (password on stdin) prints the value for AW_PASSWORD_HASH and exits.
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--make-hash") {

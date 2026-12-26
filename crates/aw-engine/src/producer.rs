@@ -111,7 +111,7 @@ pub struct Packet {
     pub passthrough: bool,
     pub samples: u16,            // length of this packet in samples per channel @ 48 kHz: 960 = 20 ms, 480 = 10 ms, 240 = 5 ms
     pub pos_ms: u64,             // media position of this packet (for playerUpdate)
-    pub data: [u8; MAX_PACKET],
+    pub data: Box<[u8]>,         // at most MAX_PACKET bytes; a quarter of that is usual
 }
 
 pub fn packet_ring() -> (Producer<Packet>, Consumer<Packet>) { RingBuffer::new(framemode::ring_frames()) }
@@ -274,21 +274,22 @@ impl OpusEnc {
 }
 impl Drop for OpusEnc { fn drop(&mut self) { unsafe { opus::opus_encoder_destroy(self.0) } } }
 
+/// Made by the first `decode`: a track that is only forwarded never needs one (150 KB).
 struct OpusDec(*mut opus::OpusDecoder);
 unsafe impl Send for OpusDec {}
 impl OpusDec {
-    fn new() -> Result<Self, String> {
-        let mut err: i32 = 0;
-        let p = unsafe { opus::opus_decoder_create(48000, 2, &mut err) };
-        if p.is_null() || err != 0 { return Err(format!("opus_decoder_create failed ({err})")); }
-        Ok(Self(p))
-    }
-    /// returns samples per channel, or negative error
-    fn decode(&mut self, pkt: &[u8], out: &mut [f32]) -> i32 {
+    /// returns samples per channel, or negative error. `out` is made large enough for the longest packet.
+    fn decode(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> i32 {
+        if self.0.is_null() {
+            let mut err: i32 = 0;
+            self.0 = unsafe { opus::opus_decoder_create(48000, 2, &mut err) };
+            if self.0.is_null() { tracing::error!("opus_decoder_create failed ({err})"); return err.min(-1); }
+        }
+        out.resize(5760 * 2, 0.0);
         unsafe { opus::opus_decode_float(self.0, pkt.as_ptr(), pkt.len() as i32, out.as_mut_ptr(), (out.len() / 2) as i32, 0) }
     }
 }
-impl Drop for OpusDec { fn drop(&mut self) { unsafe { opus::opus_decoder_destroy(self.0) } } }
+impl Drop for OpusDec { fn drop(&mut self) { if !self.0.is_null() { unsafe { opus::opus_decoder_destroy(self.0) } } } }
 
 // ---------------------------------------------------------------- resampler
 struct Resamp { r: FftFixedIn<f32>, planar: [Vec<f32>; 2], out: Vec<Vec<f32>> }
@@ -298,19 +299,23 @@ impl Resamp {
         let out = r.output_buffer_allocate(true);
         Ok(Self { r, planar: [Vec::new(), Vec::new()], out })
     }
-    fn process(&mut self, stereo: &[f32], out: &mut Vec<f32>) {
-        for f in stereo.chunks_exact(2) { self.planar[0].push(f[0]); self.planar[1].push(f[1]); }
+    fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> {
+        self.planar[0].extend_from_slice(left);
+        self.planar[1].extend_from_slice(right);
+        let mut out = Vec::new();
+        let mut used = 0;
         loop {
             let need = self.r.input_frames_next();
-            if self.planar[0].len() < need { break; }
-            let chunk = [&self.planar[0][..need], &self.planar[1][..need]];
-            let done = self.r.process_into_buffer(&chunk, &mut self.out, None);
-            if let Ok((_, n)) = done {
-                for i in 0..n { out.push(self.out[0][i]); out.push(self.out[1][i]); }
+            if self.planar[0].len() - used < need { break; }
+            let chunk = [&self.planar[0][used..used + need], &self.planar[1][used..used + need]];
+            if let Ok((_, n)) = self.r.process_into_buffer(&chunk, &mut self.out, None) {
+                out.reserve_exact(n * 2);
+                out.extend(self.out[0][..n].iter().zip(&self.out[1][..n]).flat_map(|(l, r)| [*l, *r]));
             }
-            self.planar[0].drain(..need);
-            self.planar[1].drain(..need);
+            used += need;
         }
+        for p in &mut self.planar { p.drain(..used); }
+        out
     }
     fn reset(&mut self) { self.planar[0].clear(); self.planar[1].clear(); self.r.reset(); }
 }
@@ -363,9 +368,8 @@ impl Pipe {
     }
 
     /// `samples` = length of this packet per channel: 960 (20 ms), 480 (10 ms) or 240 (5 ms)
-    fn emit(&mut self, data: &[u8], passthrough: bool, samples: usize) -> bool {
-        let mut p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, samples: samples as u16, pos_ms: self.ctl.position_ms.load(Relaxed), data: [0; MAX_PACKET] };
-        p.data[..data.len()].copy_from_slice(data);
+    fn emit(&mut self, data: Box<[u8]>, passthrough: bool, samples: usize) -> bool {
+        let p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, samples: samples as u16, pos_ms: self.ctl.position_ms.load(Relaxed), data };
         self.stats.frames += 1;
         if passthrough { self.stats.passthrough_frames += 1; }
         self.pos_frac += (samples as f64 / 48.0) * self.tempo;
@@ -422,7 +426,7 @@ impl Pipe {
             self.adapt();
             let mut out = [0u8; MAX_PACKET];
             let len = self.enc.encode(&self.fbuf[..n], self.fs, &mut out);
-            if len > 0 && !self.emit(&out[..len as usize], false, self.fs) { ok = false; break; }
+            if len > 0 && !self.emit(out[..len as usize].into(), false, self.fs) { ok = false; break; }
         }
         self.acc.drain(..off);
         ok
@@ -636,7 +640,7 @@ enum Mode {
 
 enum Item {
     Pcm(Vec<f32>),   // stereo 48 kHz
-    Opus(Vec<u8>),   // passthrough packet
+    Opus(Box<[u8]>), // passthrough packet
     Eof,
 }
 
@@ -647,7 +651,6 @@ struct Track {
     opus_dec: Option<OpusDec>,
     resamp: Option<Resamp>,
     sbuf: Option<SampleBuffer<f32>>,
-    tmp: Vec<f32>,
     pcm_opus: Vec<f32>,
     codec: String,
     source_rate: u32,
@@ -715,7 +718,7 @@ impl Track {
         let is_opus = track.codec_params.codec == CODEC_TYPE_OPUS;
         let mut opus_dec: Option<OpusDec> = None;
         let mut sym_dec: Option<Box<dyn Decoder>> = None;
-        if is_opus { opus_dec = Some(OpusDec::new().map_err(|e| (e, false))?); }
+        if is_opus { opus_dec = Some(OpusDec(std::ptr::null_mut())); }
         else {
             sym_dec = Some(symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
                 .map_err(|e| (format!("decoder: {e}"), false))?);
@@ -725,8 +728,8 @@ impl Track {
             _ => None,
         }.or(len_hint);
         let mut t = Track {
-            format, track_id: track.id, sym_dec, opus_dec, resamp: None, sbuf: None, tmp: Vec::new(),
-            pcm_opus: vec![0f32; 5760 * 2],
+            format, track_id: track.id, sym_dec, opus_dec, resamp: None, sbuf: None,
+            pcm_opus: Vec::new(),
             codec: if is_opus { "opus".into() } else { format!("{:?}", track.codec_params.codec) },
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
             len_ms, skip_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
@@ -801,7 +804,7 @@ impl Track {
                         if n > 0 { self.warm_frames = n as usize; }
                     }
                     self.frames += FRAME_SAMPLES as u64;
-                    return Ok(Item::Opus(buf.to_vec()));
+                    return Ok(Item::Opus(buf.into()));
                 }
                 let n = od.decode(buf, &mut self.pcm_opus);
                 if n <= 0 { tracing::trace!("track {}: opus decoder returned {n} for a {} byte packet", self.label, buf.len()); continue; }
@@ -816,22 +819,24 @@ impl Track {
                         if self.sbuf.as_ref().map(|b| b.capacity() < need).unwrap_or(true) {
                             self.sbuf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
                         }
+                        if need == 0 { continue; }
+                        let n = decoded.frames();
                         let sb = self.sbuf.as_mut().unwrap();
-                        sb.copy_interleaved_ref(decoded);
-                        self.tmp.clear();
-                        to_stereo(sb.samples(), ch, &mut self.tmp);
-                        if spec.rate != 48000 {
+                        let out = if spec.rate != 48000 {
                             if self.resamp.is_none() { self.resamp = Some(Resamp::new(spec.rate)?); }
-                            let mut out = Vec::with_capacity(self.tmp.len() * 2);
-                            self.resamp.as_mut().unwrap().process(&self.tmp, &mut out);
-                            if out.is_empty() { continue; }
-                            self.frames += (out.len() / 2) as u64;
-                            return Ok(Item::Pcm(out));
+                            // one channel after the other: left, right (mono: the same one twice)
+                            sb.copy_planar_ref(decoded);
+                            let right = if ch > 1 { n } else { 0 };
+                            self.resamp.as_mut().unwrap().process(&sb.samples()[..n], &sb.samples()[right..right + n])
                         } else {
-                            if self.tmp.is_empty() { continue; }
-                            self.frames += (self.tmp.len() / 2) as u64;
-                            return Ok(Item::Pcm(self.tmp.clone()));
-                        }
+                            sb.copy_interleaved_ref(decoded);
+                            let mut out = Vec::with_capacity(n * 2);
+                            to_stereo(sb.samples(), ch, &mut out);
+                            out
+                        };
+                        if out.is_empty() { continue; }
+                        self.frames += (out.len() / 2) as u64;
+                        return Ok(Item::Pcm(out));
                     }
                     Err(SymError::DecodeError(e)) => {
                         self.decode_errors += 1;
@@ -1157,7 +1162,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     level.push(&cur.pcm_opus[..n]);
                     quiet.push(&cur.pcm_opus[..n]);
                 }
-                if !pipe.emit(&b, true, FRAME_SAMPLES) { break; }       // PASSTHROUGH: no decode / encode (source packets are 20 ms)
+                if !pipe.emit(b, true, FRAME_SAMPLES) { break; }       // PASSTHROUGH: no decode / encode (source packets are 20 ms)
             }
             Item::Eof => {
                 // end of this track: gapless hand-off if something is queued, otherwise we are done

@@ -301,7 +301,7 @@ mod tests {
     fn pkt(samples: u16) -> Packet {
         let mut data = [0u8; MAX_PACKET];
         data[..3].copy_from_slice(&[0xF0, 0x01, 0x02]);
-        Packet { epoch: 0, len: 3, passthrough: false, samples, pos_ms: 0, data }
+        Packet { epoch: 0, len: 3, passthrough: false, samples, pos_ms: 0, data: data.into() }
     }
 
     /// (sequence, timestamp) of every datagram that arrived since the last call
