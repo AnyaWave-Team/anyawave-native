@@ -364,9 +364,11 @@ fn compare_sound(run: Running, token: &str) {
         let from = if c.lead_ms > 0 { format!(", the song begins at {:.1} s", c.lead_ms as f32 / 1000.0) } else { String::new() };
         let place = if c.url.starts_with(archive::FILES) { " in the Internet Archive" } else { "" };
         tracing::info!("resolve: \"{}\": true copy \"{}\"{place} (difference {:.2}{from})", want.title, c.title, c.distance);
-        settle(c.url, Verdict::TrueCopy, SystemTime::now());
+        // one at the right speed may be where nobody answered
+        let again = c.respeeded && (o.unsure || o.extra_unsure);
+        settle(c.url, Verdict::TrueCopy, SystemTime::now() - if again { COPY_TTL - ARCHIVE_AGAIN } else { Duration::ZERO });
     };
-    if let Some(c) = o.copy { return copy(c); }
+    if let Some(c) = o.copy.clone() { return copy(c); }
     if o.unsure { return; }
     tracing::info!("resolve: \"{}\": none of {} uploads is a true copy", want.title, o.heard);
     if let Some(n) = &o.near { tracing::info!("resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, n.title, n.distance); }
@@ -618,7 +620,7 @@ fn of_video(src: &str) -> bool { src == "youtube" || src == youtubemusic::VIDEO 
 /// Both ways the flag says whether the answer may be remembered: not when a network problem had a part in it.
 fn decode_and_find(token: &str, near: &mut Vec<Cand>, tell: &dyn Fn(&[Cand])) -> Result<(String, bool), (String, bool)> {
     let w = wanted(token).map_err(|e| (e, false))?;
-    find_audio(&w.pairs(), &w.full(), w.len_ms, near, tell)
+    find_audio(&w.pairs(), &w.full(), w.len_ms, film_of(&w.title).as_deref(), near, tell)
 }
 
 // ------------------------------------------------------------------ title cleaning
@@ -832,12 +834,14 @@ pub(super) struct Cand {
     pub url: String,
     /// its name says that it is another version: only the sound can clear it, and has to do so beyond doubt
     pub doubtful: bool,
+    /// how much faster it has to be played to be the song; 1.0 = as it is
+    pub speed: f64,
     /// size of the file, 0 = not known. Only for MP3: it tells where in it a moment is
     pub bytes: u64,
 }
 
 fn from_sc(t: &ScTrack) -> Cand {
-    Cand { title: t.title.clone(), author: t.author.clone(), duration_ms: t.duration_ms, preview_only: t.preview_only, url: t.permalink.clone(), doubtful: false, bytes: 0 }
+    Cand { title: t.title.clone(), author: t.author.clone(), duration_ms: t.duration_ms, preview_only: t.preview_only, url: t.permalink.clone(), doubtful: false, speed: 1.0, bytes: 0 }
 }
 
 /// "sl0wed n1ghtcore" -> "slowed nightcore": some uploaders hide what they did to the song. "8d" and "2011" stay.
@@ -847,6 +851,15 @@ fn plain_letters(s: &str) -> String {
         if letters < 3 || letters == w.len() { return w.to_string(); }
         w.chars().map(|c| match c { '0' => 'o', '1' => 'i', '3' => 'e', '4' => 'a', '5' => 's', c => c }).collect()
     }).collect::<Vec<_>>().join(" ")
+}
+
+/// SoundCloud keeps the first name of an upload in its link: "Danza Kuduro" at ".../hiya-hiya-ft-pitbull-prod-by-1" is, or
+/// was, another song. Only for names in plain letters, others are not in the link as they are.
+fn renamed(c: &Cand, song_n: &str) -> bool {
+    let Some(slug) = c.url.strip_prefix("https://soundcloud.com/").and_then(|p| p.split('/').nth(1)) else { return false };
+    let words: Vec<&str> = slug.split('-').filter(|w| w.len() >= 3 && w.bytes().all(|b| b.is_ascii_alphabetic())).collect();
+    let tight = norm(&format!("{} {}", c.title, c.author)).replace(' ', "");
+    song_n.is_ascii() && song_n.split(' ').any(|w| w.len() >= 3 && !slug.contains(w)) && words.len() >= 2 && !words.iter().any(|w| tight.contains(w))
 }
 
 /// text written without spaces between words (Thai, Chinese, Japanese): a phrase cannot be tested word by word
@@ -913,12 +926,65 @@ fn nearly_named(hay: &str, name: &str) -> bool {
 }
 
 /// Does its title or its link name a version that the wanted track does not ("radio edit" is the normal one)?
-fn other_version(c: &Cand, full: &str) -> bool { names_any(c, full, &BAD) || norm(&c.title).contains("ฝึกร้อง") && !full.contains("ฝึกร้อง") }
+fn other_version(c: &Cand, full: &str) -> bool {
+    /// accounts named after what they do to songs
+    const MAKERS: [&str; 7] = ["chipmunk", "chipmunks", "karaoke", "nightcore", "8d", "instrumental", "instrumentals"];
+    let by = norm(&c.author);
+    MAKERS.iter().any(|w| has_word(&by, w) && !has_phrase(full, w)) || other_title(c, full)
+}
+
+fn other_title(c: &Cand, full: &str) -> bool { names_any(c, full, &BAD) || norm(&c.title).contains("ฝึกร้อง") && !full.contains("ฝึกร้อง") }
+
+/// Does this name (normalised) tell of a version that `wanted` does not?
+pub(super) fn names_version(name: &str, wanted: &str) -> bool { BAD.iter().any(|w| has_phrase(name, w) && !has_phrase(wanted, w)) }
 
 fn names_any(c: &Cand, full: &str, words: &[&str]) -> bool {
     let slug = if c.url.starts_with("https://soundcloud.com/") { norm(c.url.rsplit('/').next().unwrap_or("")) } else { String::new() };
     let named = plain_letters(&format!("{} | {slug}", norm(&c.title)).replace("radio edit", ""));
     words.iter().any(|w| has_phrase(&named, w) && !has_phrase(full, w))
+}
+
+/// Does a normalised name say that the song was made slower (-1) or faster (1)?
+fn pace(name: &str) -> i8 {
+    let n = plain_letters(name);
+    let has = |all: &[&str]| all.iter().any(|w| has_word(&n, w));
+    if has(&["sped up", "sped", "nightcore"]) { 1 } else if has(&["slowed", "slow"]) { -1 } else { 0 }
+}
+
+/// the normalised name without those words: "into you super slowed" -> "into you"
+fn without_pace(name: &str) -> String {
+    let n = format!(" {} ", plain_letters(name)).replace(" sped up ", " ").replace(" slowed down ", " ");
+    let words: Vec<&str> = n.split_whitespace().filter(|w| !["sped", "nightcore", "slowed", "slow"].contains(w)).collect();
+    let keep = if n.contains("slowed") { words.iter().filter(|w| !["super", "ultra"].contains(w)).copied().collect() } else { words };
+    keep.join(" ")
+}
+
+/// how much longer or shorter an upload at another speed is, at least and at most
+const OTHER_SPEED: std::ops::RangeInclusive<f64> = 1.03..=1.5;
+const RESPEEDED: usize = 2;
+
+/// Uploads that seem to be the song at another speed: the name says so, and the length fits. Many songs are only there
+/// "slowed" or "sped up". The sound decides, with the speed undone (see `soundcheck::hear`).
+fn respeeded(cands: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64) -> Vec<Cand> {
+    let Some((_, song)) = pairs.first().filter(|_| len_ms >= 60_000) else { return Vec::new() };
+    let want = pace(&norm(song));
+    let plain: Vec<(String, String)> = pairs.iter().map(|(a, s)| (a.clone(), without_pace(&norm(s)))).collect();
+    let mut v: Vec<(i32, Cand)> = cands.iter().filter_map(|c| {
+        let ratio = c.duration_ms as f64 / len_ms as f64;
+        let title = norm(&c.title);
+        let is = pace(&title);
+        // two that are both slowed may still be so by different amounts
+        let fits = OTHER_SPEED.contains(&ratio) && (is < want || is == -1) || ratio > 0.0 && OTHER_SPEED.contains(&(1.0 / ratio)) && (is > want || is == 1);
+        if !fits { return None; }
+        let as_song = Cand { title: without_pace(&title), duration_ms: len_ms, doubtful: true, speed: ratio, url: c.url.clone(), author: c.author.clone(), ..*c };
+        // nothing else may have been done to it
+        let named = Cand { title: as_song.title.clone(), url: String::new(), ..as_song.clone() };
+        if other_title(&named, full) || names_any(&named, full, &UNHEARD) { return None; }
+        let s = plain.iter().filter_map(|(a, s)| rate(&as_song, s, a, full, len_ms, true)).max()?;
+        (s > 0).then_some((s, as_song))
+    }).collect();
+    v.sort_by_key(|(s, _)| -s);
+    v.into_iter().take(RESPEEDED).map(|(_, c)| c).collect()
 }
 
 /// what the comparison would not notice, or hardly (an AI cover keeps the music of the song): these are never heard
@@ -976,7 +1042,7 @@ fn rate(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64, by_ear: boo
         s -= 5;
     } else if !artist_ok {
         let same_length = diff.is_some_and(|d| d <= if art_n.is_empty() { 5_000 } else { 3_000 });
-        if !same_length || !(art_n.is_empty() || nameless_match(&c.title, &song_n, &art_n)) { return None; }
+        if !same_length || !(art_n.is_empty() || nameless_match(&c.title, &song_n, &art_n)) || renamed(c, &song_n) { return None; }
     }
     // another version of the song is the wrong audio, however well the rest agrees
     if !c.doubtful && other_version(c, full) { return None; }
@@ -1002,12 +1068,40 @@ pub(super) fn best<'a>(cands: &'a [Cand], pairs: &[(String, String)], full: &str
         .max_by_key(|(s, _)| *s)
 }
 
+/// 'Song (From "Film")' -> "film", normalised
+fn film_of(title: &str) -> Option<String> {
+    let low = title.to_lowercase();
+    let (i, open) = ["(from ", "[from ", " - from "].iter().find_map(|o| Some((low.find(o)?, o)))?;
+    let rest = &low[i + open.len()..];
+    const QUOTES: [char; 4] = ['"', '\u{201c}', '\u{201d}', '\u{201e}'];
+    let film = norm(match rest.strip_prefix(QUOTES) { Some(r) => r.split(QUOTES).next()?, None => rest.split([')', ']']).next()? });
+    (film.chars().count() >= 4).then_some(film)
+}
+
+/// a name of so many words is that of one song, whoever is said to have made it
+const LONG_NAME: usize = 8;
+const STAND_IN_MS: u64 = 3_000;
+
+/// Nothing bears the names of the song and of the artist. As long as the song and named after it, what else can tell that it
+/// is this one: the film it is from ("Fast & Furious 5": the artist sings what somebody else sang in it), or a long name.
+fn stand_in<'a>(cands: &'a [Cand], pairs: &[(String, String)], film: Option<&str>, full: &str, len_ms: u64) -> Option<&'a Cand> {
+    let song = norm(&pairs.first()?.1);
+    let words: Vec<&str> = song.split(' ').collect();
+    let fits = |c: &&Cand| len_ms > 0 && !c.preview_only && !c.doubtful && c.duration_ms.abs_diff(len_ms) <= STAND_IN_MS && !other_version(c, full) && !renamed(c, &song);
+    let of_film = |c: &&Cand| film.is_some_and(|f| has_phrase(&norm(&c.title), &song) && has_phrase(&norm(&format!("{} | {}", c.title, c.author)), f));
+    let long = |c: &&Cand| {
+        let t = norm(&c.title);
+        words.len() >= LONG_NAME && !unspaced(&song) && pace(&t) == pace(&song) && words.iter().filter(|w| has_word(&t, w)).count() * 10 >= words.len() * 9
+    };
+    cands.iter().filter(fits).find(of_film).or_else(|| cands.iter().filter(fits).find(long))
+}
+
 /// Which of `cands` is the song of the video `title`, whatever their lengths: neither may name a version that the other does not.
 pub(super) fn same_song<'a>(cands: &'a [Cand], title: &str, author: &str) -> Option<&'a Cand> {
     let title = &without_cover_credit(title, author);
     let pairs = parse_pairs(youtubemusic::VIDEO, title, author);
     let full = norm(&format!("{title} {author}"));
-    let video = Cand { title: title.to_string(), author: author.to_string(), duration_ms: 0, preview_only: false, url: String::new(), doubtful: false, bytes: 0 };
+    let video = Cand { title: title.to_string(), author: author.to_string(), duration_ms: 0, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0 };
     cands.iter().find(|c| {
         let named = |a: &str, s: &str| !a.is_empty() && score(c, s, a, &full, 0).is_some_and(|n| n >= SAME_SONG);
         // how well the video's title fits the song's own names
@@ -1045,6 +1139,7 @@ const ARCHIVE_FILES: usize = 8;
 /// the `n` most likely uploads, also ones too doubtful to be played on their name alone
 fn ranked(cands: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64, n: usize) -> Vec<Cand> {
     let (known, cands): (Vec<Cand>, Vec<Cand>) = cands.iter().filter(|c| !c.preview_only).cloned().partition(|c| c.doubtful);
+    let (known_paces, known): (Vec<Cand>, Vec<Cand>) = known.into_iter().partition(|c| c.speed != 1.0);
     let mut v: Vec<(i32, &Cand)> = cands.iter()
         .filter_map(|c| pairs.iter().filter_map(|(a, s)| rate(c, s, a, full, len_ms, true)).max().map(|s| (s, c)))
         .filter(|(s, _)| *s > 0)
@@ -1054,7 +1149,10 @@ fn ranked(cands: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64, n
     let mut odd = doubtful(&cands, pairs, full, len_ms);
     odd.extend(known);
     odd.truncate(DOUBTFUL);
-    usual.into_iter().take(n).chain(long.into_iter().take(MUCH_LONGER)).chain(odd).collect()
+    let mut paces = respeeded(&cands, pairs, full, len_ms);
+    for k in known_paces { if !paces.iter().any(|c| c.url == k.url) { paces.push(k); } }
+    paces.truncate(RESPEEDED);
+    usual.into_iter().take(n).chain(long.into_iter().take(MUCH_LONGER)).chain(odd).chain(paces).collect()
 }
 
 // ------------------------------------------------------------------ Audius
@@ -1097,6 +1195,7 @@ fn ask_audius(q: &str) -> Result<Vec<Cand>, String> {
             preview_only: false,
             url,
             doubtful: false,
+            speed: 1.0,
             bytes: 0,
         });
     }
@@ -1105,28 +1204,33 @@ fn ask_audius(q: &str) -> Result<Vec<Cand>, String> {
 
 // ------------------------------------------------------------------ the search itself
 /// `near` and `tell` get the SoundCloud uploads that are worth comparing by sound, the likeliest first.
-fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, near: &mut Vec<Cand>, tell: &dyn Fn(&[Cand])) -> Result<(String, bool), (String, bool)> {
+fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, film: Option<&str>, near: &mut Vec<Cand>, tell: &dyn Fn(&[Cand])) -> Result<(String, bool), (String, bool)> {
     if pairs.is_empty() { return Err(("resolve: nothing to search for".to_string(), false)); }
-    let qs = queries(pairs);
+    let mut qs = queries(pairs);
+    let named = qs.len();
+    // the song at its first speed, to be brought to the wanted one
+    if let Some((a, s)) = pairs.first().filter(|(_, s)| pace(&norm(s)) != 0) { qs.push(format!("{a} {}", without_pace(&norm(s))).trim().to_string()); }
     let t0 = Instant::now();
     let mut transient = false;
 
     // 1) SoundCloud: stop at a sure match, else keep the best one of all phrasings
     let mut found: Option<(i32, String)> = None;
-    for q in &qs {
+    let mut as_long: Vec<Cand> = Vec::new();
+    for (i, q) in qs.iter().enumerate() {
         if t0.elapsed() > BUDGET { transient = true; break; }
         match sc::search_streamable(q, SEARCH_RESULTS) {
             Ok(v) => {
                 let cands: Vec<Cand> = v.iter().map(from_sc).collect();
-                for c in ranked(&cands, pairs, full, len_ms, FROM_SOUNDCLOUD) { if !near.iter().any(|n| n.url == c.url) { near.push(c); } }
+                for c in ranked(&cands, pairs, full, len_ms, FROM_SOUNDCLOUD) { if !near.iter().any(|n| n.url == c.url && n.speed == c.speed) { near.push(c); } }
                 *near = ranked(near, pairs, full, len_ms, FROM_SOUNDCLOUD);
-                let named = best(&cands, pairs, full, len_ms, MIN_SC);
+                let named = if i < named { best(&cands, pairs, full, len_ms, MIN_SC) } else { None };
                 for t in v.iter().filter(|t| near.iter().chain(named.map(|n| n.1)).any(|c| c.url == t.permalink)) { sc::expect(t); }
                 tell(near);
                 if let Some((s, c)) = named {
                     if s >= SURE { return Ok((c.url.clone(), true)); }
                     if found.as_ref().is_none_or(|(old, _)| s > *old) { found = Some((s, c.url.clone())); }
                 }
+                as_long.extend(cands.into_iter().filter(|c| c.duration_ms.abs_diff(len_ms) <= STAND_IN_MS));
             }
             Err(e) => { tracing::debug!("resolve: soundcloud search failed: {e}"); transient = true; }
         }
@@ -1138,7 +1242,7 @@ fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, near: &mut Ve
     let mut tried_audius = false;
     if fallback_enabled() {
         tried_audius = true;
-        for q in qs.iter().take(2) {
+        for q in qs[..named].iter().take(2) {
             if t0.elapsed() > BUDGET { transient = true; break; }
             match audius_search(q) {
                 Ok(cands) => {
@@ -1150,6 +1254,11 @@ fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, near: &mut Ve
                 Err(e) => { tracing::debug!("resolve: audius search failed: {e}"); transient = true; }
             }
         }
+    }
+
+    if let Some(c) = stand_in(&as_long, pairs, film, full, len_ms) {
+        tracing::info!("resolve: nothing for \"{}\", \"{}\" by {} is the likeliest", qs[0], c.title, c.author);
+        return Ok((c.url.clone(), !transient));
     }
 
     let shown = qs.first().cloned().unwrap_or_default();
@@ -1226,8 +1335,8 @@ mod tests {
 
     #[test]
     fn exact_title_and_artist_beats_a_remix() {
-        let good = Cand { title: "Song".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "good".into(), doubtful: false, bytes: 0 };
-        let remix = Cand { title: "Song (Some Remix)".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "remix".into(), doubtful: false, bytes: 0 };
+        let good = Cand { title: "Song".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "good".into(), doubtful: false, speed: 1.0, bytes: 0 };
+        let remix = Cand { title: "Song (Some Remix)".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "remix".into(), doubtful: false, speed: 1.0, bytes: 0 };
         let pairs = vec![("Artist".to_string(), "Song".to_string())];
         let cands = vec![remix, good];
         let b = best(&cands, &pairs, &norm("Song Artist"), 200_000, MIN_SC).unwrap();
@@ -1236,7 +1345,7 @@ mod tests {
 
     #[test]
     fn the_artist_or_the_length_alone_is_not_a_match() {
-        let c = |title: &str, author: &str, ms| Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: "u".into(), doubtful: false, bytes: 0 };
+        let c = |title: &str, author: &str, ms| Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: "u".into(), doubtful: false, speed: 1.0, bytes: 0 };
         let get = |c: &Cand| score(c, "Song", "Artist", "song artist", 200_000);
         assert_eq!(get(&c("Other Tune", "Artist", 200_000)), None, "same artist and length, different song");
         assert_eq!(get(&c("Song", "Someone Else", 150_000)), None, "same name, other artist and length");
@@ -1264,7 +1373,7 @@ mod tests {
     #[test]
     fn another_artist_with_the_same_length_is_another_song() {
         let get = |title: &str, song: &str, artist: &str| {
-            let c = Cand { title: title.into(), author: "Uploader".into(), duration_ms: 201_000, preview_only: false, url: "u".into(), doubtful: false, bytes: 0 };
+            let c = Cand { title: title.into(), author: "Uploader".into(), duration_ms: 201_000, preview_only: false, url: "u".into(), doubtful: false, speed: 1.0, bytes: 0 };
             score(&c, song, artist, &norm(&format!("{song} {artist}")), 200_000)
         };
         assert_eq!(get("DIE FOR YOU featuring Stevie Rain TRANCE ROCK", "Die For You", "The Weeknd"), None);
@@ -1278,7 +1387,7 @@ mod tests {
     #[test]
     fn versions_that_name_their_maker_are_not_the_song() {
         let get = |title: &str, song: &str, full: &str, ms| {
-            let c = Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: "u".into(), doubtful: false, bytes: 0 };
+            let c = Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: "u".into(), doubtful: false, speed: 1.0, bytes: 0 };
             score(&c, song, "Justin Bieber", &norm(full), 227_000).filter(|s| *s >= MIN_SC)
         };
         let beat = "Beauty and a Beat (feat. Nicki Minaj) Justin Bieber";
@@ -1334,7 +1443,7 @@ mod tests {
 
     #[test]
     fn doubtful_uploads_are_heard_but_not_other_versions() {
-        let c = |title: &str, ms| Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, bytes: 0 };
+        let c = |title: &str, ms| Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, speed: 1.0, bytes: 0 };
         let pairs = vec![("Artist".to_string(), "Song".to_string())];
         let all = [c("Song Remix - Artist", 200_000), c("Artist Song Color Coded Words", 200_000), c("Artist - Song", 200_000), c("Other", 200_000)];
         let got = |n| ranked(&all, &pairs, "song artist", 200_000, n).into_iter().map(|c| c.title).collect::<Vec<_>>();
@@ -1345,7 +1454,7 @@ mod tests {
 
     #[test]
     fn what_is_heard_need_not_name_the_artist_or_end_with_the_song() {
-        let c = |title: &str, ms| Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, bytes: 0 };
+        let c = |title: &str, ms| Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, speed: 1.0, bytes: 0 };
         let pairs = vec![("The Weeknd".to_string(), "Die For You".to_string())];
         let full = "die for you the weeknd";
         let heard = |title: &str, ms| !ranked(&[c(title, ms)], &pairs, full, 260_000, 9).is_empty();
@@ -1371,7 +1480,7 @@ mod tests {
 
     #[test]
     fn a_name_that_speaks_against_an_upload_leaves_it_to_the_sound() {
-        let c = |title: &str, author: &str, ms| Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, bytes: 0 };
+        let c = |title: &str, author: &str, ms| Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, speed: 1.0, bytes: 0 };
         let heard = |title: &str, author: &str, ms, artist: &str, song: &str| {
             ranked(&[c(title, author, ms)], &parse_pairs("deezer", song, artist), &norm(&format!("{song} {artist}")), 192_000, 9).first().map(|c| c.doubtful)
         };
@@ -1389,6 +1498,65 @@ mod tests {
         assert_eq!((got.len(), got[0].author.as_str()), (2, "Altare"));
         // offered again with the next search: still doubtful, still only two
         assert!(ranked(&[got, all.to_vec()].concat(), &pairs, "bye altare", 192_000, 9).iter().all(|c| c.doubtful));
+    }
+
+    #[test]
+    fn an_upload_at_another_speed_is_heard_when_name_and_length_say_so() {
+        let c = |title: &str, ms| Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, speed: 1.0, bytes: 0 };
+        let speed = |title: &str, ms, song: &str| {
+            let (pairs, full) = (parse_pairs("spotify", song, "Altare.alt"), norm(&format!("{song} Altare.alt")));
+            let v = ranked(&[c(title, ms)], &pairs, &full, 249_000, 9);
+            // offered again with the next search it stays what it is
+            assert_eq!(ranked(&v, &pairs, &full, 249_000, 9).iter().filter(|c| c.speed != 1.0).count(), v.iter().filter(|c| c.speed != 1.0).count(), "{title}");
+            v.iter().find(|c| c.speed != 1.0).map(|c| (c.speed * 100.0).round() as i32)
+        };
+        // measured: the only uploads of the song, and its true copy when they are played 1.11 times as fast
+        assert_eq!(speed("Altare.alt Into You (Slowed)", 276_700, "Into You"), Some(111));
+        assert_eq!(speed("Altare.alt - Into You (super slowed)", 294_000, "Into You"), Some(118));
+        assert_eq!(speed("Altare.alt - Into You (sped up)", 210_000, "Into You"), Some(84));
+        assert_eq!(speed("Altare.alt - Into You", 280_000, "Into You - Sped Up"), Some(112), "the song itself, for its fast version");
+        assert_eq!(speed("Altare.alt - Into You", 225_000, "Into You (Slowed)"), Some(90));
+        assert_eq!(speed("Altare.alt - Into You (Slowed)", 276_700, "Into You (Super Slowed)"), Some(111), "both slowed, by different amounts");
+        for (t, ms, song) in [("Altare.alt - Into You (slowed)", 210_000, "Into You"), ("Altare.alt - Into You (sped up)", 280_000, "Into You"), ("Altare.alt - Into You", 276_700, "Into You"), ("Altare.alt - Into You (slowed)", 251_000, "Into You"),
+            ("Altare.alt - Into You (slowed + reverb)", 276_700, "Into You"), ("Altare.alt - Into You (slowed remix)", 276_700, "Into You"), ("Another Song (slowed)", 276_700, "Into You"), ("Altare.alt - Into You (slowed)", 500_000, "Into You")] {
+            assert_eq!(speed(t, ms, song), None, "{t} for {song}");
+        }
+        assert_eq!((without_pace("into you super slowed"), without_pace("super song sped up"), pace("slow down"), pace("into you")), ("into you".into(), "super song".into(), -1, 0));
+    }
+
+    #[test]
+    fn an_upload_that_was_renamed_is_not_trusted() {
+        let c = |title: &str, author: &str, url: &str| Cand { title: title.into(), author: author.into(), duration_ms: 197_000, preview_only: false, url: format!("https://soundcloud.com/{url}"), doubtful: false, speed: 1.0, bytes: 0 };
+        let get = |c: &Cand| score(c, "Danza Kuduro", "Boricua Boys", "danza kuduro boricua boys", 198_000);
+        assert_eq!(get(&c("Danza Kuduro", "biyagi_44", "biyagi_44/hiya-hiya-ft-pitbull-prod-by-1")), None);
+        for u in ["x/danza-kuduro-3", "x/danzakuduro", "x/dk-1", "x/kuduro-full-song", "x/user-123"] { assert!(get(&c("Danza Kuduro", "Uploader", u)).is_some(), "{u}"); }
+        assert!(get(&c("Danza Kuduro", "Boricua Boys", "boricuaboys/te-robare-otra-vez")).is_some(), "the artist's own account");
+        let thai = c("แสงสุดท้าย", "Uploader", "x/some-other-name");
+        assert!(score(&thai, "แสงสุดท้าย", "บอดี้สแลม", "แสงสุดท้าย บอดี้สแลม", 198_000).is_some(), "a link cannot say it in Thai");
+        assert_eq!(score(&c("Danza Kuduro - Boricua Boys", "Version Chipmunks", "x/danza-kuduro"), "Danza Kuduro", "Boricua Boys", "danza kuduro boricua boys", 198_000), None);
+    }
+
+    #[test]
+    fn the_film_or_a_long_name_stands_in_for_the_artist() {
+        let c = |title: &str, author: &str, ms| Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, speed: 1.0, bytes: 0 };
+        assert_eq!(film_of("Danza Kuduro (From \"Fast & Furious 5\")").as_deref(), Some("fast and furious 5"));
+        assert_eq!(film_of("Song - From \"Some Film\" / Soundtrack Version").as_deref(), Some("some film"));
+        assert_eq!(film_of("Song (from the film Barbie)").as_deref(), Some("the film barbie"));
+        for t in ["Song (From Up)", "Away From Home", "Song"] { assert_eq!(film_of(t), None, "{t}"); }
+        let get = |cands: &[Cand], song: &str, artist: &str| {
+            let t = strip_edition(song);
+            stand_in(cands, &[(artist.to_string(), t)], film_of(song).as_deref(), &norm(&format!("{song} {artist}")), 198_000).map(|c| c.author.clone())
+        };
+        let song = "Danza Kuduro (From \"Fast & Furious 5\")";
+        let all = [c("Danza Kuduro", "Somebody", 198_000), c("Danza Kuduro (Remix)", "Fast and Furious 5", 198_000), c("Don Omar - Danza Kuduro", "Fast and Furious 5 Soundtrack", 240_000), c("Don Omar Feat Lucenzo - Danza Kuduro", "Fast and Furious 5 Soundtrack", 197_000)];
+        assert_eq!(get(&all, song, "Boricua Boys").as_deref(), Some("Fast and Furious 5 Soundtrack"));
+        assert_eq!(get(&all[..3], song, "Boricua Boys"), None);
+        let long = "hate that i made you love me x One Of The Girls - Sped Up";
+        let all = [c("hate that i made you love me x one of the girls", "Normal", 199_000), c("hate that i made you love me x let me love you (sped up)", "Other", 199_000), c("hate that i made you love me x one of the girls (Sped u)", "HARAM", 199_000)];
+        assert_eq!(get(&all[..2], long, "Ecra"), None);
+        assert_eq!(get(&[c("hate that i made you love me x one of the girls (Sped up)", "Same", 199_000)], long, "Ecra").as_deref(), Some("Same"));
+        assert_eq!(get(&all, long, "Ecra").as_deref(), Some("HARAM"));
+        assert_eq!(get(&[c("Die For You", "x", 198_000)], "Die For You", "The Weeknd"), None, "a short name is that of many songs");
     }
 
     #[test]
@@ -1416,7 +1584,7 @@ mod tests {
 
     #[test]
     fn a_video_is_listed_under_the_name_of_its_song() {
-        let c = |title: &str, author: &str| Cand { title: title.into(), author: author.into(), duration_ms: 204_000, preview_only: false, url: format!("{title}{author}"), doubtful: false, bytes: 0 };
+        let c = |title: &str, author: &str| Cand { title: title.into(), author: author.into(), duration_ms: 204_000, preview_only: false, url: format!("{title}{author}"), doubtful: false, speed: 1.0, bytes: 0 };
         let by = |t: &str, ch: &str, found: &[Cand]| same_song(found, t, ch).map(|c| c.author.clone());
         let fault = "คนขี้น้อยใจ (My Fault)";
         assert_eq!(by("คนขี้น้อยใจ (My Fault) - Cake SERIOUS BACON feat. PP KRIT [Official MV]", "BOXX MUSIC", &[c("Piggy", "Lankybox"), c(fault, "SERIOUS BACON & PP KRIT")]).as_deref(), Some("SERIOUS BACON & PP KRIT"));
@@ -1441,7 +1609,7 @@ mod tests {
             assert_eq!(strip_edition(t), "Song", "{t}");
         }
         assert_eq!(strip_edition("Song (Part 2)"), "Song (Part 2)");
-        let c = Cand { title: "Song".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "https://soundcloud.com/x/song-remix".into(), doubtful: false, bytes: 0 };
+        let c = Cand { title: "Song".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "https://soundcloud.com/x/song-remix".into(), doubtful: false, speed: 1.0, bytes: 0 };
         assert_eq!(score(&c, "Song", "Artist", "song artist", 200_000), None, "the link says remix");
     }
 

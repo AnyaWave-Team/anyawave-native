@@ -231,7 +231,12 @@ type Source = (Box<dyn MediaSource>, Option<String>);
 
 /// Decodes `src` and hands the growing print to `more` about every three seconds of audio; it stops when `more` says
 /// false, after `max_s` of audio, or at `deadline` (an error, because the answer would be about half a song).
-fn listen((src, ext): Source, every: usize, max_s: f64, deadline: Instant, mut more: impl FnMut(&Print) -> bool) -> Result<Print, String> {
+fn listen(src: Source, every: usize, max_s: f64, deadline: Instant, more: impl FnMut(&Print) -> bool) -> Result<Print, String> {
+    listen_at(src, every, &[1.0], max_s, deadline, more)?.pop().ok_or_else(|| "empty audio".into())
+}
+
+/// One print for each of `speeds`: as if the audio was played that much faster, its pitch goes along.
+fn listen_at((src, ext): Source, every: usize, speeds: &[f64], max_s: f64, deadline: Instant, mut more: impl FnMut(&Print) -> bool) -> Result<Vec<Print>, String> {
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
     let mut format = symphonia::default::get_probe()
@@ -241,28 +246,32 @@ fn listen((src, ext): Source, every: usize, max_s: f64, deadline: Instant, mut m
     if track.codec_params.codec == CODEC_TYPE_OPUS { return Err("Opus sources are not compared".into()); }
     let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| format!("decoder: {e}"))?;
     let mut sbuf = None;
-    let mut p: Option<(Printer, u32)> = None;
+    let mut p: Option<(Vec<Printer>, u32)> = None;
     let mut asked = 0.0;
     while let Some((x, rate, ch)) = next_block(&mut format, &mut dec, track.id, &mut sbuf)? {
         if Instant::now() > deadline { return Err("comparing took too long".into()); }
-        let (pr, r) = p.get_or_insert_with(|| (Printer::new(rate, every), rate));
+        let (pr, r) = p.get_or_insert_with(|| (speeds.iter().map(|s| Printer::new((rate as f64 * s).round() as u32, every)).collect(), rate));
         if *r != rate { return Err("the sample rate changes".into()); }
-        pr.push(&x, ch);
+        for p in pr.iter_mut() { p.push(&x, ch); }
         crate::cpushare::pace();
-        let s = pr.out.seconds();
+        let s = pr[0].out.seconds();
         if s >= max_s { break; }
         if s - asked >= 3.0 {
             asked = s;
-            if !more(&pr.out) { break; }
+            if !more(&pr[0].out) { break; }
         }
     }
-    p.map(|(pr, _)| pr.out).ok_or_else(|| "empty audio".into())
+    p.map(|(pr, _)| pr.into_iter().map(|p| p.out).collect()).ok_or_else(|| "empty audio".into())
 }
 
 /// Print of an official preview. Blocking.
-pub fn reference(url: &str, timeout: Duration) -> Result<Print, String> {
-    let p = listen(open_url(url)?, 1, 60.0, Instant::now() + timeout, |_| true)?;
-    if p.bits.len() < MIN_REF_PRINTS { return Err("the preview is too short".into()); }
+pub fn reference(url: &str, timeout: Duration) -> Result<Print, String> { references(url, &[1.0], timeout)?.pop().ok_or_else(|| "no speed".into()) }
+
+/// The same for each of `speeds`: the preview as if it was played that much faster, its pitch goes along.
+pub fn references(url: &str, speeds: &[f64], timeout: Duration) -> Result<Vec<Print>, String> {
+    if speeds.is_empty() { return Ok(Vec::new()); }
+    let p = listen_at(open_url(url)?, 1, speeds, 60.0, Instant::now() + timeout, |_| true)?;
+    if p.iter().any(|p| p.bits.len() < MIN_REF_PRINTS) { return Err("the preview is too short".into()); }
     Ok(p)
 }
 
@@ -382,6 +391,13 @@ pub fn compare(r: &Print, url: &str, lim: &Limits) -> Result<Match, String> {
     compare_from(r, open_url(url)?, &rest)
 }
 
+/// The best place of each of `refs` in the audio of `url`, which is read once. None: the audio is too short. Blocking.
+pub fn compare_each<'a>(refs: impl Iterator<Item = &'a Print>, url: &str, max_s: f64, deadline: Instant, stop: &AtomicBool) -> Result<Vec<Option<Match>>, String> {
+    let c = listen(open_url(url)?, EVERY, max_s, deadline, |_| !stop.load(Relaxed))?;
+    if stop.load(Relaxed) { return Err("stopped".into()); }
+    Ok(refs.map(|r| slide(&Combs::new(&r.bits), &c, 0).map(|(d, at)| matched(r, r.bits.len(), &c, d, at))).collect())
+}
+
 fn compare_from(r: &Print, src: Source, lim: &Limits) -> Result<Match, String> {
     let mut looking = Looking::new(r);
     let c = listen(src, EVERY, lim.max_s, lim.deadline, |c| looking.look(c, lim))?;
@@ -475,6 +491,19 @@ mod tests {
         assert!(m.distance < 0.15 && (m.at_s - 20.0).abs() < 0.1, "another sample rate: {m:?}");
         assert!(against(&preview, &tune(8, 60.0, 44_100, 1.0, 0.5), 44_100).distance > 0.35, "another song");
         assert!(against(&preview, &tune(7, 60.0, 44_100, 1.06, 0.5), 44_100).distance > 0.25, "a semitone higher");
+    }
+
+    #[test]
+    fn a_slowed_copy_is_found_at_its_speed_only() {
+        // 22_050 values per second played as 44_100: twice as fast. Here a tenth slower: the same values, said to be at another rate.
+        let song = tune(7, 60.0, 44_100, 1.0, 0.5);
+        let slowed = print(&song, (44_100.0f64 * 0.9).round() as u32, EVERY);
+        let preview = |speed: f64| print(&song[44_100 * 20..44_100 * 40], (44_100.0 * speed).round() as u32, 1);
+        let at = |speed: f64| { let r = preview(speed); let (d, at) = slide(&Combs::new(&r.bits), &slowed, 0).unwrap(); matched(&r, r.bits.len(), &slowed, d, at) };
+        let m = at(0.9);
+        assert!(m.distance < 0.05 && (m.at_s - 20.0 / 0.9).abs() < 0.1 && m.bass_db.abs() < 1.0 && m.treble_db.abs() < 1.0, "{m:?}");
+        assert!(at(0.9 * 1.00125).distance < 0.15, "half a step of the search beside it");
+        assert!(at(1.0).distance > 0.25 && at(0.95).distance > 0.25);
     }
 
     #[test]

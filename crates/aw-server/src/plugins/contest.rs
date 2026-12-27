@@ -43,7 +43,10 @@ pub struct Outcome {
 struct Inner {
     rules: Option<Arc<Rules>>,
     queue: [VecDeque<Cand>; 2],
-    seen: HashSet<String>,
+    /// uploads at another speed: they take the most work, and one at the right speed is better
+    last: VecDeque<Cand>,
+    /// link and speed
+    seen: HashSet<(String, u64)>,
     /// searches going on, listeners, and what failed: [the usual sources, the extra one]
     searching: [usize; 2],
     search_failed: [bool; 2],
@@ -55,6 +58,8 @@ struct Inner {
     failed: [usize; 2],
     copy: Option<Found>,
     near: Option<Found>,
+    /// links of uploads that were heard and are not the song
+    refused: HashSet<String>,
     /// answer of the search by name
     named: Option<Result<String, String>>,
     /// nobody has to listen any more
@@ -64,7 +69,15 @@ struct Inner {
 }
 
 impl Inner {
-    fn next(&mut self) -> Option<Cand> { self.queue[1].pop_front().or_else(|| self.queue[0].pop_front()) }
+    fn next(&mut self) -> Option<Cand> {
+        let usual = self.queue[1].pop_front().or_else(|| self.queue[0].pop_front());
+        // the last ones when no others can come, or when nothing has the name of the song
+        let turn = self.searching[0] == 0 || matches!(self.named, Some(Err(_)));
+        if self.copy.is_some() { self.last.clear(); }
+        if usual.is_none() && turn { self.last.pop_front() } else { usual }
+    }
+    /// uploads of a kind that nobody has listened to yet
+    fn waiting(&self, kind: usize) -> usize { self.queue[kind].len() + if kind == 0 { self.last.len() } else { 0 } }
 }
 
 /// more listeners for the files of the extra source, while a player waits
@@ -89,6 +102,7 @@ impl Drop for Search {
         s.searching[self.kind] -= 1;
         s.search_failed[self.kind] |= !self.fine;
         self.contest.changed.notify_all();
+        self.contest.listen(&mut s);
     }
 }
 
@@ -112,13 +126,13 @@ impl Contest {
     }
 
     /// Waits until the extra source is needed: a player waits, nothing was found by name, or all the rest was heard. false:
-    /// it is not, there is a copy.
+    /// it is not, there is a copy at the right speed.
     pub fn needs_more(&self) -> bool {
         let mut s = self.lock();
         loop {
             if s.ended { return false; }
-            let all = s.rules.is_some() && s.searching[0] == 0 && s.hearing[0] == 0 && s.queue[0].is_empty();
-            if all || s.hurried || matches!(s.named, Some(Err(_))) { return s.copy.is_none(); }
+            let all = s.rules.is_some() && s.searching[0] == 0 && s.hearing[0] == 0 && s.waiting(0) == 0;
+            if all || s.hurried || matches!(s.named, Some(Err(_))) { return s.copy.as_ref().is_none_or(|c| c.respeeded); }
             s = self.changed.wait(s).unwrap_or_else(|p| p.into_inner());
         }
     }
@@ -132,7 +146,7 @@ impl Contest {
     /// Uploads that may be the song, the likeliest first. Those already known are left out.
     fn offer(self: &Arc<Self>, cands: &[Cand]) {
         let mut s = self.lock();
-        for c in cands { if s.seen.insert(c.url.clone()) { s.queue[kind(c)].push_back(c.clone()); } }
+        for c in cands { if s.seen.insert((c.url.clone(), c.speed.to_bits())) { if c.speed != 1.0 { s.last.push_back(c.clone()) } else { s.queue[kind(c)].push_back(c.clone()) } } }
         self.listen(&mut s);
     }
 
@@ -185,7 +199,7 @@ impl Contest {
                 let place = if f.copy { &mut s.copy } else { &mut s.near };
                 if place.as_ref().is_none_or(|old| f.cost < old.cost) { *place = Some(f); }
             }
-            Ok(None) => {}
+            Ok(None) => if c.speed == 1.0 { s.refused.insert(c.url.clone()); },
             Err(e) => {
                 tracing::debug!("resolve: \"{}\" could not be compared: {e}", c.title);
                 s.failed[k] += 1;
@@ -201,7 +215,7 @@ impl Contest {
     /// Waits until a clear copy is found, everything is heard, or the time is over. Then the contest is closed.
     pub fn outcome(&self) -> Outcome {
         let mut s = self.lock();
-        while !s.ended && (s.searching != [0, 0] || s.hearing != [0, 0] || s.queue.iter().any(|q| !q.is_empty())) {
+        while !s.ended && (s.searching != [0, 0] || s.hearing != [0, 0] || s.waiting(0) + s.waiting(1) > 0) {
             let left = self.deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { break; }
             s = self.changed.wait_timeout(s, left).unwrap_or_else(|p| p.into_inner()).0;
@@ -210,12 +224,13 @@ impl Contest {
         self.stop.store(true, Relaxed);
         // what is still going on has not been heard
         let unsure = [0, 1].map(|k| {
-            let open = s.hearing[k] + s.queue[k].len();
+            let open = s.hearing[k] + s.waiting(k);
             // one file of the extra source that did not come in time may have been the one: asking again soon is cheap
             let most = if k == 1 { 0 } else { (s.heard[k] + open) / 2 };
             s.search_failed[k] || s.searching[k] > 0 || s.failed[k] + open > most
         });
         s.queue = Default::default();
+        s.last.clear();
         self.changed.notify_all();
         Outcome { copy: s.copy.clone(), near: s.near.clone(), heard: s.heard[0] + s.heard[1], unsure: unsure[0], extra_unsure: unsure[1] }
     }
@@ -228,9 +243,11 @@ impl Contest {
         self.changed.notify_all();
     }
 
-    pub fn set_named(&self, r: Result<String, String>) {
-        self.lock().named = Some(r);
+    pub fn set_named(self: &Arc<Self>, r: Result<String, String>) {
+        let mut s = self.lock();
+        s.named = Some(r);
         self.changed.notify_all();
+        self.listen(&mut s);
     }
 
     /// the answer of the search by name, waits for it
@@ -246,11 +263,15 @@ impl Contest {
         loop {
             if s.published { return None; }
             let t = since.elapsed();
-            if t >= p.for_the_best { if let Some(c) = &s.copy { return Some(c.clone()); } }
+            // one whose speed was changed gives way to what is being heard right now
+            let better_may_come = s.hearing != [0, 0] && t < p.for_a_copy;
+            if t >= p.for_the_best { if let Some(c) = s.copy.as_ref().filter(|c| !c.respeeded || !better_may_come) { return Some(c.clone()); } }
             let more = s.searching[1] > 0 || s.hearing[1] > 0 || !s.queue[1].is_empty();
             if t >= if more { p.for_the_extra } else { p.for_a_copy } {
                 if let Some(c) = &s.near { return Some(c.clone()); }
-                if matches!(s.named, Some(Ok(_))) { return None; }
+                // Known not to be the song: the others get a little longer.
+                let wrong = matches!(&s.named, Some(Ok(u)) if s.refused.contains(u)) && s.hearing[0] + s.waiting(0) > 0 && t < p.for_the_extra;
+                if matches!(s.named, Some(Ok(_))) && !wrong { return None; }
             }
             if t >= p.at_all { return None; }
             let until = [p.for_the_best, p.for_a_copy, p.for_the_extra, p.at_all].into_iter().find(|d| *d > t).unwrap_or(p.at_all);
@@ -265,7 +286,7 @@ mod tests {
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
-    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, bytes: 0 } }
+    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes: 0 } }
 
     /// "copy 100 0.05": after 100 ms a copy at this distance; also "near", "other" and "error"
     fn ear(_: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
@@ -277,7 +298,7 @@ mod tests {
         }
         let cost = || f[2].parse::<f32>().unwrap();
         match f[0] {
-            "copy" | "near" => Ok(Some(Found { cost: cost(), distance: cost(), url: c.url.clone(), title: c.url.clone(), lead_ms: 0, copy: f[0] == "copy", clear: f[0] == "copy" && cost() < 0.1 })),
+            "copy" | "near" => Ok(Some(Found { cost: cost(), distance: cost(), url: c.url.clone(), title: c.url.clone(), lead_ms: 0, copy: f[0] == "copy", clear: f[0] == "copy" && cost() < 0.1, respeeded: c.speed != 1.0 })),
             "other" => Ok(None),
             _ => Err("no".into()),
         }
@@ -351,6 +372,18 @@ mod tests {
         let (u, ms) = wait(&c);
         assert!(u.is_none() && (120..170).contains(&ms), "{u:?} {ms}");
         assert_eq!(c.named(), Ok("https://name".into()));
+        // the match by name was heard and is another song: the others may take until the extra source would be given up
+        let c = run(9, &["other 10", "near 135 0.3"]);
+        c.set_named(Ok("other 10".into()));
+        let (u, ms) = wait(&c);
+        assert!(u.as_deref() == Some("near 135 0.3") && (130..160).contains(&ms), "{u:?} {ms}");
+        let c = run(9, &["other 10", "other 300"]);
+        c.set_named(Ok("other 10".into()));
+        let (u, ms) = wait(&c);
+        assert!(u.is_none() && (160..200).contains(&ms), "{u:?} {ms}");
+        let c = run(9, &["other 10", "other 60"]);
+        c.set_named(Ok("other 10".into()));
+        assert!((120..160).contains(&wait(&c).1), "nothing else to wait for");
         // the extra source is still at it
         let (c, s) = run_any(&["near 10 0.3"], true);
         s.offer(&[extra("other 300")]);
@@ -428,6 +461,57 @@ mod tests {
         s.done();
         let o = c.outcome();
         assert!(o.unsure && !o.extra_unsure);
+    }
+
+    #[test]
+    fn uploads_at_another_speed_come_last() {
+        let slowed = |u: &str| Cand { speed: 1.1, ..cand(u) };
+        // the usual ones have a clear copy: nobody listens to the other
+        let c = Contest::new(ear, 1, MS(400));
+        let s = c.search();
+        s.offer(&[slowed("copy 5 0.30"), cand("other 20"), cand("copy 20 0.05")]);
+        c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+        s.done();
+        let o = c.outcome();
+        assert_eq!((url(o.copy).as_deref(), o.heard), (Some("copy 20 0.05"), 2));
+        // one that is not beyond doubt will do as well
+        let c = Contest::new(ear, 1, MS(400));
+        let s = c.search();
+        s.offer(&[slowed("copy 5 0.01"), cand("copy 5 0.15")]);
+        c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+        s.done();
+        assert_eq!(c.outcome().heard, 1);
+        // a player takes it, but not while one that may be better is being heard
+        let p = Patience { for_the_best: MS(30), for_a_copy: MS(120), for_the_extra: MS(160), at_all: MS(200) };
+        for (other, least, most) in [("other 80", 80, 115), ("other 300", 120, 155)] {
+            let c = Contest::new(ear, 9, MS(400));
+            let s = c.search();
+            s.offer(&[slowed("copy 5 0.30"), cand(other)]);
+            c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+            let t = Instant::now();
+            s.done();
+            assert_eq!(url(c.best_in_time(t, p)).as_deref(), Some("copy 5 0.30"));
+            assert!((least..most).contains(&t.elapsed().as_millis()), "{other}: {:?}", t.elapsed());
+            assert!(c.needs_more(), "the extra source may have a better one");
+        }
+        // while more may come it waits, then it is heard
+        let c = Contest::new(ear, 9, MS(400));
+        let s = c.search();
+        s.offer(&[slowed("copy 5 0.30"), cand("other 5")]);
+        c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+        std::thread::sleep(MS(60));
+        assert!(c.lock().copy.is_none());
+        s.done();
+        assert_eq!(url(c.outcome().copy).as_deref(), Some("copy 5 0.30"));
+        // nothing has the name of the song: at once
+        let c = Contest::new(ear, 9, MS(400));
+        let s = c.search();
+        s.offer(&[slowed("copy 5 0.30")]);
+        c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+        c.set_named(Err("no match".into()));
+        std::thread::sleep(MS(60));
+        assert!(c.lock().copy.is_some());
+        drop(s);
     }
 
     #[test]

@@ -55,19 +55,25 @@ pub const LIVE_MARK: &str = "#aw-live";
 /// A resolver marks a file whose first part is not the song (the opening scene of a music video) with this suffix and
 /// the milliseconds to leave out: `<url>#aw-skip=41000`. For the player the track begins there.
 /// `<url>#aw-skip=0+247000`: and it is 247 s long, whatever follows in the file (an album in one piece, a song in a loop).
+/// `<url>#aw-skip=0*1.1107`: and it is played this much faster than it was recorded, the pitch goes along. That undoes what
+/// the uploader did ("slowed", "sped up"). What is left out is counted in the file, the length as it is heard.
 pub const SKIP_MARK: &str = "#aw-skip=";
 
 /// its stream addresses redirect twice (see shortcut.rs)
 const AUDIUS_HOST: &str = "api.audius.co";
 
-/// which part of the file is the track: how much to leave out, and how long it is when more follows
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct Part { pub skip_ms: u64, pub len_ms: Option<u64> }
+/// which part of the file is the track: how much to leave out, how long it is when more follows, and how fast to play it
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part { pub skip_ms: u64, pub len_ms: Option<u64>, pub speed: f64 }
 
-fn split_part(u: &str) -> (&str, Part) {
+impl Default for Part { fn default() -> Self { Self { skip_ms: 0, len_ms: None, speed: 1.0 } } }
+
+/// the address without its mark, and what the mark says
+pub fn split_part(u: &str) -> (&str, Part) {
     let read = |v: &str| -> Option<Part> {
+        let (v, speed) = match v.split_once('*') { Some((v, s)) => (v, s.parse().ok().filter(|s| (0.5..=2.0).contains(s))?), None => (v, 1.0) };
         let (skip, len) = v.split_once('+').map_or((v, None), |(s, l)| (s, Some(l)));
-        Some(Part { skip_ms: skip.parse().ok()?, len_ms: match len { Some(l) => Some(l.parse().ok()?), None => None } })
+        Some(Part { skip_ms: skip.parse().ok()?, len_ms: match len { Some(l) => Some(l.parse().ok()?), None => None }, speed })
     };
     u.rsplit_once(SKIP_MARK).and_then(|(base, v)| Some((base, read(v)?))).unwrap_or((u, Part::default()))
 }
@@ -138,9 +144,11 @@ mod tests {
 
     #[test]
     fn the_part_to_leave_out_is_read_from_the_address() {
-        assert_eq!(split_part("https://a.b/c?d=e#aw-skip=41000"), ("https://a.b/c?d=e", Part { skip_ms: 41_000, len_ms: None }));
-        assert_eq!(split_part("https://a.b/c#aw-skip=0+247000"), ("https://a.b/c", Part { skip_ms: 0, len_ms: Some(247_000) }));
-        for u in ["https://a.b/c", "https://a.b/c#aw-skip=", "https://a.b/c#aw-skip=-5", "https://a.b/c#aw-skip=5+", "https://a.b/c#aw-live"] { assert_eq!(split_part(u), (u, Part::default())); }
+        assert_eq!(split_part("https://a.b/c?d=e#aw-skip=41000"), ("https://a.b/c?d=e", Part { skip_ms: 41_000, ..Part::default() }));
+        assert_eq!(split_part("https://a.b/c#aw-skip=0+247000"), ("https://a.b/c", Part { len_ms: Some(247_000), ..Part::default() }));
+        assert_eq!(split_part("https://a.b/c#aw-skip=0*1.1107"), ("https://a.b/c", Part { speed: 1.1107, ..Part::default() }));
+        assert_eq!(split_part("https://a.b/c#aw-skip=5+70*0.9"), ("https://a.b/c", Part { skip_ms: 5, len_ms: Some(70), speed: 0.9 }));
+        for u in ["https://a.b/c", "https://a.b/c#aw-skip=", "https://a.b/c#aw-skip=-5", "https://a.b/c#aw-skip=5+", "https://a.b/c#aw-skip=5*", "https://a.b/c#aw-skip=5*0", "https://a.b/c#aw-skip=5*NaN", "https://a.b/c#aw-live"] { assert_eq!(split_part(u), (u, Part::default())); }
     }
 
     /// a radio address must reach `LiveSource`: only that one understands the SHOUTcast 1 "ICY 200 OK" answer

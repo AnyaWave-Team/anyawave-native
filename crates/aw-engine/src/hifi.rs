@@ -195,7 +195,7 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("decoder: {e}"))?;
     let track_id = track.id;
-    let from_ms = opts.start_ms.max(0) as u64 + part.skip_ms;
+    let from_ms = (opts.start_ms.max(0) as f64 * part.speed) as u64 + part.skip_ms;
     if from_ms > 0 {
         let time = Time::new(from_ms / 1000, (from_ms % 1000) as f64 / 1000.0);
         let _ = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) });
@@ -220,7 +220,8 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     }
 
     let mut args = s(&["-hide_banner", "-loglevel", "error", "-f", "f32le"]);
-    args.extend(s(&["-ar", &rate.to_string(), "-ac", &ch_out.to_string(), "-i", "pipe:0"]));
+    // an upload at another speed is put right by reading it at another rate
+    args.extend(s(&["-ar", &((rate as f64 * part.speed).round() as u32).to_string(), "-ac", &ch_out.to_string(), "-i", "pipe:0"]));
     args.extend(plan.args.iter().cloned());
     args.extend(s(&["-flush_packets", "1", "pipe:1"]));
     let mut child = Command::new("ffmpeg").args(&args)

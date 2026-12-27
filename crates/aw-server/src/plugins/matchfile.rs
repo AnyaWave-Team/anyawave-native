@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, io::Write, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 /// Raise this when the matching gets better: what an older version found is then looked for again.
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
+/// from this one on the true copies are still right, only what was found for want of one is looked for again
+const COPIES_SINCE: u64 = 2;
 /// a file larger than this is not ours
 const MAX_BYTES: u64 = 64 << 20;
 
@@ -28,7 +30,7 @@ fn verdict_name(v: Option<Verdict>) -> &'static str {
 /// `settings`: matches found under other settings are not reused
 pub fn to_text(hits: &HashMap<String, Hit>, settings: &str) -> String {
     let list: Vec<Value> = hits.iter().filter(|(_, h)| h.fresh()).map(|(key, h)| {
-        let cands: Vec<Value> = h.cands.iter().map(|c| json!([c.title, c.author, c.duration_ms, c.url, c.doubtful])).collect();
+        let cands: Vec<Value> = h.cands.iter().map(|c| json!([c.title, c.author, c.duration_ms, c.url, c.doubtful, c.speed])).collect();
         json!([key, h.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()), verdict_name(h.sound), h.url, cands])
     }).collect();
     json!({"version": VERSION, "settings": settings, "matches": list}).to_string()
@@ -36,7 +38,8 @@ pub fn to_text(hits: &HashMap<String, Hit>, settings: &str) -> String {
 
 pub fn from_text(text: &str, settings: &str) -> Result<HashMap<String, Hit>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not readable: {e}"))?;
-    if v["version"] != VERSION || v["settings"] != settings { return Err("written by another version or with other settings".into()); }
+    let version = v["version"].as_u64().filter(|v| (COPIES_SINCE..=VERSION).contains(v));
+    let (Some(version), true) = (version, v["settings"] == settings) else { return Err("written by another version or with other settings".into()) };
     let https = |v: &Value| v.as_str().filter(|u| u.starts_with("https://")).map(str::to_string);
     let now = SystemTime::now();
     Ok(v["matches"].as_array().into_iter().flatten().filter_map(|m| {
@@ -52,10 +55,10 @@ pub fn from_text(text: &str, settings: &str) -> Result<HashMap<String, Hit>, Str
             },
             url: https(&m[3])?,
             cands: m[4].as_array()?.iter().filter_map(|c| Some(Cand {
-                title: c[0].as_str()?.into(), author: c[1].as_str()?.into(), duration_ms: c[2].as_u64()?, preview_only: false, url: https(&c[3])?, doubtful: c[4].as_bool().unwrap_or(true), bytes: 0
+                title: c[0].as_str()?.into(), author: c[1].as_str()?.into(), duration_ms: c[2].as_u64()?, preview_only: false, url: https(&c[3])?, doubtful: c[4].as_bool().unwrap_or(true), speed: c[5].as_f64().unwrap_or(1.0), bytes: 0
             })).collect(),
         };
-        hit.fresh().then_some((m[0].as_str()?.to_string(), hit))
+        (hit.fresh() && (version == VERSION || hit.sound == Some(Verdict::TrueCopy))).then_some((m[0].as_str()?.to_string(), hit))
     }).collect())
 }
 
@@ -89,7 +92,7 @@ mod tests {
     use super::*;
 
     fn hit(age_s: u64, url: &str, sound: Option<Verdict>) -> Hit {
-        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into(), doubtful: false, bytes: 0 }];
+        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into(), doubtful: false, speed: 1.0, bytes: 0 }];
         Hit { at: SystemTime::now() - Duration::from_secs(age_s), url: url.into(), sound, cands }
     }
 
@@ -113,6 +116,19 @@ mod tests {
         assert_eq!((back["name"].cands[0].title.as_str(), back["name"].cands[0].duration_ms), ("เพลง \"A\"", 200_000));
         assert!(back["copy"].at.elapsed().unwrap() >= Duration::from_secs(20 * DAY - 2), "it does not get younger");
         assert!(from_text(&text, "off").is_err() && from_text("{\"version\":0}", "on").is_err());
+    }
+
+    #[test]
+    fn true_copies_of_the_version_before_are_kept() {
+        let all = HashMap::from([("copy".to_string(), hit(60, "https://1", Some(Verdict::TrueCopy))), ("other".to_string(), hit(60, "https://2", Some(Verdict::NoTrueCopy))), ("name".to_string(), hit(60, "https://3", None))]);
+        let written_by = |v: u64| to_text(&all, "on").replace(&format!("\"version\":{VERSION}"), &format!("\"version\":{v}"));
+        assert_eq!(from_text(&written_by(VERSION), "on").unwrap().len(), 3);
+        assert_eq!(from_text(&written_by(2), "on").unwrap().into_keys().collect::<Vec<_>>(), ["copy"]);
+        assert!(from_text(&written_by(1), "on").is_err() && from_text(&written_by(VERSION + 1), "on").is_err());
+        // the speed of an upload that was not compared yet is not lost
+        let mut h = hit(0, "https://4", None);
+        h.cands[0].speed = 1.1107;
+        assert_eq!(from_text(&to_text(&HashMap::from([("k".to_string(), h)]), "on"), "on").unwrap()["k"].cands[0].speed, 1.1107);
     }
 
     #[test]

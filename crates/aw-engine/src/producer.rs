@@ -317,6 +317,9 @@ impl Resamp {
     fn process_mono(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process_mono(left, right), Resamp::Other(r) => r.process(left, right) } }
     fn reset(&mut self) { match self { Resamp::Usual(r) => r.reset(), Resamp::Other(r) => r.reset() } }
 }
+/// The rate to play audio of `rate` at so that it is `speed` times as fast. In steps of 60 Hz (one cent at most): the
+/// conversion to 48 kHz works in pieces, and those are short when both rates have a large common divisor.
+fn played_rate(rate: u32, speed: f64) -> u32 { if speed == 1.0 { rate } else { (rate as f64 * speed / 60.0).round().max(1.0) as u32 * 60 } }
 struct AnyRate { r: FftFixedIn<f32>, planar: [Vec<f32>; 2], out: Vec<Vec<f32>> }
 impl AnyRate {
     fn new(rate: u32) -> Result<Self, String> {
@@ -700,6 +703,7 @@ struct Track {
     len_ms: Option<u64>,
     skip_ms: u64,         // this much at the start of the file is not part of the track (every time here is without it)
     end_ms: Option<u64>,  // the track is over by then, whatever follows in the file
+    speed: f64,           // played this much faster than it was recorded (every time here is as it is heard)
     start_ms: u64,
     frames: u64,          // 48 kHz frames decoded so far (source time)
     pre: Vec<f32>,        // already-decoded lead-in (incoming tracks only)
@@ -782,7 +786,7 @@ impl Track {
         tracing::debug!("track ready: {label}: from the song store, at {start_ms} ms");
         Track {
             len_ms: r.len_ms().or(len_hint), format: Box::new(r), track_id: 0, sym_dec: None, opus_dec: Some(OpusDec(std::ptr::null_mut())), resamp: None, sbuf: None,
-            pcm_opus: Vec::new(), codec: "opus".into(), source_rate: 48_000, skip_ms: 0, end_ms: None, start_ms, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
+            pcm_opus: Vec::new(), codec: "opus".into(), source_rate: 48_000, skip_ms: 0, end_ms: None, speed: 1.0, start_ms, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false, label, decode_errors: 0, inelig_logged: false, mono: false, gain, alone: Some(alone),
         }
     }
@@ -793,7 +797,7 @@ impl Track {
     fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, (String, bool)> {
         let t_open = Instant::now();
         let label = Track::shown(input);
-        let (src, hint, Part { skip_ms, len_ms: end_ms }) = open(input).map_err(|e| (e, false))?;
+        let (src, hint, Part { skip_ms, len_ms: end_ms, speed }) = open(input).map_err(|e| (e, false))?;
         let head = Arc::new(Mutex::new(Head::new()));
         let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone(), label: label.clone(), slow: vlog::Throttle::new() });
         let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -822,8 +826,10 @@ impl Track {
             sym_dec = Some(symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
                 .map_err(|e| (format!("decoder: {e}"), false))?);
         }
+        // Opus is forwarded as it is
+        let speed = match track.codec_params.sample_rate { Some(sr) if sr > 0 && !is_opus => played_rate(sr, speed) as f64 / sr as f64, _ => 1.0 };
         let len_ms = match (track.codec_params.n_frames, track.codec_params.sample_rate) {
-            (Some(n), Some(sr)) if sr > 0 => Some((n * 1000 / sr as u64).saturating_sub(skip_ms)),
+            (Some(n), Some(sr)) if sr > 0 => Some(((n * 1000 / sr as u64).saturating_sub(skip_ms) as f64 / speed) as u64),
             _ => None,
         };
         // a part cannot be longer than the file
@@ -833,7 +839,7 @@ impl Track {
             pcm_opus: Vec::new(),
             codec: if is_opus { "opus".into() } else { format!("{:?}", track.codec_params.codec) },
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
-            len_ms, skip_ms, end_ms, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
+            len_ms, skip_ms, end_ms, speed, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false,
             label: label.clone(), decode_errors: 0, inelig_logged: false, mono: false, gain: 1.0, alone: None,
         };
@@ -853,7 +859,7 @@ impl Track {
     }
 
     fn seek_to(&mut self, ms: i64) -> Result<(), String> {
-        let ms = ms.max(0) as u64 + self.skip_ms;
+        let ms = (ms.max(0) as f64 * self.speed) as u64 + self.skip_ms;
         let time = Time::new(ms / 1000, (ms % 1000) as f64 / 1000.0);
         self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }).map(|_| ()).map_err(|e| format!("seek: {e}"))
     }
@@ -952,13 +958,14 @@ impl Track {
                         }
                         if need == 0 { continue; }
                         let n = decoded.frames();
-                        if spec.rate != 48000 && self.resamp.is_none() { self.resamp = Some(Resamp::new(spec.rate)?); }
+                        let rate = played_rate(spec.rate, self.speed);
+                        if rate != 48000 && self.resamp.is_none() { self.resamp = Some(Resamp::new(rate)?); }
                         let sb = self.sbuf.as_mut().unwrap();
-                        let out = if let (Some(r), AudioBufferRef::F32(b)) = (self.resamp.as_mut().filter(|_| spec.rate != 48000), &decoded) {
+                        let out = if let (Some(r), AudioBufferRef::F32(b)) = (self.resamp.as_mut().filter(|_| rate != 48000), &decoded) {
                             // MP3, AAC: straight from the decoder's own buffer
                             let (l, right) = (b.chan(0), b.chan(if ch > 1 { 1 } else { 0 }));
                             if self.mono { r.process_mono(l, right) } else { r.process(l, right) }
-                        } else if spec.rate != 48000 {
+                        } else if rate != 48000 {
                             // one channel after the other: left, right (mono: the same one twice)
                             sb.copy_planar_ref(decoded);
                             let right = if ch > 1 { n } else { 0 };
@@ -1544,6 +1551,30 @@ mod skip_tests {
         assert_eq!(second_heard(&mut t), 6);
         let mut t = Track::open(&Input::Url(url), 0, None).unwrap();
         assert_eq!((second_heard(&mut t), t.len_ms), (0, Some(12_000)));
+    }
+
+    #[test]
+    fn a_slowed_upload_is_played_at_its_first_speed() {
+        // 12 s in the file, 10 s as it is heard: second 6 of the file comes after 5 s
+        let input = Input::Url(format!("{}{}0*1.2", serve(12), crate::sources::SKIP_MARK));
+        let mut t = Track::open(&input, 0, None).unwrap();
+        assert_eq!((second_heard(&mut t), t.len_ms), (0, Some(10_000)));
+        let mut q = VecDeque::new();
+        while !t.fill(&mut q, 48_000 * 20).unwrap() {}
+        assert!((q.len() as i32 / 2 - 480_000).abs() < 2_000, "{} frames", q.len() / 2);
+        let at = |s: f64| (q[(s * 48_000.0) as usize * 2] * 32.768).round() as i32;
+        assert_eq!([0.4, 1.0, 5.1, 9.5].map(at), [0, 1, 6, 11]);
+        t.seek(5_100).unwrap();
+        assert_eq!(second_heard(&mut t), 6);
+        assert!((5_100..5_300).contains(&t.pos_ms()), "{}", t.pos_ms());
+        // a part, slower
+        let mut t = Track::open(&Input::Url(format!("{}{}4000+7000*0.8", serve(12), crate::sources::SKIP_MARK)), 0, None).unwrap();
+        assert_eq!(t.len_ms, Some(7_000));
+        let mut soon = |t: &mut Track| { q.clear(); t.fill(&mut q, 9_600).unwrap(); (q[9_600 * 2 - 1] * 32.768).round() as i32 };
+        assert_eq!(soon(&mut t), 4);
+        t.seek(5_100).unwrap();
+        assert_eq!(soon(&mut t), 8);
+        assert_eq!((played_rate(44_100, 1.0), played_rate(44_100, 1.1107), played_rate(48_000, 0.9)), (44_100, 48_960, 43_200));
     }
 
     #[test]

@@ -2,6 +2,9 @@
 //! resolve.rs are compared with the official 30 s preview that Deezer (or Apple's iTunes search) offers to everyone.
 //! The preview is only listened to here, it is not played.
 //!
+//! An upload whose name says "slowed" or "sped up" is compared at the speed its length tells. When it is the song then, it
+//! is played at that speed: what the uploader did is undone.
+//!
 //! A true copy is as long as the song. The sound of a music video is longer: it plays from where the song begins, when
 //! the preview tells where that is, and does not count otherwise.
 //!
@@ -90,8 +93,14 @@ pub fn be_nice() {
     cpushare::set_background();
 }
 
+type Speeds = Arc<Vec<(f64, Print)>>;
+
 pub struct Reference {
     print: Print,
+    /// where it came from, to have it at another speed too
+    link: String,
+    /// and what it is like then: the middle of the speeds, and each of them with its print
+    at_speeds: Mutex<Vec<(f64, Speeds)>>,
     /// latest usual start of the preview in the song, if there is one
     starts_by: Option<f64>,
     /// how long the song is, says the shop
@@ -102,12 +111,12 @@ pub struct Reference {
 
 #[cfg(test)]
 impl Reference {
-    pub fn nothing() -> Self { Self { print: Print::default(), starts_by: None, song_ms: None, albums: Vec::new() } }
+    pub fn nothing() -> Self { Self { print: Print::default(), link: String::new(), at_speeds: Mutex::default(), starts_by: None, song_ms: None, albums: Vec::new() } }
 }
 
 fn cand(title: &serde_json::Value, author: &serde_json::Value, duration_ms: u64, url: &serde_json::Value) -> Option<Cand> {
     let url = url.as_str().filter(|u| u.starts_with("https://"))?.to_string();
-    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, bytes: 0 })
+    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0 })
 }
 
 /// iTunes only finds a song in the shops that sell it
@@ -217,14 +226,14 @@ pub fn is_preview(url: &str) -> bool {
 /// The official preview of a track. Ok(None): there is none. Err: the services did not answer. `video`: see `listed_in`.
 /// `known`: what `listed` has said already.
 pub fn reference(pairs: &[(String, String)], full: &str, len_ms: u64, video: Option<(&str, &str)>, known: Option<&Listed>, exact: Option<&str>) -> Result<Option<Reference>, String> {
-    let print = |l: Listed, starts_by| soundprint::reference(&l.preview, preview_time()).map(|print| Some(Reference { print, starts_by, song_ms: Some(l.len_ms), albums: l.albums }));
+    let print = |l: Listed, starts_by| soundprint::reference(&l.preview, preview_time()).map(|print| Some(Reference { print, link: l.preview.clone(), at_speeds: Mutex::default(), starts_by, song_ms: Some(l.len_ms), albums: l.albums }));
     let mut trouble = None;
     match known.map_or_else(|| listed(pairs, full, len_ms, video), |l| Ok(Some(l.clone()))) {
         Ok(Some(l)) => return print(l, Some(DEEZER_START_S)),
         Ok(None) => {}
         Err(e) => trouble = Some(e),
     }
-    if let Some(u) = exact { return soundprint::reference(u, preview_time()).map(|print| Some(Reference { print, starts_by: None, song_ms: None, albums: Vec::new() })); }
+    if let Some(u) = exact { return soundprint::reference(u, preview_time()).map(|print| Some(Reference { print, link: u.to_string(), at_speeds: Mutex::default(), starts_by: None, song_ms: None, albums: Vec::new() })); }
     let Some((artist, song)) = pairs.first() else { return Ok(None) };
     let q = sc::enc(format!("{artist} {song}").trim());
     match util::get_json(&sc::agent(), &format!("https://itunes.apple.com/search?term={q}&entity=song&limit=15&country={}", shop(full))) {
@@ -273,6 +282,8 @@ pub struct Found {
     pub copy: bool,
     /// no other upload can be noticeably better
     pub clear: bool,
+    /// the uploader had changed its speed: one that is as it was recorded is better
+    pub respeeded: bool,
 }
 
 /// lower is better: closeness first, then balance, then a length like the wanted one
@@ -292,8 +303,46 @@ fn near(c: &Cand, deezer: bool, off_ms: u64) -> Option<Near> {
         .then(|| Near { from_s: NEAR_S as f64, byte: (size as f64 * NEAR_S as f64 * 1000.0 / c.duration_ms as f64) as u64, size })
 }
 
+/// The length of an upload tells its speed to about a hundredth: it is looked for around there, in steps of a quarter of
+/// one. Measured: a step beside the right speed a true copy differs in 0.11 instead of 0.05, two steps beside it in 0.19.
+const SPEED_STEP: f64 = 0.0025;
+const SPEED_STEPS: i32 = 4;
+
+/// uploads whose speeds differ by less than this are looked for with the same prints
+const SAME_SPEED: f64 = 0.001;
+
+impl Reference {
+    /// The preview at the speeds around `middle`. They are made once: "slowed" uploads of a song are often equally long.
+    fn at_speeds(&self, middle: f64, time: Duration) -> Result<Speeds, String> {
+        // the lock is held meanwhile: whoever asks for the same waits for it
+        let mut g = self.at_speeds.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, s)) = g.iter().find(|(m, _)| (m / middle - 1.0).abs() < SAME_SPEED) { return Ok(s.clone()); }
+        let speeds: Vec<f64> = (-SPEED_STEPS..=SPEED_STEPS).map(|k| middle * (1.0 + k as f64 * SPEED_STEP)).collect();
+        let prints = soundprint::references(&self.link, &speeds, time)?;
+        let s: Speeds = Arc::new(speeds.into_iter().zip(prints).collect());
+        g.push((middle, s.clone()));
+        Ok(s)
+    }
+}
+
+/// Listens to an upload that seems to be the song at another speed.
+fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
+    // the preview is brought to the speed of the upload
+    let refs = r.at_speeds(1.0 / c.speed, preview_time().min(deadline.saturating_duration_since(Instant::now())))?;
+    let max_s = r.starts_by.map_or(900.0, |b| (b + r.print.seconds() + 2.0) * c.speed);
+    let best = soundprint::compare_each(refs.iter().map(|r| &r.1), &c.url, max_s, deadline, stop)?.into_iter().zip(refs.iter())
+        .filter_map(|(m, (s, _))| Some((m?, 1.0 / s))).min_by(|a, b| a.0.distance.total_cmp(&b.0.distance));
+    let Some((m, speed)) = best else { return Ok(None) };
+    tracing::debug!("resolve: \"{}\" by {} played at {speed:.4} times its speed: {m:?}", c.title, c.author);
+    let copy = true_copy(&m);
+    if !copy && !(m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB) { return Ok(None); }
+    // an upload at the right speed is better
+    Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true }))
+}
+
 /// Listens to one upload. Ok(None): it is not the song.
 pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
+    if c.speed != 1.0 { return hear_at_speed(&rules.reference, c, deadline, stop); }
     let (r, len_ms) = (&rules.reference, rules.len_ms);
     let longer = if len_ms > 0 && c.duration_ms > 0 { c.duration_ms as i64 - len_ms as i64 } else { 0 };
     let deezer = r.starts_by.is_some();
@@ -308,7 +357,7 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off) })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
     if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(None); }
-    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear });
+    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false });
     let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, seekable) } else { None };
     Ok(match lead {
         // an album in one piece, the song in a loop, the end of a music video
@@ -362,7 +411,7 @@ mod tests {
 
     #[test]
     fn the_first_place_to_listen_is_known_when_the_size_is() {
-        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, bytes };
+        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes };
         let (sc, au, ia) = ("https://soundcloud.com/a/b", format!("{AUDIUS_API}/tracks/x/stream"), format!("{}x/y.mp3", archive::FILES));
         let n = near(&c(&ia, 200_000, 4_000_000), true, 1_000).unwrap();
         assert_eq!((n.from_s, n.byte, n.size), (36.0, 720_000, 4_000_000));

@@ -4,7 +4,7 @@
 //! sound like the official preview.
 //!
 //! AW_ARCHIVE=off turns it off.
-use super::{resolve::{norm, Cand}, util};
+use super::{resolve::{names_version, norm, Cand}, util};
 use aw_engine::sources::{shortcut, slimjson, soundcloud as sc};
 use serde_json::Value;
 use std::sync::{Mutex, OnceLock};
@@ -48,15 +48,18 @@ fn query(artist: &str, song: &str, ask: &Ask) -> String {
     format!("{what} AND mediatype:audio")
 }
 
-/// The items to look at: those named after what is looked for, then the rest.
+/// The items to look at: those named after what is looked for, then the rest. Remixes and covers come last: a famous song
+/// has more of them than are looked at.
 fn likeliest(docs: &[Value], song: &str, ask: &Ask) -> Vec<String> {
     let named = |d: &Value| {
         let title = format!(" {} ", norm(text(&d["title"])));
         let has = |n: &str| title.contains(&format!(" {} ", norm(n)));
         match ask { Ask::Song => has(song), Ask::Albums(all) => all.iter().any(|a| has(a)) }
     };
-    let (mut first, rest): (Vec<&Value>, Vec<&Value>) = docs.iter().partition(|d| named(d));
+    let (other, usual): (Vec<&Value>, Vec<&Value>) = docs.iter().partition(|d| names_version(&norm(text(&d["title"])), &norm(song)));
+    let (mut first, rest): (Vec<&Value>, Vec<&Value>) = usual.into_iter().partition(|d| named(d));
     first.extend(rest);
+    first.extend(other);
     first.into_iter().filter_map(|d| d["identifier"].as_str().map(str::to_string)).take(ITEMS).collect()
 }
 
@@ -95,7 +98,7 @@ fn files(id: &str, v: &Value) -> Vec<Cand> {
         let path = name.split('/').map(sc::enc).collect::<Vec<_>>().join("/");
         let url = format!("{FILES}{}/{path}", sc::enc(id));
         if let Some((host, dir)) = at { shortcut::hint(&url, &format!("https://{host}{dir}/{path}")); }
-        Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url, doubtful: false, bytes })
+        Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url, doubtful: false, speed: 1.0, bytes })
     }).collect()
 }
 
@@ -145,6 +148,10 @@ mod tests {
         let docs = docs.as_array().unwrap();
         assert_eq!(likeliest(docs, "Mercy", &Ask::Song), ["s1", "s2", "radio", "a1", "x"]);
         assert_eq!(likeliest(docs, "Mercy", &Ask::Albums(&["Illuminate".into()]))[0], "a1");
+        // measured: "See You Again" has ten remixes, covers and parodies in front of the song
+        let docs = json!([{"identifier": "r", "title": "See You Again (Danger Bootleg)"}, {"identifier": "c", "title": "See You Again Acoustic Cover"}, {"identifier": "o", "title": "Wiz Khalifa"}, {"identifier": "s", "title": "See You Again (feat. Charlie Puth)"}]);
+        assert_eq!(likeliest(docs.as_array().unwrap(), "See You Again", &Ask::Song), ["s", "o", "r", "c"]);
+        assert_eq!(likeliest(docs.as_array().unwrap(), "See You Again (Bootleg)", &Ask::Song), ["r", "o", "s", "c"], "a bootleg is wanted");
         let many: Vec<Value> = (0..50).map(|i| json!({"identifier": i.to_string(), "title": "x"})).collect();
         assert_eq!(likeliest(&many, "Mercy", &Ask::Song).len(), ITEMS);
         assert!(likeliest(&[], "Mercy", &Ask::Song).is_empty());
