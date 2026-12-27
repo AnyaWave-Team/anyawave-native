@@ -1,6 +1,8 @@
 //! Optional: play a YouTube track's own audio (through yt-dlp) instead of a SoundCloud match, on a small quota.
 //! Off unless AW_YOUTUBE_DIRECT=1. After AW_YOUTUBE_DIRECT_LIMIT plays (default 3) the whole server rests for
 //! AW_YOUTUBE_DIRECT_REST_SECS (default 7200); meanwhile, and whenever yt-dlp fails, the normal matching is used.
+//! Songs of other services (Spotify, Deezer, ...) use the same quota: when no true copy of one was found elsewhere, its own
+//! audio is looked up in YouTube Music by name, artist and length (resolve.rs).
 //! A "not a bot" answer from YouTube starts a rest at once. The quota is kept in memory: a restart clears it. YouTube's terms do not allow this and it can get the
 //! server's address blocked.
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -149,6 +151,7 @@ impl Quota {
         if self.used >= limit { self.until = Some(now + rest); }
         true
     }
+    fn open(&self, now: Instant) -> bool { self.until.is_none_or(|t| now >= t) }
     /// stop asking for a whole rest period (YouTube is refusing this server)
     fn pause(&mut self, now: Instant, rest: Duration) { (self.used, self.until) = (0, Some(now + rest)); }
     /// the reserved play did not happen
@@ -256,10 +259,18 @@ fn direct(c: &Config, id: &str) -> Option<String> {
     }
 }
 
+/// Would `play` ask YouTube now? false: the feature is off or resting.
+pub fn ready() -> bool {
+    config().is_some() && QUOTA.lock().unwrap_or_else(|e| e.into_inner()).open(Instant::now())
+}
+
+/// the address of this video's audio while the quota allows it. Blocking.
+pub fn play(id: &str) -> Option<String> { config().filter(|_| valid_id(id)).and_then(|c| direct(c, id)) }
+
 /// engine hook: Some(..) for our tokens, None for every other URL
 pub fn resolve_play(u: &str) -> Option<Result<String, String>> {
     let (id, matched) = u.strip_prefix(PREFIX)?.split_once(':')?;
-    if let Some(url) = config().filter(|_| valid_id(id)).and_then(|c| direct(c, id)) { return Some(Ok(url)); }
+    if let Some(url) = play(id) { return Some(Ok(url)); }
     super::resolve::resolve_play_url(matched)
 }
 
@@ -291,6 +302,7 @@ mod tests {
         let (mut q, t, rest) = (Quota::default(), Instant::now(), Duration::from_secs(10));
         assert!(q.take(t, 3, rest));
         q.pause(t, rest);
+        assert!(!q.open(t + Duration::from_secs(9)) && q.open(t + rest));
         assert!(!q.take(t + Duration::from_secs(9), 3, rest));
         assert!(q.take(t + rest, 3, rest));
     }

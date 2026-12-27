@@ -7,7 +7,7 @@
 //! Runs on the producer thread (blocking). A match is reused, also after a restart (matchfile.rs), until it is old or cannot be
 //! opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
-use super::{archive, contest::{Contest, Patience, Rules, Search}, matchfile, soundcheck::{self, Found, Listed, Mode, Verdict}, util, youtubemusic};
+use super::{archive, contest::{Contest, Patience, Rules, Search}, matchfile, soundcheck::{self, Found, Listed, Mode, Verdict}, util, youtubemusic, ytdirect};
 use aw_engine::{cpushare, sources::{shortcut, slimjson, soundcloud::{self as sc, ScTrack}}};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
@@ -145,7 +145,8 @@ fn fallback_of(token: &str) -> Option<String> {
 /// engine hook: Some(..) when `u` is one of our tokens, None for every other URL
 pub fn resolve_play_url(u: &str) -> Option<Result<String, String>> {
     let token = u.strip_prefix(PREFIX)?;
-    let found = if soundcheck::mode() == Mode::Off { resolve_core(u)? } else { by_sound(token) };
+    let (found, sure) = if soundcheck::mode() == Mode::Off { let r = resolve_core(u)?; (r.clone(), r.is_ok()) } else { by_sound(token) };
+    if !sure { if let Some(url) = on_youtube(token) { return Some(Ok(url)); } }
     match found {
         Ok(url) => Some(Ok(url)),
         Err(e) => match fallback_of(token) {
@@ -378,25 +379,54 @@ fn compare_sound(run: Running, token: &str) {
     if let Some(url) = other { settle(url, Verdict::NoTrueCopy, at); }
 }
 
-/// play time: the true copy if it is known or found in time, else the match by name
-fn by_sound(token: &str) -> Result<String, String> {
+/// The song's own audio on YouTube, for what was found nowhere else. Only with AW_YOUTUBE_DIRECT, while its quota lasts.
+fn on_youtube(token: &str) -> Option<String> {
+    static IDS: Mutex<Option<HashMap<u64, Option<String>>>> = Mutex::new(None);
+    if !ytdirect::ready() { return None; }
+    let w = decode_token(token).ok()?;
+    // a track of YouTube itself was asked for before it came here
+    if of_video(&w.src) || w.src == "youtubemusic" { return None; }
+    let key = hash_of(token);
+    let known = IDS.lock().ok()?.as_ref().and_then(|m| m.get(&key).cloned());
+    let id = match known {
+        Some(id) => id?,
+        None => {
+            let id = youtubemusic::audio_of(&w.title, &w.author, &w.pairs(), &w.full(), w.len_ms).map_err(|e| tracing::debug!("resolve: \"{}\": {e}", w.title)).ok()?;
+            let mut g = IDS.lock().ok()?;
+            let m = g.get_or_insert_with(HashMap::new);
+            if m.len() >= CACHE_MAX { m.clear(); }
+            m.insert(key, id.clone());
+            drop(g);
+            if id.is_none() { tracing::info!("resolve: \"{}\" by {} is not on YouTube Music either", w.title, w.author); }
+            id?
+        }
+    };
+    // the comparison went on meanwhile
+    if let Some((url, Verdict::TrueCopy)) = verdict(token) { return Some(url); }
+    ytdirect::play(&id)
+}
+
+/// Play time: the true copy if it is known or found in time, else the match by name. false: that may be another version,
+/// or there is nothing.
+fn by_sound(token: &str) -> (Result<String, String>, bool) {
     prepare_next(token);
     let t0 = Instant::now();
     let strict = soundcheck::mode() == Mode::Strict;
     let answer = |url: String, v: Verdict| {
         if strict && v == Verdict::NoTrueCopy { Err("resolve: only other versions of this song were found (AW_SOUND_CHECK=strict)".to_string()) } else { Ok(url) }
     };
-    if let Some((url, v)) = verdict(token) { return answer(url, v); }
-    if missed(token) || !compares_at_once() { return by_name(token, &|_| {}); }
+    let named = || { let r = by_name(token, &|_| {}); let found = r.is_ok(); (r, found) };
+    if let Some((url, v)) = verdict(token) { return (answer(url, v), v != Verdict::NoTrueCopy); }
+    if missed(token) || !compares_at_once() { return named(); }
     // no room for a comparison: then by name
-    let Some(contest) = comparison(token, SOUND_JOBS, true) else { return by_name(token, &|_| {}) };
+    let Some(contest) = comparison(token, SOUND_JOBS, true) else { return named() };
     if let Some(f) = contest.best_in_time(t0, patience()).filter(|f| f.copy || !strict) {
         tracing::info!("resolve: \"{}\" plays after {:.1} s, the comparison goes on for the next time", f.title, t0.elapsed().as_secs_f32());
-        return Ok(f.url);
+        return (Ok(f.url), f.copy);
     }
     match verdict(token) {
-        Some((url, v)) => answer(url, v),
-        None => contest.named(),
+        Some((url, v)) => (answer(url, v), v != Verdict::NoTrueCopy),
+        None => (contest.named(), false),
     }
 }
 
@@ -612,6 +642,13 @@ fn wanted(token: &str) -> Result<Want, String> {
         Ok(None) => w,
         Err(e) => { tracing::debug!("resolve: \"{}\" keeps the length of its video: {e}", w.title); w }
     })
+}
+
+/// (artist, song) guesses for a track, and every word it is known by
+#[cfg(test)]
+pub(super) fn names_of(src: &str, title: &str, author: &str) -> (Vec<(String, String)>, String) {
+    let w = Want { src: src.into(), title: title.into(), author: author.into(), len_ms: 0, preview: None, listed: None };
+    (w.pairs(), w.full())
 }
 
 /// is `title` that of a video, and its length too?
@@ -1094,6 +1131,12 @@ fn stand_in<'a>(cands: &'a [Cand], pairs: &[(String, String)], film: Option<&str
         words.len() >= LONG_NAME && !unspaced(&song) && pace(&t) == pace(&song) && words.iter().filter(|w| has_word(&t, w)).count() * 10 >= words.len() * 9
     };
     cands.iter().filter(fits).find(of_film).or_else(|| cands.iter().filter(fits).find(long))
+}
+
+/// the one that is this song beyond doubt by its name, artist and length
+pub(super) fn surely<'a>(cands: &'a [Cand], pairs: &[(String, String)], full: &str, len_ms: u64) -> Option<&'a Cand> {
+    // YouTube Music names the artist apart from the title: a namesake by somebody else is another song
+    best(cands, pairs, full, len_ms, SURE).map(|b| b.1).filter(|c| pairs.iter().any(|(a, _)| !a.is_empty() && has_phrase(&norm(&c.author), &norm(a))))
 }
 
 /// Which of `cands` is the song of the video `title`, whatever their lengths: neither may name a version that the other does not.

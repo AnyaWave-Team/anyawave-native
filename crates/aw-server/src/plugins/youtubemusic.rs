@@ -353,6 +353,24 @@ fn find_song(found: &[Item], title: &str, author: &str) -> Option<Song> {
     Some(Song { title: c.title.clone(), author: c.author.clone(), len_ms: c.duration_ms })
 }
 
+// ------------------------------------------------------------------ the own audio of a song
+/// YouTube Music tells whole seconds
+const SAME_LENGTH_MS: u64 = 2_000;
+
+/// The video that holds the audio of this very song: same name, artist, version and length. Ok(None): it is not there.
+/// Blocking.
+pub fn audio_of(title: &str, author: &str, pairs: &[(String, String)], full: &str, len_ms: u64) -> Result<Option<String>, String> {
+    let v = ask("search", json!({"query": format!("{author} {title}"), "params": SONGS}), Some(SONG_FIELDS))?;
+    Ok(find_audio(&rows(&v, SEARCH_RESULTS), pairs, full, len_ms))
+}
+
+fn find_audio(found: &[Item], pairs: &[(String, String)], full: &str, len_ms: u64) -> Option<String> {
+    let cands: Vec<Cand> = found.iter().filter(|i| i.meta.length_ms.abs_diff(len_ms) <= SAME_LENGTH_MS).map(|i| Cand {
+        title: i.meta.title.clone(), author: i.meta.author.clone(), duration_ms: i.meta.length_ms, preview_only: false, url: i.meta.identifier.clone(), doubtful: false, speed: 1.0, bytes: 0
+    }).collect();
+    resolve::surely(&cands, pairs, full, len_ms).map(|c| c.url.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +434,26 @@ mod tests {
         assert_eq!(find_song(&found, "Starboy (Live)", "The Weeknd"), None, "a concert is not the song");
         assert_eq!(find_song(&found, "Blinding Lights", "The Weeknd"), None);
         assert_eq!(find_song(&found, "Starboy", "Somebody Else"), None);
+    }
+
+    #[test]
+    fn the_audio_of_a_song_has_its_artist_version_and_length() {
+        // as YouTube Music answered on 2026-12-27
+        let v: Vec<Value> = [("LkTLCCEqwV4", "hate that i made you love me x One Of The Girls (Sped Up)", "Ecra \u{2022} hate that i made you love me x One Of The Girls \u{2022} 3:21"),
+            ("VpnlNE7MkGo", "hate that i made you love me x One Of The Girls (Dark Pop)", "Ecra \u{2022} hate that i made you love me x One Of The Girls \u{2022} 3:37"),
+            ("ZN2hwjrltRs", "hate that i made you love me x One of the Girls (Sped Up)", "Farizki \u{2022} hate that i made you love me x One of the Girls \u{2022} 3:18"),
+            ("gi8538K6Utw", "Danza Kuduro (From \"Fast & Furious 5\")", "Boricua Boys \u{2022} Furious and Fast (Soundtrack Inspired by the Franchise) \u{2022} 3:18"),
+            ("LszrNDvIivU", "Danza Kuduro (Version MTO) (feat. Don Omar)", "Lucenzo \u{2022} Emigrante Del Mundo \u{2022} 3:37"),
+            ("EKjdR-5XKYs", "Danza Kuduro (feat. Don Omar)", "Lucenzo \u{2022} Danza Kuduro 2019 (Luigi Ramirez Remix) \u{2022} 3:17")]
+            .iter().map(|(id, t, by)| line(id, &[&[t], &[by]], None)).collect();
+        let found = rows(&json!(v), 20);
+        assert_eq!(found.len(), 6);
+        let id = |title: &str, author: &str, len: u64| { let (p, f) = resolve::names_of("spotify", title, author); find_audio(&found, &p, &f, len) };
+        assert_eq!(id("hate that i made you love me x One Of The Girls - Sped Up", "Ecra", 200_071).as_deref(), Some("LkTLCCEqwV4"));
+        assert_eq!(id("Danza Kuduro (From \"Fast & Furious 5\")", "Boricua Boys", 198_000).as_deref(), Some("gi8538K6Utw"));
+        assert_eq!(id("Danza Kuduro - Version MTO", "Lucenzo, Don Omar", 216_352).as_deref(), Some("LszrNDvIivU"));
+        // another singer, another length
+        assert_eq!(id("Danza Kuduro", "Los Brothers", 198_000), None);
+        assert_eq!(id("Danza Kuduro (From \"Fast & Furious 5\")", "Boricua Boys", 240_000), None);
     }
 }
