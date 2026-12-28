@@ -12,7 +12,7 @@
 //! (players, how late the ticks started, how long the work took) and every player joining / leaving is logged.
 use crate::say;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Sender, RecvTimeoutError};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
 
@@ -80,8 +80,6 @@ pub fn ticks_at_once() -> u32 {
 
 fn env_u(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
-/// how often an empty shard looks at its stop flag
-const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// a tick has to be this late, and 3 ticks, before it is worth a warning: less than that nobody hears
 const WARN_LATE: Duration = Duration::from_millis(30);
 
@@ -112,7 +110,8 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
         while !stop.load(Ordering::Relaxed) {
             // no players: sleep until one arrives instead of ticking (and spinning) for nothing
             if players.is_empty() {
-                match rx.recv_timeout(IDLE_WAIT) {
+                // (`stop` is seen then too: until there is a player there is nothing to stop)
+                match rx.recv() {
                     Ok(mut p) => {
                         p.joined(ticks);
                         players.push(p);
@@ -120,8 +119,7 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
                         next = Instant::now() + period;
                         win = Window::new();
                     }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(_) => break,
                 }
             }
             while let Ok(mut p) = rx.try_recv() { p.joined(ticks); players.push(p); tracing::debug!("shard {nm}: player added, {} on this shard", players.len()); }
