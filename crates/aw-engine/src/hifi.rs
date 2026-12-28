@@ -27,9 +27,9 @@ use std::time::Instant;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
 use symphonia::core::codecs::{CodecType, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE};
 use symphonia::core::conv::ConvertibleSample;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions, MediaSource, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -134,8 +134,8 @@ pub struct Opts {
     pub start_ms: i64,
     /// called once the real sample rate is known; set filters here (None = bit-perfect passthrough)
     pub configure: Option<Box<dyn Fn(&mut FilterChain) + Send>>,
-    /// Some: called with the (Content-Type, human label) before the first byte is written. Who is told takes an MP3 source as MP3
-    /// for `Tier::High`; without it that is always AAC, as `content_type` says.
+    /// Some: called with the (Content-Type, human label) before the first byte is written. For who is told `Tier::High` is the
+    /// least work: MP3 stays MP3, and AAC in an MP4 file is only unpacked. Without it that is always AAC, as `content_type` says.
     pub told: Option<Told>,
 }
 pub type Told = Box<dyn FnOnce(&'static str, String) + Send>;
@@ -234,7 +234,10 @@ fn process_block(samples: &[f32], ch: usize, filtered: bool, chain: &mut FilterC
 /// a source that has given its first sound
 struct Started { reader: Reader, first: Wave, rate: u32, ch: usize, codec: CodecType, from_ms: u64, part: Part }
 
-fn begin((src, ext, part): Opened, opts: &Opts) -> Result<Started, String> {
+/// a source that was recognized, at the place where playing begins
+struct Probed { format: Box<dyn FormatReader>, track: Track, from_ms: u64, part: Part }
+
+fn probe((src, ext, part): Opened, opts: &Opts) -> Result<Probed, String> {
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
     let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -244,18 +247,20 @@ fn begin((src, ext, part): Opened, opts: &Opts) -> Result<Started, String> {
     let mut format = probed.format;
     let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or("no audio track")?.clone();
     if track.codec_params.codec == CODEC_TYPE_OPUS { return Err("Opus sources are not supported by the hi-fi path yet".into()); }
-    let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("decoder: {e}"))?;
-    let track_id = track.id;
     let from_ms = (opts.start_ms.max(0) as f64 * part.speed) as u64 + part.skip_ms;
     if from_ms > 0 {
         let time = Time::new(from_ms / 1000, (from_ms % 1000) as f64 / 1000.0);
-        let _ = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) });
-        dec.reset();
+        let _ = format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) });
     }
+    Ok(Probed { format, track, from_ms, part })
+}
+
+fn begin(Probed { format, track, from_ms, part }: Probed, opts: &Opts) -> Result<Started, String> {
+    let dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("decoder: {e}"))?;
 
     // decode one block first: gives the real sample rate / channel count before ffmpeg is configured
-    let mut reader = Reader { format, dec, track_id, usual: None, wide: None, is_wide: opts.tier == Tier::Studio };
+    let mut reader = Reader { format, dec, track_id: track.id, usual: None, wide: None, is_wide: opts.tier == Tier::Studio };
     let (first, rate, ch) = reader.next()?.ok_or("empty audio")?;
     Ok(Started { reader, first, rate, ch, codec: track.codec_params.codec, from_ms, part })
 }
@@ -391,6 +396,46 @@ fn as_it_is((src, ext, part): Opened, opts: &mut Opts, sink: &mut dyn Write) -> 
     Ok(Ok(Info { in_rate: rate, out_rate: rate, channels, bytes_out: sent, filtered: false, mqa: None }))
 }
 
+/// The settings of AAC-LC with frames of 1024 samples, as an MP4 file has them: (number of the sample rate, channels)
+fn plain_aac(asc: &[u8]) -> Option<(u8, u8)> {
+    let (a, b) = (*asc.first()?, *asc.get(1)?);
+    let (kind, rate, channels, long) = (a >> 3, (a & 7) << 1 | b >> 7, b >> 3 & 15, b >> 2 & 1);
+    (kind == 2 && rate < 13 && (1..8).contains(&channels) && long == 0).then_some((rate, channels))
+}
+
+/// AAC in an MP4 file, which nobody can play from the middle of a stream: its frames go out as they are, each with the small
+/// header that AAC alone has. None: something else is in the file, and nothing was read.
+fn aac_of_mp4(p: &mut Probed, opts: &mut Opts, sink: &mut dyn Write) -> Result<Option<Info>, String> {
+    const PIECE: usize = 16 * 1024;
+    let c = &p.track.codec_params;
+    let Some((rate_nr, channels)) = c.extra_data.as_deref().filter(|_| c.codec == CODEC_TYPE_AAC && p.part.speed == 1.0).and_then(plain_aac) else { return Ok(None) };
+    let Some(rate) = c.sample_rate else { return Ok(None) };
+    if let Some(tell) = opts.told.take() { tell("audio/aac", "AAC as it came".into()); }
+    let mut left = longest_ms(p.part, opts).saturating_mul(rate as u64) / 1000;
+    let (mut out, mut sent) = (Vec::with_capacity(PIECE + 8192), 0u64);
+    while left > 0 {
+        let packet = match p.format.next_packet() {
+            Ok(x) if x.track_id() != p.track.id => continue,
+            Ok(x) => x,
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymError::ResetRequired) => break,
+            Err(e) => return Err(format!("demux: {e}")),
+        };
+        let len = packet.data.len() + 7;
+        if len > 0x1FFF { continue; }
+        out.extend_from_slice(&[0xFF, 0xF1, 1 << 6 | rate_nr << 2 | channels >> 2, (channels & 3) << 6 | (len >> 11) as u8, (len >> 3) as u8, (len as u8 & 7) << 5 | 0x1F, 0xFC]);
+        out.extend_from_slice(&packet.data);
+        left = left.saturating_sub(1024);
+        if out.len() >= PIECE {
+            if sink.write_all(&out).is_err() { out.clear(); break; }
+            sent += out.len() as u64;
+            out.clear();
+        }
+    }
+    if sink.write_all(&out).is_ok() { sent += out.len() as u64; }
+    Ok(Some(Info { in_rate: rate, out_rate: rate, channels: channels as usize, bytes_out: sent, filtered: false, mqa: None }))
+}
+
 /// how much of the track is sent. AW_HIFI_MAX_SECS (default 3600): an endless source must not hold a slot forever
 fn longest_ms(part: Part, opts: &Opts) -> u64 {
     let max_secs: u64 = std::env::var("AW_HIFI_MAX_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
@@ -402,18 +447,22 @@ fn longest_ms(part: Part, opts: &Opts) -> u64 {
 pub fn stream(url: &str, mut opts: Opts, mut sink: Box<dyn Write + Send>) -> Result<Info, String> {
     if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
     // the original takes a second or two and more traffic: not for the tier that is there to save traffic
-    let started = if opts.tier == Tier::Efficient { begin(open_track(url)?, &opts)? } else {
+    let started = if opts.tier == Tier::Efficient { begin(probe(open_track(url)?, &opts)?, &opts)? } else {
         // to make AAC of an original is work, and who takes MP3 can do without
         let (original, real) = open_original(url, opts.start_ms <= 0 && !(opts.tier == Tier::High && opts.told.is_some()))?;
-        match original.and_then(|o| begin(o, &opts).ok()) {
+        match original.and_then(|o| probe(o, &opts).and_then(|p| begin(p, &opts)).ok()) {
             Some(s) => s,
             None => {
                 let mut found = open_found(url, &real)?;
-                let untouched = || { let mut c = FilterChain::new(48_000); if let Some(cfg) = &opts.configure { cfg(&mut c); } c.is_identity() };
-                if opts.tier == Tier::High && untouched() {
+                let as_it_came = opts.tier == Tier::High && { let mut c = FilterChain::new(48_000); if let Some(cfg) = &opts.configure { cfg(&mut c); } c.is_identity() };
+                if as_it_came {
                     found = match as_it_is(found, &mut opts, &mut sink)? { Ok(info) => return Ok(info), Err(f) => f };
                 }
-                begin(found, &opts)?
+                let mut p = probe(found, &opts)?;
+                if as_it_came && opts.told.is_some() {
+                    if let Some(info) = aac_of_mp4(&mut p, &mut opts, &mut sink)? { return Ok(info); }
+                }
+                begin(p, &opts)?
             }
         }
     };
@@ -722,8 +771,12 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = l.local_addr().unwrap().port();
             std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
-                let _ = s.read(&mut [0u8; 4096]);
-                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).as_bytes()).and_then(|_| s.write_all(&file));
+                let mut b = [0u8; 4096];
+                let n = s.read(&mut b).unwrap_or(0);
+                // an MP4 file is not read from one end to the other
+                let from = String::from_utf8_lossy(&b[..n]).to_ascii_lowercase().split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.parse().ok()).unwrap_or(0usize).min(file.len());
+                let head = format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{}", file.len() - 1, file.len());
+                let _ = s.write_all(format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len() - from).as_bytes()).and_then(|_| s.write_all(&file[from..]));
             });
             let (out, kind) = (Kept::default(), Arc::new(Mutex::new("")));
             let k = kind.clone();
@@ -744,6 +797,25 @@ mod tests {
         // entered at 1 s, and 1 s of a longer file: the frame about the whole file would be wrong
         assert!(frames(&play(made.clone(), "a.mp3", 1000, true, false).1) == all[39..]);
         assert!(frames(&play(made.clone(), "a.mp3#aw-skip=1000+1000", 0, true, false).1) == all[39..78]);
+        // AAC in an MP4 file, with its index at the start, and in fragments
+        let aac = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=440:r=44100:d=3", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts", "-"]).output().unwrap().stdout;
+        let plain = |b: &[u8]| { let (mut i, mut v) = (0, Vec::new()); while i + 7 <= b.len() { let n = adts_frame(&b[i..]).unwrap().len; v.push(b[i + 7..i + n].to_vec()); i += n; } v };
+        // the second is made of the first: the settings of the AAC have to be known when the head of a file in fragments is written
+        let mut before = aac.clone();
+        for flags in ["faststart", "frag_keyframe+empty_moov"] {
+            let (a, m) = (f.with_extension("before"), f.with_extension("m4a"));
+            std::fs::write(&a, &before).unwrap();
+            let _ = Command::new("ffmpeg").args(["-nostdin", "-y", "-v", "quiet", "-i"]).arg(&a).args(["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", flags]).arg(&m).status();
+            let file = std::fs::read(&m).unwrap();
+            for p in [a, m] { let _ = std::fs::remove_file(p); }
+            assert_eq!(file.windows(4).any(|w| w == b"moof"), flags != "faststart");
+            before = file.clone();
+            let (kind, b) = play(file.clone(), "a.m4a", 0, true, false);
+            assert!(kind == "audio/aac" && plain(&b) == plain(&aac), "{flags}");
+            assert_eq!(adts_frame(&b).map(|f| (f.samples, f.rate, f.channels)), Some((1024, 44_100, 2)));
+            // nobody was told: as always
+            assert!(plain(&play(file, "a.m4a", 0, false, false).1) != plain(&aac));
+        }
         // these are encoded, and that is what is said
         let aac = |b: &[u8]| adts_frame(b).is_some();
         let (kind, b) = play(made.clone(), "a.mp3", 0, false, false);
