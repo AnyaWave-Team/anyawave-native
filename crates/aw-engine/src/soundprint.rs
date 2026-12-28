@@ -428,11 +428,13 @@ pub fn compare_each<'a>(refs: impl Iterator<Item = &'a Print>, url: &str, max_s:
 /// Most uploads that are heard are not the recording, and nearly all of the time goes into decoding them. So `taste` decodes
 /// a few seconds here and there. The preview is so long that one of these pieces lies in it wherever it begins, and the piece
 /// is looked for in the preview, not the other way round. Only what is like it there is heard as `compare_from` does it.
-const TASTE_S: f64 = 6.5;
+/// Measured with 374 uploads: a piece of a true copy differs in 0.11 at most, one of an upload that is only close in 0.35.
+const TASTE_S: f64 = 4.0;
 /// a preview shorter than this leaves too little room between two pieces
 const TASTE_REF_S: f64 = 20.0;
-/// Such a short piece says less than all of the preview: this only decides whether it is worth hearing more.
-const TASTE_LIKE: f32 = 0.40;
+/// Such a short piece says less than all of the preview: this only decides whether it is worth hearing more. One of eight
+/// that are something else gets that far.
+const TASTE_LIKE: f32 = 0.38;
 
 /// The packets of an upload, from some time back to what was read last: what turns out to be worth hearing need not be fetched again.
 struct Tape { format: Box<dyn FormatReader>, track_id: u32, base: TimeBase, kept: VecDeque<(f64, Packet)>, next: usize, keep_s: f64 }
@@ -470,11 +472,11 @@ impl Tape {
         }
     }
 
-    /// Like `listen`, from the next packet on: the print, and when it begins.
-    fn listen(&mut self, dec: &mut Box<dyn Decoder>, max_s: f64, lim: &Limits, mut more: impl FnMut(&Print) -> bool) -> Result<Option<(f64, Print)>, String> {
+    /// Like `listen_at`, from the next packet on: the prints, and when they begin.
+    fn listen(&mut self, dec: &mut Box<dyn Decoder>, speeds: &[f64], max_s: f64, lim: &Limits, mut more: impl FnMut(&Print) -> bool) -> Result<Option<(f64, Vec<Print>)>, String> {
         dec.reset();
         let (mut sbuf, mut mono, mut asked) = (None, Vec::new(), 0.0);
-        let mut p: Option<(f64, Printer, u32)> = None;
+        let mut p: Option<(f64, Vec<Printer>, u32)> = None;
         while let Some((t, packet)) = self.next()? {
             in_time(lim)?;
             let rate = match dec.decode(packet) {
@@ -482,15 +484,15 @@ impl Tape {
                 Err(SymError::DecodeError(_)) => continue,
                 Err(e) => return Err(format!("decode: {e}")),
             };
-            let (_, pr, r) = p.get_or_insert_with(|| (*t, Printer::new(rate, EVERY), rate));
+            let (_, pr, r) = p.get_or_insert_with(|| (*t, speeds.iter().map(|s| Printer::new((rate as f64 * s).round() as u32, EVERY)).collect(), rate));
             if *r != rate { return Err("the sample rate changes".into()); }
-            pr.push_mono(&mono);
+            for p in pr.iter_mut() { p.push_mono(&mono); }
             crate::cpushare::pace();
-            let s = pr.out.seconds();
+            let s = pr[0].out.seconds();
             if s >= max_s { break; }
-            if s - asked >= 3.0 { asked = s; if !more(&pr.out) { break; } }
+            if s - asked >= 3.0 { asked = s; if !more(&pr[0].out) { break; } }
         }
-        Ok(p.map(|(t, pr, _)| (t, pr.out)))
+        Ok(p.map(|(t, pr, _)| (t, pr.into_iter().map(|p| p.out).collect())))
     }
 }
 
@@ -508,8 +510,19 @@ fn place_in(r: &Print, piece: &Print) -> Option<(f32, usize)> {
         .min().map(|(d, o)| (d as f32 / (n as f32 * 32.0), o))
 }
 
-/// `compare_from` with less than a third of the decoding, for an upload that is not the recording.
-fn taste(r: &Print, (src, ext): Source, lim: &Limits) -> Result<Match, String> {
+/// `compare_from` with a fifth of the decoding, for an upload that is not the recording.
+fn taste(r: &Print, src: Source, lim: &Limits) -> Result<Match, String> { taste_at(r, src, &[1.0], lim).map(|(m, _)| m) }
+
+/// An upload whose speed was changed: played at one of `speeds` (in order, evenly spaced) it is the recording. The answer
+/// says at which. `lim` and the answer count the time as it is then. Blocking.
+/// `compare_each` needs a print of the preview for every speed. Here the pieces of the upload are brought to the speed of
+/// the preview, whose print is there.
+pub fn compare_at_speeds(r: &Print, url: &str, speeds: &[f64], lim: &Limits) -> Result<(Match, f64), String> { taste_at(r, open_url(url)?, speeds, lim) }
+
+/// is the preview long enough for `compare_at_speeds`?
+pub fn long_enough(r: &Print) -> bool { r.seconds() >= TASTE_REF_S }
+
+fn taste_at(r: &Print, (src, ext): Source, speeds: &[f64], lim: &Limits) -> Result<(Match, f64), String> {
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
     let format = symphonia::default::get_probe()
@@ -519,24 +532,31 @@ fn taste(r: &Print, (src, ext): Source, lim: &Limits) -> Result<Match, String> {
     if track.codec_params.codec == CODEC_TYPE_OPUS { return Err("Opus sources are not compared".into()); }
     let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| format!("decoder: {e}"))?;
     let base = track.codec_params.time_base.or(track.codec_params.sample_rate.map(|r| TimeBase::new(1, r))).ok_or("no time base")?;
-    let ref_s = r.seconds();
-    let mut tape = Tape { format, track_id: track.id, base, kept: VecDeque::new(), next: 0, keep_s: ref_s + TASTE_S + 3.0 };
+    // in so short a piece a speed right beside the true one is as good
+    let some: Vec<f64> = speeds.iter().copied().step_by(2).collect();
+    let (ref_s, usual) = (r.seconds(), *speeds.get(speeds.len() / 2).ok_or("no speed")?);
+    let mut tape = Tape { format, track_id: track.id, base, kept: VecDeque::new(), next: 0, keep_s: (ref_s + TASTE_S + 3.0) * usual };
     // a piece lies in the preview if that begins at most `step` before it
     let step = ref_s - TASTE_S - 1.0;
     let latest = (lim.max_s - ref_s - 2.0).min(lim.give_up_s - 10.0);
-    let mut best = Match { distance: 0.5, at_s: 0.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0 };
+    let mut best = (Match { distance: 0.5, at_s: 0.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0 }, usual);
     let mut at = step;
-    while at - step <= latest && tape.go_to(at, lim)? {
-        let Some((t, piece)) = tape.listen(&mut dec, TASTE_S - WIN as f64 / RATE, lim, |_| true)? else { break };
-        if let Some((_, o)) = place_in(r, &piece).filter(|(d, _)| *d < TASTE_LIKE) {
-            tape.go_to((t - o as f64 * HOP as f64 / RATE - 1.0).max(0.0), lim)?;
-            let mut looking = Looking::new(r);
-            let all = Limits { give_up_s: f64::MAX, near: None, ..*lim };
-            if let Some((t, c)) = tape.listen(&mut dec, ref_s + 2.5, lim, |c| looking.look(c, &all))? {
-                looking.look(&c, &all);
-                if let Some(m) = looking.found(&c).filter(|m| m.distance < best.distance) { best = Match { at_s: m.at_s + t as f32, ..m }; }
+    while at - step <= latest && tape.go_to(at * usual, lim)? {
+        let Some((t, pieces)) = tape.listen(&mut dec, &some, TASTE_S - WIN as f64 / RATE, lim, |_| true)? else { break };
+        let like = pieces.iter().enumerate().filter_map(|(k, p)| place_in(r, p).map(|(d, o)| (d, o, k))).min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, o, k)) = like.filter(|(d, _, _)| *d < TASTE_LIKE) {
+            tape.go_to((t - o as f64 * HOP as f64 / RATE * some[k] - 1.0).max(0.0), lim)?;
+            let near = &speeds[(2 * k).saturating_sub(1)..(2 * k + 2).min(speeds.len())];
+            let (mut looking, all) = (Looking::new(r), Limits { give_up_s: f64::MAX, near: None, ..*lim });
+            // the first of several speeds does not speak for the others
+            if let Some((t, prints)) = tape.listen(&mut dec, near, ref_s + 2.5, lim, |c| near.len() > 1 || looking.look(c, &all))? {
+                for (c, speed) in prints.iter().zip(near) {
+                    if near.len() > 1 { looking = Looking::new(r); }
+                    looking.look(c, &all);
+                    if let Some(m) = looking.found(c).filter(|m| m.distance < best.0.distance) { best = (Match { at_s: m.at_s + (t / speed) as f32, ..m }, *speed); }
+                }
             }
-            if best.distance <= HERE { break; }
+            if best.0.distance <= HERE { break; }
         }
         at += step;
     }
@@ -724,6 +744,31 @@ mod tests {
         const NEVER: f32 = 0.33;
         stop.store(true, Relaxed);
         assert!(taste(&print(&song[..30 * RATE], RATE as u32, 1), wav(&song), &lim).is_err());
+    }
+
+    #[test]
+    fn the_speed_of_an_upload_is_found_without_other_prints_of_the_preview() {
+        const RATE: usize = 22_050;
+        let (song, other) = (tune(7, 100.0, RATE as u32, 1.0, 0.5), tune(8, 100.0, RATE as u32, 1.0, 0.5));
+        // played `v` times as fast
+        let faster = |x: &[f32], v: f64| -> Source {
+            let y: Vec<f32> = (0..((x.len() - 1) as f64 / v) as usize).map(|i| { let p = i as f64 * v; let (k, f) = (p as usize, p.fract() as f32); x[k] * (1.0 - f) + x[k + 1] * f }).collect();
+            let n = y.len() as u32 * 2;
+            let mut w = [&b"RIFF"[..], &(36 + n).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &[1, 0, 1, 0], &(RATE as u32).to_le_bytes(), &(RATE as u32 * 2).to_le_bytes(), &[2, 0, 16, 0], b"data", &n.to_le_bytes()].concat();
+            w.extend(y.iter().flat_map(|v| ((v * 9_000.0) as i16).to_le_bytes()));
+            (Box::new(std::io::Cursor::new(w)), Some("wav".into()))
+        };
+        let preview = print(&song[RATE * 48..RATE * 78], RATE as u32, 1);
+        let stop = AtomicBool::new(false);
+        let lim = Limits { clear: 0.10, max_s: 81.0, give_up_s: f64::MAX, deadline: Instant::now() + Duration::from_secs(60), stop: &stop, near: None, light: true };
+        for (v, off) in [(1.25, 0.0), (0.85, 0.004), (0.8, -0.0075)] {
+            // the length of the upload tells its speed, a little wrong
+            let speeds: Vec<f64> = (-4..=4).map(|k| (1.0 + off) / v * (1.0 + k as f64 * 0.0025)).collect();
+            let (m, speed) = taste_at(&preview, faster(&song, v), &speeds, &lim).unwrap();
+            assert!(m.distance < 0.15 && (speed * v - 1.0).abs() < 0.002 && (m.at_s - 48.0).abs() < 0.5, "{v}: {speed} {m:?}");
+            assert!(m.bass_db.abs() < 1.0, "{v}: {m:?}");
+            assert!(taste_at(&preview, faster(&other, v), &speeds, &lim).unwrap().0.distance > 0.33);
+        }
     }
 
     #[test]

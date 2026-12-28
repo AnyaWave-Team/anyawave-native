@@ -329,17 +329,25 @@ impl Reference {
 
 /// Listens to an upload that seems to be the song at another speed.
 fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
-    // the preview is brought to the speed of the upload
-    let refs = r.at_speeds(1.0 / c.speed, preview_time().min(deadline.saturating_duration_since(Instant::now())))?;
-    let max_s = r.starts_by.map_or(900.0, |b| (b + r.print.seconds() + 2.0) * c.speed);
-    let best = soundprint::compare_each(refs.iter().map(|r| &r.1), &c.url, max_s, deadline, stop)?.into_iter().zip(refs.iter())
-        .filter_map(|(m, (s, _))| Some((m?, 1.0 / s))).min_by(|a, b| a.0.distance.total_cmp(&b.0.distance));
+    let best = if cpushare::light() && soundprint::long_enough(&r.print) {
+        let speeds: Vec<f64> = (-SPEED_STEPS..=SPEED_STEPS).map(|k| c.speed * (1.0 + k as f64 * SPEED_STEP)).collect();
+        let max_s = r.starts_by.map_or(900.0 / c.speed, |b| b + r.print.seconds() + 2.0);
+        Some(soundprint::compare_at_speeds(&r.print, &c.url, &speeds, &Limits { clear: CLEAR, max_s, give_up_s: f64::MAX, deadline, stop, near: None, light: true })?)
+    } else { with_the_preview_at_speeds(r, c, deadline, stop)? };
     let Some((m, speed)) = best else { return Ok(None) };
     tracing::debug!("resolve: \"{}\" by {} played at {speed:.4} times its speed: {m:?}", c.title, c.author);
     let copy = true_copy(&m);
     if !copy && !(m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB) { return Ok(None); }
     // an upload at the right speed is better
     Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true, low: c.low }))
+}
+
+/// the preview is brought to the speed of the upload. The best match, and how fast the upload has to be played
+fn with_the_preview_at_speeds(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<(Match, f64)>, String> {
+    let refs = r.at_speeds(1.0 / c.speed, preview_time().min(deadline.saturating_duration_since(Instant::now())))?;
+    let max_s = r.starts_by.map_or(900.0, |b| (b + r.print.seconds() + 2.0) * c.speed);
+    Ok(soundprint::compare_each(refs.iter().map(|r| &r.1), &c.url, max_s, deadline, stop)?.into_iter().zip(refs.iter())
+        .filter_map(|(m, (s, _))| Some((m?, 1.0 / s))).min_by(|a, b| a.0.distance.total_cmp(&b.0.distance)))
 }
 
 /// Listens to one upload. Ok(None): it is not the song.
