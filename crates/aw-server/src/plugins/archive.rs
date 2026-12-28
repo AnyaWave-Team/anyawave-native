@@ -7,7 +7,7 @@
 use super::{resolve::{names_version, norm, Cand}, util};
 use aw_engine::sources::{shortcut, slimjson, soundcloud as sc};
 use serde_json::Value;
-use std::sync::{Mutex, OnceLock};
+use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
 pub const FILES: &str = "https://archive.org/download/";
 /// items whose files are looked at, and how many at once (each is a request)
@@ -78,6 +78,42 @@ fn length_ms(v: &Value) -> Option<u64> {
 /// a text field, which can also be a list
 fn text(v: &Value) -> &str { v.as_str().or_else(|| v[0].as_str()).unwrap_or("") }
 
+fn path_of(name: &str) -> String { name.split('/').map(sc::enc).collect::<Vec<_>>().join("/") }
+
+/// The lossless file that the archive made `path` from (both as they are in an address), and how many bytes of it a second
+/// takes. Its length must be the same.
+fn made_from(v: &Value, path: &str) -> Option<(String, u64)> {
+    let all = v["files"].as_array()?;
+    let f = all.iter().find(|f| f["name"].as_str().is_some_and(|n| path_of(n) == path))?;
+    let name = f["original"].as_str().filter(|n| [".flac", ".wav"].iter().any(|e| n.to_ascii_lowercase().ends_with(e)))?;
+    let o = all.iter().find(|o| o["name"] == name && o["private"] != "true")?;
+    let (len, bytes) = (length_ms(&o["length"])?, o["size"].as_str()?.parse::<u64>().ok()?);
+    (length_ms(&f["length"])?.abs_diff(len) <= 1_500).then(|| (path_of(name), bytes.saturating_mul(1000) / len.max(1)))
+}
+
+/// The lossless original of one of the archive's files, see `made_from`. The archive is asked once an hour at most.
+pub fn original(url: &str) -> Option<(String, u64)> {
+    const KEEP: Duration = Duration::from_secs(3600);
+    const MOST: usize = 200;
+    static KNOWN: Mutex<Option<HashMap<String, (Instant, Option<(String, u64)>)>>> = Mutex::new(None);
+    let (id, path) = url.strip_prefix(FILES).filter(|_| on())?.split_once('/')?;
+    let known = || KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, o)) = known().as_ref().and_then(|m| m.get(url)).filter(|(t, _)| t.elapsed() < KEEP) { return o.clone(); }
+    // one try: the usual file is there if it fails
+    let answer = sc::agent_waiting(5).get(&format!("https://archive.org/metadata/{id}")).call().ok()?;
+    const FIELDS: [&str; 6] = ["files", "name", "original", "length", "size", "private"];
+    let v = slimjson::parse(&sc::body_text(answer).ok()?, &FIELDS).ok()?;
+    // no shorter way to it (see files()): measured, that one gives 1 Mbit/s, the usual one mostly 9 to 75. Enough for an MP3 only
+    let found = made_from(&v, path).map(|(p, need)| (format!("{FILES}{id}/{p}"), need));
+    if v["files"].is_array() {
+        let mut g = known();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= MOST { m.clear(); }
+        m.insert(url.to_string(), (Instant::now(), found.clone()));
+    }
+    found
+}
+
 /// The MP3 and M4A files of an item. For other formats the archive makes an MP3, and FLAC takes too long to read.
 fn files(id: &str, v: &Value) -> Vec<Cand> {
     let meta = &v["metadata"];
@@ -95,7 +131,7 @@ fn files(id: &str, v: &Value) -> Vec<Cand> {
         let title = if mp3.len() == 1 { format!("{title} | {}", text(&meta["title"])) } else { title };
         let author = [text(&f["artist"]), text(&f["creator"]), text(&meta["creator"])].into_iter().find(|a| !a.is_empty()).unwrap_or("").to_string();
         let bytes = if name.to_ascii_lowercase().ends_with(".mp3") { f["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 };
-        let path = name.split('/').map(sc::enc).collect::<Vec<_>>().join("/");
+        let path = path_of(name);
         let url = format!("{FILES}{}/{path}", sc::enc(id));
         if let Some((host, dir)) = at { shortcut::hint(&url, &format!("https://{host}{dir}/{path}")); }
         Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url, doubtful: false, speed: 1.0, bytes, low: false })
@@ -161,6 +197,23 @@ mod tests {
     fn lengths_come_in_two_ways() {
         for (t, ms) in [("293.4", Some(293_400)), ("4:53", Some(293_000)), ("1:00:01", Some(3_601_000)), ("0", None), ("", None), ("x:1", None), ("inf", None)] { assert_eq!(length_ms(&json!(t)), ms, "{t}"); }
         assert_eq!(length_ms(&json!(null)), None);
+    }
+
+    #[test]
+    fn the_original_of_a_file_is_the_one_it_was_made_from() {
+        let item = json!({"files": [
+            {"name": "CD 1/01 Song_é.flac", "length": "200", "size": "20000000"}, {"name": "CD 1/01 Song_é.mp3", "original": "CD 1/01 Song_é.flac", "length": "3:20"},
+            {"name": "02.mp3", "original": "02.ogg", "length": "10"}, {"name": "02.ogg", "length": "10", "size": "9"},
+            {"name": "03.mp3", "length": "10"}, {"name": "03.flac", "length": "10", "size": "9"},
+            {"name": "04.mp3", "original": "04.flac", "length": "10"}, {"name": "04.flac", "length": "10", "size": "9", "private": "true"},
+            {"name": "05.mp3", "original": "05.wav", "length": "10"}, {"name": "05.wav", "length": "60", "size": "9"},
+            {"name": "06.mp3", "original": "06.WAV", "length": "10"}, {"name": "06.WAV", "length": "10", "size": "5000"}]});
+        assert_eq!(made_from(&item, "CD%201/01%20Song_%C3%A9.mp3"), Some(("CD%201/01%20Song_%C3%A9.flac".to_string(), 100_000)));
+        assert_eq!(made_from(&item, "06.mp3"), Some(("06.WAV".to_string(), 500)));
+        for (p, why) in [("02.mp3", "not lossless"), ("03.mp3", "nobody says that one is made from the other"), ("04.mp3", "not public"), ("05.mp3", "another length"), ("07.mp3", "no such file")] {
+            assert_eq!(made_from(&item, p), None, "{why}");
+        }
+        assert_eq!(original("https://example.org/a.mp3"), None);
     }
 
     #[test]

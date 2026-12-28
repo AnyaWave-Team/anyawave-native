@@ -11,7 +11,7 @@ pub mod slimjson;
 pub mod soundcloud;
 
 use soundcloud::Stream;
-use std::sync::OnceLock;
+use std::{io::Read, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 /// `Some(Ok(url))` = open this URL instead, `Some(Err(e))` = fail with `e`, `None` = not mine, open `u` as is
@@ -28,6 +28,13 @@ static OPEN_FAILED: OnceLock<fn(&str)> = OnceLock::new();
 pub fn set_open_failed(f: fn(&str)) {
     let _ = OPEN_FAILED.set(f);
 }
+
+/// address of a file -> that of the lossless one it was made from, and how many bytes of it a second of sound takes.
+/// None: there is none, or nobody knows.
+pub type Original = fn(&str) -> Option<(String, u64)>;
+static ORIGINAL: OnceLock<Original> = OnceLock::new();
+
+pub fn set_original(f: Original) { let _ = ORIGINAL.set(f); }
 
 /// (address asked for, address it was resolved to) -> what identifies the song, always the same for the same audio.
 /// None: not known, the song is not shared between rooms (see songs.rs).
@@ -101,6 +108,50 @@ pub fn open_track(u: &str) -> Result<Opened, String> {
     }
 }
 
+/// read of an original before it is trusted
+const TRIAL: usize = 384 * 1024;
+/// it must have come by then
+const TRIAL_WAIT: Duration = Duration::from_secs(4);
+/// no other original is tried for so long after one was too slow
+const SLOW_PAUSE: Duration = Duration::from_secs(600);
+static SLOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The file from its start, if it comes at twice the speed that playing it takes. It cannot be moved within: to find a
+/// place in a FLAC takes a dozen requests, one after the other.
+fn on_trial(url: String, need: u64) -> Option<Box<dyn MediaSource>> {
+    let paused = || SLOW.lock().unwrap_or_else(|p| p.into_inner());
+    if paused().is_some_and(|t| t.elapsed() < SLOW_PAUSE) { return None; }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("aw-original".into()).stack_size(512 * 1024).spawn(move || {
+        // Some(None): there, but too slow
+        let tried = http::HttpSource::open(soundcloud::agent_waiting(8), &url).ok().map(|mut src| {
+            let (since, mut head) = (Instant::now(), Vec::with_capacity(TRIAL));
+            let fine = src.by_ref().take(TRIAL as u64).read_to_end(&mut head).is_ok();
+            (fine && since.elapsed().as_secs_f64() * need as f64 * 2.0 <= TRIAL as f64).then(|| std::io::Cursor::new(head).chain(src))
+        });
+        let _ = tx.send(tried);
+    }).ok()?;
+    match rx.recv_timeout(TRIAL_WAIT) {
+        Ok(Some(Some(src))) => Some(Box::new(ReadOnlySource::new(src))),
+        Ok(None) => None,
+        _ => { *paused() = Some(Instant::now()); None }
+    }
+}
+
+/// For who wants the best there is and can wait a little: the lossless original of what `open_track` would open, if it has
+/// one that comes fast enough, and the address `u` was resolved to, for `open_found`. Only for a track that is played from
+/// the start of its file (`from_start`: it is played from its own start).
+pub fn open_original(u: &str, from_start: bool) -> Result<(Option<Opened>, String), String> {
+    let real = match RESOLVER.get().and_then(|f| f(u)) { Some(r) => r?, None => u.to_string() };
+    let (file, part) = split_part(&real);
+    let original = ORIGINAL.get().filter(|_| from_start && part.skip_ms == 0).and_then(|f| f(file))
+        .and_then(|(o, need)| { let ext = ext_of_url(&o); on_trial(o, need).map(|src| (src, ext, part)) });
+    Ok((original, real))
+}
+
+/// `open_track` for who knows already that `u` was resolved to `real`
+pub fn open_found(u: &str, real: &str) -> Result<Opened, String> { open_resolved(real).inspect_err(|_| open_failed(u, real)) }
+
 fn open_resolved(u: &str) -> Result<Opened, String> {
     let (u, part) = split_part(u);
     open_plain(u).map(|(src, ext)| (src, ext, part))
@@ -140,7 +191,7 @@ fn open_stream(agent: ureq::Agent, s: Stream) -> Result<(Box<dyn MediaSource>, O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     #[test]
     fn the_part_to_leave_out_is_read_from_the_address() {

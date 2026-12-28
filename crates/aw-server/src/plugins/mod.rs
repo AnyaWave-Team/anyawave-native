@@ -291,6 +291,7 @@ pub fn init() {
     aw_engine::sources::set_url_resolver(resolve_any);
     aw_engine::sources::set_open_failed(resolve::forget);
     aw_engine::sources::set_song_key(song_key);
+    aw_engine::sources::set_original(archive::original);
     bootlog::ok("Songs in memory (AW_SONG_CACHE_MB)", &aw_engine::songs::describe());
 }
 

@@ -16,7 +16,7 @@
 //! the ordinary 24-bit "core" it contains; there is no MQA unfold/render.
 use crate::dsp::FilterChain;
 use crate::mqa;
-use crate::sources::{open_track, open_url};
+use crate::sources::{open_found, open_original, open_track, open_url, Opened, Part};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io::{Read, Write};
@@ -213,11 +213,10 @@ fn process_block(samples: &[f32], ch: usize, filtered: bool, chain: &mut FilterC
     if chain.timescale(&st, tmp) { chain.process(tmp); tmp.clone() } else { chain.process(&mut st); st }
 }
 
-/// Blocking. Decodes `url` at its native rate, optionally filters, encodes with ffmpeg, writes the encoded bytes to `sink`.
-/// Returns when the source ends or the sink fails (client disconnected).
-pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info, String> {
-    if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
-    let (src, ext, part) = open_track(url)?;
+/// a source that has given its first sound
+struct Started { reader: Reader, first: Wave, rate: u32, ch: usize, codec: CodecType, from_ms: u64, part: Part }
+
+fn begin((src, ext, part): Opened, opts: &Opts) -> Result<Started, String> {
     let mut hint = Hint::new();
     if let Some(e) = ext { hint.with_extension(&e); }
     let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -240,11 +239,24 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     // decode one block first: gives the real sample rate / channel count before ffmpeg is configured
     let mut reader = Reader { format, dec, track_id, usual: None, wide: None, is_wide: opts.tier == Tier::Studio };
     let (first, rate, ch) = reader.next()?.ok_or("empty audio")?;
+    Ok(Started { reader, first, rate, ch, codec: track.codec_params.codec, from_ms, part })
+}
+
+/// Blocking. Decodes `url` at its native rate, optionally filters, encodes with ffmpeg, writes the encoded bytes to `sink`.
+/// Returns when the source ends or the sink fails (client disconnected).
+pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info, String> {
+    if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
+    // the original takes a second or two and more traffic: not for the tier that is there to save traffic
+    let started = if opts.tier == Tier::Efficient { begin(open_track(url)?, &opts)? } else {
+        let (original, real) = open_original(url, opts.start_ms <= 0)?;
+        match original.and_then(|o| begin(o, &opts).ok()) { Some(s) => s, None => begin(open_found(url, &real)?, &opts)? }
+    };
+    let Started { mut reader, first, rate, ch, codec, from_ms, part } = started;
     let mut chain = FilterChain::new(rate);
     if let Some(cfg) = &opts.configure { cfg(&mut chain); }
     let filtered = !chain.is_identity();
     let ch_out = if filtered { 2 } else { ch.clamp(1, 2) };
-    let plan = plan(opts.tier, opts.fmt, rate, track.codec_params.codec)?;
+    let plan = plan(opts.tier, opts.fmt, rate, codec)?;
 
     // MQA sync-word scan on the RAW decoded samples (before any filter). Only meaningful for stereo sources.
     // Skipped when seeking (the sync word is near the start of the file). Finishes as soon as it has an answer.
@@ -455,6 +467,42 @@ mod tests {
             let (t, r, bits, got) = parts(&out);
             assert_eq!((t, r, bits), (tag, rate, bytes * 8));
             assert!(got == &data[..], "{rate} Hz, {} bit: samples differ", bytes * 8);
+        }
+    }
+
+    #[test]
+    fn the_lossless_original_is_played_when_there_is_one() {
+        if !capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
+        crate::sources::set_original(|u| u.strip_suffix("/made.wav").map(|b| (format!("{b}/original.wav"), 576_000)));
+        let made = wav(48_000, 1, 2, |x| (x as i16).to_le_bytes().to_vec()).0;
+        let (fine, data) = wav(96_000, 1, 3, |x| (x as u32).to_le_bytes()[..3].to_vec());
+        for (original, stuck, tier, start_ms, rate, why) in [
+            (Some(fine.clone()), false, Tier::HiRes, 0, 96_000, "the original"),
+            (Some(fine.clone()), false, Tier::Efficient, 0, 48_000, "this tier saves traffic"),
+            (Some(fine.clone()), false, Tier::HiRes, 100, 48_000, "a place in the original is found too slowly"),
+            (Some(b"<html>not a sound at all</html>".repeat(99)), false, Tier::HiRes, 0, 48_000, "the original is broken"),
+            (None, false, Tier::HiRes, 0, 48_000, "the original is gone"),
+            (Some(fine.clone()), true, Tier::HiRes, 0, 48_000, "the original is too slow"),
+            (Some(fine), false, Tier::HiRes, 0, 48_000, "one was too slow a moment ago"),
+        ] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let made = made.clone();
+            std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
+                let mut b = [0u8; 4096];
+                let n = s.read(&mut b).unwrap_or(0);
+                let file = if b[..n].starts_with(b"GET /original") { original.as_ref() } else { Some(&made) };
+                let slow = stuck && file.is_some_and(|f| f.len() != made.len());
+                let _ = match file {
+                    Some(f) if slow => s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", f.len()).as_bytes()).and_then(|_| s.write_all(&f[..9_000])).map(|_| std::thread::sleep(std::time::Duration::from_secs(6))),
+                    Some(f) => s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", f.len()).as_bytes()).and_then(|_| s.write_all(f)),
+                    None => s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                };
+            });
+            let out = Kept::default();
+            let i = stream(&format!("http://127.0.0.1:{port}/made.wav"), Opts { tier, fmt: Fmt::Wav, start_ms, configure: None }, Box::new(out.clone())).unwrap();
+            assert_eq!(i.in_rate, rate, "{why}");
+            if rate == 96_000 { assert!(parts(&out.0.lock().unwrap()).3 == &data[..]); }
         }
     }
 
