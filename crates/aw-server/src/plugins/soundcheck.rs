@@ -356,7 +356,7 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
     // whose name speaks against it is heard to the end of the preview: an instrumental can begin like the song
     let clear = if c.doubtful { 0.0 } else { CLEAR };
-    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off) })?;
+    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off), light: cpushare::light() })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
     if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(None); }
     let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: c.low });
