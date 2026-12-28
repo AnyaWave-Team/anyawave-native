@@ -4,12 +4,13 @@
 //! writes only that one, with AVX2. What comes out is ordinary Opus (RFC 6716, CELT): every decoder plays it, and the tests
 //! compare the state of libopus' decoder with that of this encoder after every packet.
 //!
-//! Half the CPU time of libopus at complexity 0, for two reasons: it does everything 8 values at a time, and above 15.6 kHz
-//! it writes only how loud it is. The decoder fills that with a copy of what lies below, and the bits go to where the ear is.
+//! It takes well below half the CPU time of libopus at complexity 0: it does everything 8 values at a time, it does not guess
+//! (at signs, at which side is louder), and above 15.6 kHz it writes only how loud it is. The decoder fills that with a copy
+//! of what lies below, and the bits go to where the ear is.
 //! Noise against what the ear masks, 8 songs, 192 kbit/s (CPU time of a core for one room):
 //!   libopus, complexity 0                 -9.6 dB   0.50 %
-//!   this, with everything up to 20 kHz    -9.6 dB   0.28 %
-//!   this                                 -11.4 dB   0.25 %
+//!   this, with everything up to 20 kHz    -9.6 dB
+//!   this                                 -11.4 dB   0.19 %
 //! Like libopus at complexity 0 it does not look for hits, pitch and tone.
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused))]
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
@@ -80,6 +81,14 @@ const BITS: [u8; 392] = [
     228, 241, 253, 9, 44, 81, 113, 142, 168, 192, 214, 235, 255, 7, 49, 90, 127, 160, 191, 220, 247, 6, 51, 95, 134, 170, 203, 234, 7, 47, 87, 123, 155, 184, 212, 237, 6, 52, 97, 137, 174, 208, 240, 5, 57,
     106, 151, 192, 231, 5, 59, 111, 158, 202, 243, 5, 55, 103, 147, 187, 224, 5, 60, 113, 161, 206, 248, 4, 65, 122, 175, 224, 4, 67, 127, 182, 234,
 ];
+
+/// the same with room behind it, so that 40 can be read at once from anywhere
+static PRICES: [u8; 392 + 40] = {
+    let mut p = [0u8; 392 + 40];
+    let mut i = 0;
+    while i < 392 { p[i] = BITS[i]; i += 1; }
+    p
+};
 
 /// In how many ways pulses can lie: U(n, k) = U(n-1, k) + U(n, k-1) + U(n-1, k-1). It is the same both ways round, and of
 /// what fits into 32 bits one of the two is below 15.
@@ -234,12 +243,16 @@ fn tilt(n: i32, angle: i32) -> i32 {
 fn angle(x: f32, y: f32) -> i32 {
     let (x2, y2) = (x * x, y * y);
     if x2 + y2 < 1e-18 { return 0; }
-    let a = |p: f32, q: f32| x * y * (p + 0.431_579_74 * q) / ((p + 0.678_484_03 * q) * (p + 0.085_955_42 * q));
-    let t = if x2 < y2 { std::f32::consts::FRAC_PI_2 - a(y2, x2) } else { a(x2, y2) };
+    let (p, q) = (x2.max(y2), x2.min(y2));
+    let a = x * y * (p + 0.431_579_74 * q) / ((p + 0.678_484_03 * q) * (p + 0.085_955_42 * q));
+    // which one is louder is as good as random: no branch
+    const FROM: [(f32, f32); 2] = [(0.0, 1.0), (std::f32::consts::FRAC_PI_2, -1.0)];
+    let (from, way) = FROM[(x2 < y2) as usize];
+    let t = from + way * a;
     (0.5 + 16384.0 * 0.636_62 * t) as i32
 }
 
-struct Tables { window: [f32; OVERLAP], cos: [f32; H], sin: [f32; H], fft: Arc<dyn Fft<f32>> }
+struct Tables { window: [f32; OVERLAP], cos: [f32; H], sin: [f32; H], cos_in: [f32; H], sin_in: [f32; H], fft: Arc<dyn Fft<f32>> }
 fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
@@ -247,9 +260,11 @@ fn tables() -> &'static Tables {
         let turn = |i: usize| 2.0 * PI * (i as f64 + 0.125) / (2 * N) as f64;
         Tables {
             window: std::array::from_fn(|i| (0.5 * PI * (0.5 * PI * (i as f64 + 0.5) / OVERLAP as f64).sin().powi(2)).sin() as f32),
-            // the transform itself is not scaled: it is done here
             cos: std::array::from_fn(|i| turn(i).cos() as f32),
             sin: std::array::from_fn(|i| -turn(i).sin() as f32),
+            // the transform itself is not scaled: it is done here
+            cos_in: std::array::from_fn(|i| turn(i).cos() as f32 * (1.0 / H as f32)),
+            sin_in: std::array::from_fn(|i| -turn(i).sin() as f32 * (1.0 / H as f32)),
             fft: FftPlanner::new().plan_fft_forward(H),
         }
     })
@@ -395,6 +410,7 @@ impl LightEnc {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt")]
     fn spectrum(&mut self, pcm: &[f32], ch: usize, level: &mut [f32; BANDS], log: &mut [f32; BANDS]) {
+        use std::arch::x86_64::*;
         let t = tables();
         let w = &t.window;
         let mut x = [0f32; N + OVERLAP];
@@ -415,24 +431,60 @@ impl LightEnc {
             re[i] = down * x[M + N + 2 * i] + up * x[N - 1 + M - 2 * i];
             im[i] = up * x[M + 2 * i] - down * x[M - 1 - 2 * i];
         }
-        for i in Q..H - Q { re[i] = x[N - 1 + M - 2 * i]; im[i] = x[M + 2 * i]; }
         for k in 0..Q {
             let i = H - Q + k;
             let (up, down) = (w[2 * k], w[OVERLAP - 1 - 2 * k]);
             re[i] = down * x[N - 1 + M - 2 * i] - up * x[M + 2 * i - N];
             im[i] = down * x[M + 2 * i] + up * x[2 * N - 1 + M - 2 * i];
         }
-        const SCALE: f32 = 1.0 / H as f32;
-        for i in 0..H {
-            let (c, s) = (t.cos[i] * SCALE, t.sin[i] * SCALE);
-            self.work.fft[i] = Complex::new(re[i] * c - im[i] * s, im[i] * c + re[i] * s);
-        }
+        let mut f = [0f32; VALUES];
         let Work { fft, scratch, x: out, .. } = &mut *self.work;
-        t.fft.process_with_scratch(fft, scratch);
-        for i in 0..H { re[i] = fft[i].re; im[i] = fft[i].im; }
-        let mut f = [0f32; N];
-        for i in 0..H { f[2 * i] = im[i] * t.sin[i] - re[i] * t.cos[i]; }
-        for i in 0..H { f[N - 1 - 2 * i] = re[i] * t.sin[i] + im[i] * t.cos[i]; }
+        assert!(fft.len() == H);
+        // SAFETY: the AVX2 reads and writes below stay within the arrays, for the reasons given there
+        unsafe {
+            let (re, im, z) = (re.as_mut_ptr(), im.as_mut_ptr(), fft.as_mut_ptr() as *mut f32);
+            // in between there is no window: every other sample, once from the end and once from the start.
+            // The highest place read is N + M - 2 Q = 960, and M + 2 (H - Q) = 960
+            let mut i = Q;
+            while i < H - Q {
+                let i8 = i.min(H - Q - 8);
+                let a = x.as_ptr().add(N - 1 + M - 2 * i8 - 14);
+                let v = _mm256_shuffle_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(a.add(8)), 0b10_00_10_00);
+                _mm256_storeu_ps(re.add(i8), _mm256_permutevar8x32_ps(v, _mm256_setr_epi32(7, 6, 3, 2, 5, 4, 1, 0)));
+                let b = x.as_ptr().add(M + 2 * i8);
+                let v = _mm256_shuffle_ps(_mm256_loadu_ps(b), _mm256_loadu_ps(b.add(8)), 0b10_00_10_00);
+                _mm256_storeu_ps(im.add(i8), _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), 0b11_01_10_00)));
+                i += 8;
+            }
+            // H is a whole number of eights
+            for i in (0..H).step_by(8) {
+                let (r, m) = (_mm256_loadu_ps(re.add(i)), _mm256_loadu_ps(im.add(i)));
+                let (c, s) = (_mm256_loadu_ps(t.cos_in.as_ptr().add(i)), _mm256_loadu_ps(t.sin_in.as_ptr().add(i)));
+                let p = _mm256_sub_ps(_mm256_mul_ps(r, c), _mm256_mul_ps(m, s));
+                let q = _mm256_add_ps(_mm256_mul_ps(m, c), _mm256_mul_ps(r, s));
+                let (lo, hi) = (_mm256_unpacklo_ps(p, q), _mm256_unpackhi_ps(p, q));
+                _mm256_storeu_ps(z.add(2 * i), _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_storeu_ps(z.add(2 * i + 8), _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
+            t.fft.process_with_scratch(fft, scratch);
+            let z = fft.as_ptr() as *const f32;
+            // the even values come from the start of the transform, the odd ones from its end. Nothing above 20 kHz is needed
+            let load = |i: usize| {
+                let (a, b) = (_mm256_loadu_ps(z.add(2 * i)), _mm256_loadu_ps(z.add(2 * i + 8)));
+                let (a, b) = (_mm256_permute2f128_ps(a, b, 0x20), _mm256_permute2f128_ps(a, b, 0x31));
+                (_mm256_shuffle_ps(a, b, 0b10_00_10_00), _mm256_shuffle_ps(a, b, 0b11_01_11_01), _mm256_loadu_ps(t.cos.as_ptr().add(i)), _mm256_loadu_ps(t.sin.as_ptr().add(i)))
+            };
+            for i in (0..VALUES / 2).step_by(8) {
+                let (r, m, c, s) = load(i);
+                let even = _mm256_sub_ps(_mm256_mul_ps(m, s), _mm256_mul_ps(r, c));
+                let (r, m, c, s) = load(H - 8 - i);
+                let odd = _mm256_add_ps(_mm256_mul_ps(r, s), _mm256_mul_ps(m, c));
+                let odd = _mm256_permutevar8x32_ps(odd, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0));
+                let (lo, hi) = (_mm256_unpacklo_ps(even, odd), _mm256_unpackhi_ps(even, odd));
+                _mm256_storeu_ps(f.as_mut_ptr().add(2 * i), _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_storeu_ps(f.as_mut_ptr().add(2 * i + 8), _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
+        }
         for i in 0..BANDS {
             let r = EDGE[i] * 8..EDGE[i + 1] * 8;
             let mut e = (1e-27 + dot(&f[r.clone()], &f[r.clone()])).sqrt();
@@ -614,6 +666,25 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     add8(s) + rest
 }
 
+/// How many of the `most` prices from `at` on are below `want`. They rise, so it is the place of the first that is not.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1")]
+#[inline]
+fn cheaper(at: usize, most: usize, want: i32) -> usize {
+    use std::arch::x86_64::*;
+    if want > 255 { return most; }
+    assert!(at + 40 <= PRICES.len() && most <= 40);
+    let w = _mm256_set1_epi8(want as i8);
+    // SAFETY: 40 bytes from `at` on are there
+    let (a, b) = unsafe { (_mm256_loadu_si256(PRICES.as_ptr().add(at) as *const __m256i), _mm_loadl_epi64(PRICES.as_ptr().add(at + 32) as *const __m128i)) };
+    let a = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(a, w), a)) as u32 as u64;
+    let b = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(b, _mm256_castsi256_si128(w)), b)) as u64 & 255;
+    (a | b << 32 | 1 << most).trailing_zeros() as usize
+}
+
+/// from place 8 - k on: the first k of 8 values
+static LAST: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
+
 #[cfg(target_arch = "x86_64")]
 impl Band<'_, '_> {
     /// One band of both sides. `alike`: their product, both have the length 1
@@ -677,7 +748,7 @@ impl Band<'_, '_> {
         if b <= 0 { return; }
         let n = x.len();
         let at = PRICE_AT[(lm + 1) as usize][self.i] as usize;
-        let price = &BITS[at..];
+        let price = &PRICES[at..];
         let most = price[0] as usize;
         if lm != -1 && b > price[most] as i32 + 12 && n > 2 {
             let (x, y) = x.split_at_mut(n / 2);
@@ -700,9 +771,9 @@ impl Band<'_, '_> {
             return self.halves(x, y, n, b, spent, a, lm);
         }
         // the number of pulses whose price is nearest
-        let (mut lo, mut hi) = (0, most);
         let want = b - 1;
-        for _ in 0..6 { let mid = (lo + hi + 1) >> 1; if price[mid] as i32 >= want { hi = mid; } else { lo = mid; } }
+        let lo = cheaper(at + 1, most, want);
+        let hi = (lo + 1).min(most);
         let below = if lo == 0 { -1 } else { price[lo] as i32 };
         let mut q = if want - below <= price[hi] as i32 - want { lo } else { hi };
         let cost = |q: usize| if q == 0 { 0 } else { price[q] as i32 + 1 };
@@ -713,14 +784,20 @@ impl Band<'_, '_> {
         self.search(x, k as i32);
         // the number of this pattern among all that there are
         let y = &self.pulses[..n];
-        let mut j = n - 1;
-        let mut i = (y[j] < 0) as u32;
-        let mut p = y[j].unsigned_abs() as usize;
-        while j > 0 {
-            j -= 1;
-            i = i.wrapping_add(ways(n - j, p));
-            p += y[j].unsigned_abs() as usize;
-            if y[j] < 0 { i = i.wrapping_add(ways(n - j, p + 1)); }
+        let mut i = (y[n - 1] < 0) as u32;
+        let mut p = y[n - 1].unsigned_abs() as usize;
+        // the signs are as good as random: no branch that depends on them
+        let mut from = y[..n - 1].iter().rev();
+        for (w, v) in WAYS[2..].iter().zip(&mut from) {
+            i = i.wrapping_add(w[p & 255]);
+            p += v.unsigned_abs() as usize;
+            i = i.wrapping_add(w[(p + 1) & 255] & (v >> 31) as u32);
+        }
+        // more than 15 places: fewer than 15 pulses then
+        for (m, v) in (16..256).zip(from) {
+            i = i.wrapping_add(WAYS[p & 15][m]);
+            p += v.unsigned_abs() as usize;
+            i = i.wrapping_add(WAYS[(p + 1) & 15][m] & (v >> 31) as u32);
         }
         debug_assert_eq!(p, k);
         self.ec.uint(i, ways(n, k).wrapping_add(ways(n, k + 1)));
@@ -739,10 +816,17 @@ impl Band<'_, '_> {
         unsafe {
             let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
             let mut s = _mm256_setzero_ps();
-            if m != n { for j in n & !7..m { *mag.add(j) = if j < n { x[j].abs() } else { 0.0 }; } }
-            for j in (0..n & !7).step_by(8) { _mm256_storeu_ps(mag.add(j), _mm256_and_ps(abs, _mm256_loadu_ps(x.as_ptr().add(j)))); }
-            for j in (0..m).step_by(8) { s = _mm256_add_ps(s, _mm256_loadu_ps(mag.add(j))); }
-            let mut sum = add8(s);
+            for j in (0..m - 8).step_by(8) {
+                let v = _mm256_and_ps(abs, _mm256_loadu_ps(x.as_ptr().add(j)));
+                _mm256_storeu_ps(mag.add(j), v);
+                s = _mm256_add_ps(s, v);
+            }
+            // the last 1 to 8 values, and zeros
+            let mask = _mm256_loadu_si256(LAST.as_ptr().add(m - n) as *const __m256i);
+            let last = _mm256_maskload_ps(x.as_ptr().add(m - 8), mask);
+            let v = _mm256_and_ps(abs, last);
+            _mm256_storeu_ps(mag.add(m - 8), v);
+            let mut sum = add8(_mm256_add_ps(s, v));
             if !(sum > 1e-15 && sum < 64.0) { for j in 0..m { *mag.add(j) = (j == 0) as i32 as f32; } sum = 1.0; }
             let g = _mm256_set1_ps(k as f32 / sum);
             let (mut xy, mut yy, mut cnt) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_si256());
@@ -763,8 +847,8 @@ impl Band<'_, '_> {
             let (mut xy, mut yy) = (add8(xy), add8(yy));
             let first = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
             let put = left > 0;
-            // never beyond the end
-            for j in n..m { *mag.add(j) = if put { -100.0 } else { 100.0 }; }
+            // never beyond the end (one is taken away only where there are some)
+            if left > 0 { _mm256_storeu_ps(mag.add(m - 8), _mm256_blendv_ps(_mm256_set1_ps(-100.0), _mm256_loadu_ps(mag.add(m - 8)), _mm256_castsi256_ps(mask))); }
             while left != 0 {
                 yy += 1.0;
                 let (vxy, vyy) = (_mm256_set1_ps(xy), _mm256_set1_ps(yy));
@@ -792,12 +876,12 @@ impl Band<'_, '_> {
                 if put { xy += *mag.add(i); yy += *twice.add(i); *twice.add(i) += 2.0; *out.add(i) += 1; left -= 1; }
                 else { xy -= *mag.add(i); yy -= *twice.add(i); *twice.add(i) -= 2.0; *out.add(i) -= 1; left += 1; }
             }
-            for j in (0..n & !7).step_by(8) {
-                let s = _mm256_srai_epi32(_mm256_castps_si256(_mm256_loadu_ps(x.as_ptr().add(j))), 31);
+            for j in (0..m).step_by(8) {
+                let v = if j + 8 < m { _mm256_loadu_ps(x.as_ptr().add(j)) } else { last };
+                let s = _mm256_srai_epi32(_mm256_castps_si256(v), 31);
                 let y = _mm256_loadu_si256(out.add(j) as *const __m256i);
                 _mm256_storeu_si256(out.add(j) as *mut __m256i, _mm256_sub_epi32(_mm256_xor_si256(y, s), s));
             }
-            for j in n & !7..n { if x[j] < 0.0 { *out.add(j) = -*out.add(j); } }
         }
     }
 }

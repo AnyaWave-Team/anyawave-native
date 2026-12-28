@@ -16,7 +16,7 @@
 //! with AW_LOG_VERBOSE every underrun, pause/resume, seek-drop, first packet of a track and the end of a track is logged,
 //! plus a stats line every AW_LOG_STATS_SECS seconds (packets sent, buffer fill, stutter ticks, position).
 use aw_engine::say;
-use crate::{crypto::Transport, dave::DaveCtx, pack, rtp::Rtp};
+use crate::{crypto::Transport, dave::DaveCtx, pack, rtp::Rtp, udp};
 use aw_engine::player::OPUS_SILENCE;
 use aw_engine::producer::{Control, Packet};
 use aw_engine::scheduler::Tickable;
@@ -66,6 +66,8 @@ pub struct VoiceSender {
     stats: Arc<FrameStats>,
     closed: Arc<AtomicBool>,
     buf: Vec<u8>,
+    kept: Vec<u8>,       // a packet that waits for the next one of the same go
+    in_pairs: bool,      // the shard makes two ticks at once
     enc: Vec<u8>,
     joined: Vec<u8>,
     at_once: usize,      // packets of 20 ms that may go out as one (AW_PACKET_MS)
@@ -102,7 +104,7 @@ impl VoiceSender {
                events: UnboundedSender<VoiceEvent>, stats: Arc<FrameStats>, closed: Arc<AtomicBool>, tick_ms: u32) -> Self {
         let tick_ms = tick_ms.clamp(1, 20);
         Self { sock, transport, rtp, dave, slot, events, stats, closed,
-               buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), joined: Vec::new(), at_once: (aw_engine::framemode::packet_ms() / 20) as usize, first_tick: 0, tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
+               buf: Vec::with_capacity(1500), kept: Vec::new(), in_pairs: aw_engine::scheduler::ticks_at_once() == 2, enc: Vec::with_capacity(1500), joined: Vec::new(), at_once: (aw_engine::framemode::packet_ms() / 20) as usize, first_tick: 0, tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
                playing: false, silence_left: 0, stall: 0, enc_fail: 0,
                label: String::new(), ticks: 0,
                stat_ticks: aw_engine::vlog::stats_interval().map(|d| (d.as_millis() as u64 / tick_ms as u64).max(1)).unwrap_or(0),
@@ -133,7 +135,9 @@ impl VoiceSender {
             tracing::info!(icon = "✅", easy = %easy, "voice sender: sending works again after {} dropped frames", self.enc_fail);
             self.enc_fail = 0;
         }
-        let _ = self.sock.send(&self.buf);
+        if !self.in_pairs { let _ = self.sock.send(&self.buf); }
+        else if self.kept.is_empty() { std::mem::swap(&mut self.kept, &mut self.buf); }
+        else { udp::send_two(&self.sock, &mut self.kept, &self.buf); self.kept.clear(); }
         // clients expect 50 frames a second, however many go out as one
         self.stats.sent.fetch_add((samples / SAMPLES_20MS).max(1) as u64, Relaxed);
     }
@@ -141,6 +145,10 @@ impl VoiceSender {
 
 impl Tickable for VoiceSender {
     fn joined(&mut self, next_tick: u64) { self.first_tick = next_tick; }
+
+    fn before_sleep(&mut self) {
+        if !self.kept.is_empty() { let _ = self.sock.send(&self.kept); self.kept.clear(); }
+    }
 
     fn on_panic(&mut self) {
         self.closed.store(true, Relaxed);
@@ -351,6 +359,25 @@ mod tests {
     fn tick(r: &mut Rig) -> usize {
         assert!(r.sender.tick(Instant::now()));
         drain(&r.rx).len()
+    }
+
+    #[test]
+    fn packets_of_one_go_leave_together_and_none_stays_behind() {
+        let mut r = rig(20);
+        r.sender.in_pairs = true;
+        for (i, len) in [100usize, 100, 100, 90, 90, 120, 100].into_iter().enumerate() {
+            let p = Packet { epoch: 0, len: len as u16, passthrough: false, samples: 960, pos_ms: i as u64 * 20, data: vec![i as u8 + 1; len].into() };
+            assert!(r.prod.push(p).is_ok());
+        }
+        let mut buf = [0u8; 2000];
+        let mut seqs = Vec::new();
+        for go in 0..4 {
+            for _ in 0..if go < 3 { 2 } else { 1 } { assert!(r.sender.tick(Instant::now())); }
+            r.sender.before_sleep();
+            while let Ok(n) = r.rx.recv(&mut buf) { seqs.push((u16::from_be_bytes([buf[2], buf[3]]), n - 32)); }
+            assert_eq!(seqs.len(), if go < 3 { go * 2 + 2 } else { 7 }, "after go {go}");
+        }
+        assert_eq!(seqs, [(100, 100), (101, 100), (102, 100), (103, 90), (104, 90), (105, 120), (106, 100)]);
     }
 
     #[test]

@@ -29,6 +29,8 @@ pub trait Tickable: Send {
     /// It is on a shard now, whose next tick has this number. Players that do something every few ticks only can do it at
     /// the same tick as the others: the shard then has work in one go and idle ticks in between.
     fn joined(&mut self, _next_tick: u64) {}
+    /// The shard goes to sleep now: whatever a tick kept back has to go out.
+    fn before_sleep(&mut self) {}
     /// `tick` panicked: the shard drops this player (only this one) right after calling this.
     fn on_panic(&mut self) {}
 }
@@ -67,7 +69,7 @@ impl Window {
 
 /// Ticks at one go. AW_SEND_MS=40 (what the light mode does): the thread wakes up every 40 ms and sends two packets one after
 /// the other. They are the same packets as ever, every other one a little early: a listener's buffer evens that out.
-fn ticks_at_once() -> u32 {
+pub fn ticks_at_once() -> u32 {
     if crate::framemode::is_short() { return 1; }
     match std::env::var("AW_SEND_MS").ok().as_deref().map(str::trim) {
         Some("40") => 2,
@@ -129,7 +131,7 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
             let t = Instant::now();
             let late = t.saturating_duration_since(next);
             let before = players.len();
-            players.retain_mut(|p| (0..at_once).all(|_| tick_guarded(p, t)));
+            players.retain_mut(|p| { let stays = (0..at_once).all(|_| tick_guarded(p, t)); p.before_sleep(); stays });
             ticks += at_once as u64;
             if players.len() != before { tracing::debug!("shard {nm}: {} player(s) removed (ended, closed or crashed), {} left", before - players.len(), players.len()); }
             let work = t.elapsed();

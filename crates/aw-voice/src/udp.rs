@@ -31,6 +31,79 @@ pub fn bind_loopback_tx(to: SocketAddr) -> std::io::Result<UdpSocket> {
     Ok(s.into())
 }
 
+/// Two packets that are ready at the same time. They leave as the two datagrams they are, but in one call, and go through the
+/// kernel as one until the network card: that is half the work. `first` is only good for `clear` afterwards.
+pub fn send_two(sock: &UdpSocket, first: &mut Vec<u8>, second: &[u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        let one = first.len();
+        // the kernel cuts after every `one` bytes: only the last piece may be shorter
+        if second.len() <= one && !second.is_empty() && together::works(sock) {
+            first.extend_from_slice(second);
+            if together::send(sock, first, one as u16).is_ok() { return; }
+            first.truncate(one);
+        }
+    }
+    let _ = sock.send(first);
+    let _ = sock.send(second);
+}
+
+#[cfg(target_os = "linux")]
+mod together {
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    /// 0 = not asked yet, 1 = yes, 2 = no
+    static WORKS: AtomicU8 = AtomicU8::new(0);
+
+    /// A kernel before 4.18 does not refuse the request, it sends both as ONE datagram: so it is asked first.
+    pub fn works(sock: &UdpSocket) -> bool {
+        match WORKS.load(Relaxed) {
+            0 => {
+                let (mut v, mut len) = (0i32, std::mem::size_of::<i32>() as libc::socklen_t);
+                // SAFETY: `v` and `len` are what the call may write to
+                let ok = unsafe { libc::getsockopt(sock.as_raw_fd(), libc::SOL_UDP, libc::UDP_SEGMENT, &mut v as *mut i32 as *mut libc::c_void, &mut len) } == 0;
+                WORKS.store(if ok { 1 } else { 2 }, Relaxed);
+                tracing::debug!("udp: two packets in one call: {}", if ok { "yes" } else { "not on this kernel" });
+                ok
+            }
+            w => w == 1,
+        }
+    }
+
+    /// `all` as datagrams of `each` bytes, the last one may be shorter
+    pub fn send(sock: &UdpSocket, all: &[u8], each: u16) -> std::io::Result<()> {
+        #[repr(align(8))]
+        struct Room([u8; 32]);
+        let mut room = Room([0; 32]);
+        let mut iov = libc::iovec { iov_base: all.as_ptr() as *mut libc::c_void, iov_len: all.len() };
+        // SAFETY: the message points to `all`, `iov` and `room`, which live until the call is over; one header with 2 bytes
+        // needs 24 of the 32 bytes at most
+        let sent = unsafe {
+            let mut m: libc::msghdr = std::mem::zeroed();
+            m.msg_iov = &mut iov;
+            m.msg_iovlen = 1;
+            m.msg_control = room.0.as_mut_ptr() as *mut libc::c_void;
+            m.msg_controllen = libc::CMSG_SPACE(2) as _;
+            debug_assert!(m.msg_controllen as usize <= room.0.len());
+            let c = libc::CMSG_FIRSTHDR(&m);
+            (*c).cmsg_level = libc::SOL_UDP;
+            (*c).cmsg_type = libc::UDP_SEGMENT;
+            (*c).cmsg_len = libc::CMSG_LEN(2) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, each);
+            libc::sendmsg(sock.as_raw_fd(), &m, 0)
+        };
+        if sent >= 0 { return Ok(()); }
+        let e = std::io::Error::last_os_error();
+        // this network card or route cannot do it: not tried again. Anything else may be over the next time
+        if matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)) {
+            WORKS.store(2, Relaxed);
+            tracing::debug!("udp: two packets in one call do not work here ({e}), they are sent one by one");
+        }
+        Err(e)
+    }
+}
+
 /// IP discovery: 74-byte packet {type=1,len=70,ssrc,...}; reply carries our public ip:port.
 pub fn discover(sock: &UdpSocket, to: SocketAddr, ssrc: u32) -> std::io::Result<(String, u16)> {
     let mut p = [0u8; 74];
@@ -64,6 +137,21 @@ fn parse_reply(r: &[u8], ssrc: u32) -> Option<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_packets_arrive_as_two() {
+        let (rx, to) = bind_loopback_rx(1 << 20).unwrap();
+        let tx = bind_loopback_tx(to).unwrap();
+        // the same length, the second shorter, the second longer, a very long one
+        for (a, b) in [(532, 532), (532, 40), (40, 532), (1400, 1400), (60_000, 60_000)] {
+            let (one, two) = (vec![1u8; a], vec![2u8; b]);
+            send_two(&tx, &mut one.clone(), &two);
+            let mut buf = vec![0u8; 65_536];
+            for want in [&one, &two] { let n = rx.recv(&mut buf).unwrap(); assert!(buf[..n] == want[..], "{a} + {b}: {n} bytes, first {}", buf[0]); }
+            assert!(rx.recv(&mut buf).is_err(), "{a} + {b}: nothing else");
+        }
+    }
+
     #[test]
     fn only_a_matching_reply_is_accepted() {
         let mut r = [0u8; 74];

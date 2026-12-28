@@ -450,7 +450,7 @@ impl Pipe {
             let nap = if !self.throttle || ahead < 10 { 5 }
                       else if self.ctl.paused.load(Relaxed) { (ahead as u64 * frame / 2).min(400) }
                       else if refilling { frame }
-                      else { ((limit + cfg().burst + 1).saturating_sub(free) as u64 * frame + 2).clamp(20, 200) };
+                      else { ((limit + cfg().burst + 1).saturating_sub(free) as u64 * frame + 2).clamp(20, if cpushare::light() { 500 } else { 200 }) };
             std::thread::park_timeout(Duration::from_millis(nap));
         }
     }
@@ -520,23 +520,44 @@ impl Pipe {
             Ok(mut c) => { let u = c.timescale(stereo48, &mut tmp); self.tempo = c.tempo(); u }
             Err(_) => false,
         };
-        if used { self.acc.extend_from_slice(&tmp); } else { self.acc.extend_from_slice(stereo48); }
-        self.tsbuf = tmp;
+        let mut rest: &[f32] = if used { &tmp } else { stereo48 };
         let n = self.fs * 2;
-        let mut off = 0;
         let mut ok = true;
-        while self.acc.len() - off >= n {
-            self.fbuf[..n].copy_from_slice(&self.acc[off..off + n]);
-            off += n;
-            if let Ok(mut c) = self.chain.lock() { c.process(&mut self.fbuf[..n]); }
-            self.let_others_go_first();
-            self.adapt();
-            let mut out = [0u8; MAX_PACKET];
-            let len = self.enc.encode(&self.fbuf[..n], self.fs, &mut out);
-            if len > 0 && !self.emit(out[..len as usize].into(), false, self.fs) { ok = false; break; }
+        // what was left over the last time comes first
+        let have = self.acc.len();
+        if have > 0 && have + rest.len() >= n {
+            self.fbuf[..have].copy_from_slice(&self.acc);
+            self.acc.clear();
+            let (head, tail) = rest.split_at(n - have);
+            self.fbuf[have..n].copy_from_slice(head);
+            rest = tail;
+            ok = self.frame(None);
         }
-        self.acc.drain(..off);
+        while ok && self.acc.is_empty() && rest.len() >= n {
+            let (pcm, tail) = rest.split_at(n);
+            rest = tail;
+            ok = self.frame(Some(pcm));
+        }
+        if ok { self.acc.extend_from_slice(rest); }
+        self.tsbuf = tmp;
         ok
+    }
+
+    /// One packet from `pcm`, or from what is in `fbuf`. false => stop requested
+    fn frame(&mut self, pcm: Option<&[f32]>) -> bool {
+        let n = self.fs * 2;
+        let mut plain = None;   // no filter: as it is
+        if let Ok(mut c) = self.chain.lock() {
+            if c.is_identity() { plain = pcm; } else {
+                if let Some(p) = pcm { self.fbuf[..n].copy_from_slice(p); }
+                c.process(&mut self.fbuf[..n]);
+            }
+        } else if let Some(p) = pcm { self.fbuf[..n].copy_from_slice(p); }
+        self.let_others_go_first();
+        self.adapt();
+        let mut out = [0u8; MAX_PACKET];
+        let len = self.enc.encode(plain.unwrap_or(&self.fbuf[..n]), self.fs, &mut out);
+        len <= 0 || self.emit(out[..len as usize].into(), false, self.fs)
     }
 
     fn flush_tail(&mut self) {
