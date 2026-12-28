@@ -50,18 +50,35 @@ mod logging;
 mod plugins;
 mod xfade;
 
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Two defaults that cost much memory and gave no measurable speed:
+/// Defaults that cost much memory and gave no measurable speed:
 /// * With transparent huge pages set to "always" (Debian's default) the kernel backs the small heap of every thread
 ///   with 2 MB pages: a room took 5-7 MB instead of about 1. Children (ffmpeg, yt-dlp) inherit the setting.
-/// * mimalloc gives freed memory back after a second, and only if it is called again then. After a burst (a playlist
-///   whose audio is looked up) nobody calls, and the memory stayed. 10 ms costs less CPU time than 0 and returns
-///   nearly as much. MIMALLOC_PURGE_DELAY still overrides this.
+/// * glibc keeps separate free memory for up to 8 threads per core, and here threads come and go with every song. Two such
+///   heaps are enough: 30 rooms took 28 to 37 MB at most, and 36 to 54 MB with mimalloc, which was used before, at the same CPU time.
+///   Memory goes back in pieces of 1 MB: with less the system has to hand out the same pages again and again.
+///   MALLOC_ARENA_MAX, MALLOC_TRIM_THRESHOLD_ and MALLOC_MMAP_THRESHOLD_ still override this.
+/// * mimalloc (systems without glibc) gives freed memory back after a second, and only if it is called again then. After
+///   a burst (a playlist whose audio is looked up) nobody calls, and the memory stayed. 10 ms costs less CPU time than 0
+///   and returns nearly as much. MIMALLOC_PURGE_DELAY still overrides this.
 fn use_little_memory() {
     #[cfg(target_os = "linux")]
     unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0); }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    for (name, option, value) in [("MALLOC_ARENA_MAX", libc::M_ARENA_MAX, 2), ("MALLOC_TRIM_THRESHOLD_", libc::M_TRIM_THRESHOLD, 1 << 20),
+                                  ("MALLOC_MMAP_THRESHOLD_", libc::M_MMAP_THRESHOLD, 1 << 20)] {
+        // SAFETY: called before any other thread is started
+        if std::env::var_os(name).is_none() { unsafe { libc::mallopt(option, value); } }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    mimalloc_gives_back_soon();
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn mimalloc_gives_back_soon() {
     extern "C" {
         fn mi_option_get(option: i32) -> std::ffi::c_long;
         fn mi_option_set(option: i32, value: std::ffi::c_long);
@@ -69,6 +86,16 @@ fn use_little_memory() {
     const PURGE_DELAY: i32 = 15;   // mi_option_purge_delay
     // the known default also proves that the number still means this option
     unsafe { if mi_option_get(PURGE_DELAY) == 1000 { mi_option_set(PURGE_DELAY, 10); } }
+}
+
+/// glibc gives back only what is free at the end of a heap. Once a minute the pages in between go back too.
+async fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        // SAFETY: may be called at any time, from any thread
+        unsafe { libc::malloc_trim(0); }
+    }
 }
 
 /// Lavalink protocol level this server speaks (REST + WebSocket v4, voice with DAVE).
@@ -281,6 +308,7 @@ async fn serve(core: Option<String>) {
             &say!(en: "close the other program on this port, or set PORT to another number", th: "ปิดโปรแกรมอื่นที่ใช้พอร์ตนี้ หรือตั้ง PORT เป็นเลขอื่น", es: "cierra el otro programa en ese puerto o pon otro número en PORT")),
     };
     bootlog::ready(&addr);
+    tokio::spawn(give_memory_back());
     // Render stops the old instance with SIGTERM on every deploy: close voice connections and stop the audio
     // threads first, otherwise Discord keeps the bot "in the channel" for a while.
     {

@@ -11,7 +11,7 @@ fn every_packet_is_5_ms_and_the_audio_is_intact() {
 
     assert_eq!(aw_engine::framemode::frame_ms(), 5);
     assert_eq!(aw_engine::framemode::frame_samples(), 240);
-    assert_eq!(cfg().bitrate, 128_000 * 140 / 100, "5 ms mode adds the default 40% to the preset bitrate");
+    assert_eq!(cfg().bitrate, 192_000 * 140 / 100, "5 ms mode adds the default 40% to the preset bitrate");
 
     let dir = std::env::temp_dir().join(format!("aw-frame5-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

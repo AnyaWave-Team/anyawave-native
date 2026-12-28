@@ -47,39 +47,45 @@ use symphonia::core::units::Time;
 pub const MAX_PACKET: usize = 1275;
 pub const FRAME_SAMPLES: usize = 960; // per channel, 20 ms @ 48 kHz
 pub const RING_FRAMES: usize = framemode::RING_20; // capacity in 20 ms mode (about 1.3 s); the short modes have more slots (same duration). Actual fill target = AW_BUFFER_MS
-pub const BASE_COMPLEXITY: i32 = 6;
-const SMALL_COMPLEXITY: i32 = 4;
+/// What a host that cannot keep up writes, whatever the preset
+const HURRIED_BITRATE: i64 = 128_000;
 
 /// Runtime tuning (env vars) so one binary fits both a 0.1-vCPU free host and a big VPS.
 ///   AW_FRAME_MS   20 (default, basic), 10 (low-latency) or 5 (ultra-low-latency): length of every Opus packet sent to Discord
-///   AW_BITRATE    Opus bitrate in bit/s, 6000..510000 (default 128000). Opus is the ONLY codec Discord voice accepts.
+///   AW_BITRATE    Opus bitrate in bit/s, 6000..510000 (default 192000, 144000 on a small host). Opus is the ONLY codec Discord voice accepts.
 ///                 In the short modes the preset bitrate gets AW_10MS_BOOST / AW_5MS_BOOST percent more (default 15 / 40); an explicit AW_BITRATE is used as is.
 ///   AW_BUFFER_MS  how far ahead the producer fills the ring (default 1000). Bigger = survives CPU throttling.
-///   AW_ADAPTIVE   1 (default) = lower Opus complexity automatically while the buffer is draining.
+///   AW_ADAPTIVE   1 (default) = lower Opus complexity, and at last the bitrate of a preset, automatically while the buffer is draining.
 ///   AW_CROSSFADE_MS    default crossfade length for new players, 0 = off (default 0). Max 12000.
 ///   AW_CROSSFADE_MODE  smart (default) | fixed   (fixed = plain equal-power fade, no silence/loudness logic)
 ///   AW_XF_HANDBACK     1 (default) = go back to Opus passthrough after a fade, 0 = keep re-encoding that track
-pub struct Config { pub bitrate: i32, pub complexity: i32, pub unconstrained_vbr: bool, pub target_ahead: usize, pub burst: usize, pub adaptive: bool }
+pub struct Config { pub bitrate: i32, pub hurried_bitrate: i32, pub complexity: i32, pub unconstrained_vbr: bool, pub target_ahead: usize, pub burst: usize, pub adaptive: bool }
 fn env_i(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 pub fn cfg() -> &'static Config {
     static C: OnceLock<Config> = OnceLock::new();
     C.get_or_init(|| {
       // AW_QUALITY: eco | balanced (default) | high | max   (AW_BITRATE overrides the bitrate)
+      // Bits are cheap and complexity is dear. Noise above what the ear masks, and time of the encoder, 6 songs:
+      //   128 kbit/s, complexity 4: 17.9 % of the bands, 0.66 % of a core     192 kbit/s, complexity 1: 3.8 %, 0.62 %
+      //   192 kbit/s, complexity 9:  3.7 %,              1.42 %               256 kbit/s, complexity 5: 1.2 %, 0.94 %
       let (br, cx, unc) = match std::env::var("AW_QUALITY").unwrap_or_default().as_str() {
-          "eco" => (64_000, 4, false),
-          "high" => (192_000, 9, false),
+          "eco" => (64_000, 1, false),
+          "high" => (256_000, 5, false),
           "max" => (320_000, 10, true),
-          // a small host: a tenth less work, hardly a difference to hear
-          _ => (128_000, if cpushare::small() { SMALL_COMPLEXITY } else { BASE_COMPLEXITY } as i64, false),
+          // a small host: three packets of this size still fit into one datagram (AW_PACKET_MS=60)
+          _ if cpushare::small() => (144_000, 1, false),
+          _ => (192_000, 1, false),
       };
       let fm = framemode::settings();
-      let bitrate = match std::env::var("AW_BITRATE").ok().and_then(|v| v.parse::<i64>().ok()) {
-          Some(b) => b,                                                   // explicit: used exactly as given
-          None => br * (100 + framemode::boost_pct() as i64) / 100,       // short frames: pay back the extra side info
+      let boosted = |b: i64| b * (100 + framemode::boost_pct() as i64) / 100;   // short frames: pay back the extra side info
+      let (bitrate, hurried) = match std::env::var("AW_BITRATE").ok().and_then(|v| v.parse::<i64>().ok()) {
+          Some(b) => (b, b),                                              // explicit: used exactly as given
+          None => (boosted(br), boosted(br.min(HURRIED_BITRATE))),
       };
       let ta = ((env_i("AW_BUFFER_MS", 1000) / fm.frame_ms as i64).clamp(5, (framemode::ring_frames() - 2) as i64)) as usize;
       Config {
         bitrate: bitrate.clamp(6_000, 510_000) as i32,
+        hurried_bitrate: hurried.clamp(6_000, 510_000) as i32,
         complexity: env_i("AW_COMPLEXITY", cx).clamp(0, 10) as i32,
         unconstrained_vbr: unc,
         target_ahead: ta,
@@ -281,6 +287,11 @@ impl OpusEnc {
         // SAFETY: a valid encoder, and a value libopus knows
         unsafe { opus::opus_encoder_ctl(self.e, OPUS_SET_COMPLEXITY, c); }
     }
+    fn set_bitrate(&mut self, b: i32) {
+        self.bitrate = b;
+        // SAFETY: as above
+        unsafe { opus::opus_encoder_ctl(self.e, OPUS_SET_BITRATE, b); }
+    }
     /// `pcm` holds exactly `frame` stereo frames (960 = 20 ms, 480 = 10 ms, 240 = 5 ms)
     fn encode(&mut self, pcm: &[f32], frame: usize, out: &mut [u8]) -> i32 {
         assert_eq!(pcm.len(), frame * if self.stereo { 2 } else { 1 });
@@ -419,27 +430,34 @@ impl Pipe {
         }
     }
 
+    /// Complexity 0 is for a host that cannot keep up. More bits take more time too: a preset gives up some of them there.
+    fn effort(&mut self, cx: i32) {
+        self.cx = cx;
+        self.enc.set_complexity(cx);
+        self.enc.set_bitrate(if cx == 0 { cfg().hurried_bitrate } else { cfg().bitrate });
+    }
+
     /// CPU-pressure feedback: buffer draining => cheaper encode; buffer full for a while => restore quality.
     fn adapt(&mut self) {
         if !self.throttle || !cfg().adaptive { return; }
         let t = cfg().target_ahead;
         let top = if cpushare::crowded(framemode::frame_ms()) { 0 } else { cfg().complexity };
-        if self.cx > top { self.cx = top; self.enc.set_complexity(top); self.healthy = 0; }
+        if self.cx > top { self.effort(top); self.healthy = 0; }
         let occ = framemode::ring_frames() - self.tx.slots();
         // An empty buffer right after a start or seek is normal (we produce faster than real time), not
         // overload: only react once the buffer has been full since then and now runs low.
         if occ + cfg().burst + 1 >= t { self.primed = true; }
         if occ * 3 < t && self.primed {
             self.healthy = 0;
-            if self.cx > 1 {
-                self.cx -= 1; self.enc.set_complexity(self.cx);
+            if self.cx > 0 {
+                self.effort(self.cx - 1);
                 if self.cx_log.ready(Duration::from_secs(1)) { tracing::debug!("adaptive quality: buffer low ({occ}/{t} frames), Opus complexity lowered to {} (CPU too busy?)", self.cx); }
             }
         } else if occ + cfg().burst + 1 >= t {
             self.healthy += 1;
             // 3 seconds of a full buffer (150 packets at 20 ms, 600 at 5 ms)
             if self.healthy >= 3000 / framemode::frame_ms() && self.cx < top {
-                self.cx += 1; self.enc.set_complexity(self.cx); self.healthy = 0;
+                self.effort(self.cx + 1); self.healthy = 0;
                 tracing::debug!("adaptive quality: buffer healthy again, Opus complexity raised to {} (max {})", self.cx, cfg().complexity);
             }
         }
@@ -1072,11 +1090,7 @@ impl SongEnc {
             unsafe { opus::opus_encoder_ctl(self.enc.e, OPUS_SET_PREDICTION_DISABLED, 1i32); }
         }
         if complexity != self.enc.complexity { self.enc.set_complexity(complexity); }
-        if bitrate != self.enc.bitrate {
-            self.enc.bitrate = bitrate;
-            // SAFETY: a valid encoder
-            unsafe { opus::opus_encoder_ctl(self.enc.e, OPUS_SET_BITRATE, bitrate); }
-        }
+        if bitrate != self.enc.bitrate { self.enc.set_bitrate(bitrate); }
         Ok(())
     }
     /// 20 ms of interleaved stereo
@@ -1093,6 +1107,14 @@ impl SongEnc {
         self.last.extend_from_slice(pcm);
         n
     }
+}
+
+/// May a writer rest that is `lead` packets ahead, and at `most` that many? Until less than the answer are ready. That is never
+/// more than there are now: the writer would not sleep but ask again and again, and use up the CPU time that is short.
+fn rest(lead: usize, most: usize, at_it: bool, short: impl Fn() -> bool) -> Option<usize> {
+    let enough = most * 2 / 3;
+    if lead >= if at_it { most } else { enough } { return Some(enough); }
+    (lead >= *AHEAD.start() && short()).then_some(*AHEAD.start() * 4 / 5)
 }
 
 /// Encodes a song into the store, some seconds ahead of the rooms that play it. Runs on a thread of its own.
@@ -1117,9 +1139,9 @@ fn write_song(mut t: Track, song: Arc<songs::Song>, gain: f32) {
             let most = (played / 2).clamp(*AHEAD.start(), *AHEAD.end());
             // once a writer is at it, it fills up all of it. More than the first seconds only when the host has nothing
             // better to do
-            if lead >= if turn.is_some() { most } else { most * 2 / 3 } || (lead >= *AHEAD.start() && cpushare::is_short()) {
+            if let Some(less) = rest(lead, most, turn.is_some(), cpushare::is_short) {
                 turn = None;
-                song.wait_for_less(most * 2 / 3);
+                song.wait_for_less(less);
                 continue;
             }
             // the very first packets are waited for: at once
@@ -1535,6 +1557,16 @@ mod skip_tests {
     fn second_heard(t: &mut Track) -> i32 {
         let Ok(Item::Pcm(v)) = t.next(Mode::Decode) else { panic!("no audio") };
         (v[v.len() - 1] * 32.768).round() as i32
+    }
+
+    #[test]
+    fn a_writer_that_rests_really_sleeps() {
+        for most in [250, 375, 750, 1500] { for lead in 0..1600 { for at_it in [false, true] { for short in [false, true] {
+            let r = rest(lead, most, at_it, || short);
+            // `wait_for_less` returns at once if less than that are ready
+            assert!(r.is_none_or(|less| less <= lead), "lead {lead}, most {most}: waits for less than {r:?}");
+            assert_eq!(r.is_some(), lead >= if at_it { most } else { most * 2 / 3 } || (short && lead >= 250), "lead {lead}, most {most}");
+        } } } }
     }
 
     #[test]

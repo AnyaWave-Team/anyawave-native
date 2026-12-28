@@ -9,7 +9,7 @@
 //! seeks to a part that is not there yet plays on by itself, as if there were no song store.
 //!
 //! AW_SONG_CACHE_MB = memory for the songs (0 = off). Default: off, but on a small host (see cpushare.rs) a quarter of its
-//! memory, 128 MB at most. A song of 3.5 minutes takes 3.4 MB at 128 kbit/s. Nothing is written to disk.
+//! memory, 128 MB at most. A song of 3.5 minutes takes 3.8 MB at 144 kbit/s. Nothing is written to disk.
 use crate::{cpushare, framemode};
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -273,9 +273,10 @@ impl Drop for Turn {
 }
 
 // ------------------------------------------------------------------ how good
-/// Opus settings of a small host, from the best to the cheapest. Measured per song on one core: 0.52, 0.31, 0.25, 0.16 %.
+/// Opus settings of a small host, from the best to the cheapest. Measured per song on one core: 0.52, 0.31, 0.25, 0.16 %
+/// (the first at 128 kbit/s and complexity 4; 144 and 1, the default now, take a fifth less).
 /// (complexity, kbit/s at most, stereo); the first is what is configured.
-const LEVELS: [(i32, i32, bool); 4] = [(10, 510, true), (0, 510, true), (0, 80, true), (0, 64, false)];
+const LEVELS: [(i32, i32, bool); 4] = [(10, 510, true), (0, 128, true), (0, 80, true), (0, 64, false)];
 
 /// One level for all rooms. When a writer cannot keep up it goes down at once: a little less treble, or mono, is heard by
 /// few, gaps are heard by all. It goes up again after a quiet while, and that while gets longer each time it was too early.

@@ -130,6 +130,8 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
 | `AW_LOG_LANG` | ภาษาของระบบ | ภาษาของล็อก: `th`, `en`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = อ่านง่าย, `full` = แบบเทคนิค ดู [LOGGING.md](LOGGING.md) |
+| `AW_QUALITY` | 192 kbps (เครื่องเล็ก 144) | คุณภาพเสียงที่ส่งเข้า Discord: `eco` = 64, `high` = 256, `max` = 320 kbps ยิ่งสูงยิ่งใช้เน็ตมาก: 192 ใช้ราว 86 MB ต่อชั่วโมงต่อห้อง, 128 ใช้ 58 MB |
+| `AW_BITRATE` | ไม่ตั้ง | กำหนดบิตเรตเอง (bit/s) แทนค่าของ `AW_QUALITY` เช่น `128000` = เท่ารุ่นก่อน |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
 | `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
@@ -286,6 +288,8 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
 | `AW_LOG_LANG` | system language | Language of the log: `en`, `th`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = short lines for people, `full` = technical. See [LOGGING.md](LOGGING.md) |
+| `AW_QUALITY` | 192 kbit/s (144 on a small host) | Quality of the audio sent to Discord: `eco` = 64, `high` = 256, `max` = 320 kbit/s. More takes more traffic: 192 is about 86 MB per hour and room, 128 is 58 MB |
+| `AW_BITRATE` | unset | Bitrate in bit/s, instead of the one of `AW_QUALITY`. `128000` = as before |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
 | `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
@@ -429,6 +433,8 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `PORT` | `2333` (Docker: `10000`) | Puerto en el que escucha el servidor |
 | `AW_LOG_LANG` | idioma del sistema | Idioma del log: `es`, `en`, `th` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = líneas cortas para personas, `full` = técnico. Ver [LOGGING.md](LOGGING.md) |
+| `AW_QUALITY` | 192 kbit/s (144 en un servidor pequeño) | Calidad del audio enviado a Discord: `eco` = 64, `high` = 256, `max` = 320 kbit/s. Más calidad usa más tráfico: 192 son unos 86 MB por hora y sala, 128 son 58 MB |
+| `AW_BITRATE` | sin definir | Bitrate en bit/s, en lugar del de `AW_QUALITY`. `128000` = como antes |
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
 | `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins que se cargan (SoundCloud siempre activo) |

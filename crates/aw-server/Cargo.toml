@@ -14,7 +14,6 @@ futures-util.workspace = true
 tower = { version = "0.5", features = ["util"] }   # runs WebSocket requests through the REST router
 axum = { version = "0.7", features = ["ws"] }
 tracing-subscriber = "0.3"
-mimalloc = "0.1"
 base64 = "0.22"
 ureq = "2"        # plugins: HTTP (same version as aw-engine)
 argon2 = "0.5"    # password hash (Argon2id)
@@ -23,3 +22,7 @@ sha2 = "0.10"     # fast in-memory check after the first successful login (HMAC-
 hmac = "0.12"
 subtle = "2"      # constant-time compare
 libc.workspace = true   # antutu: lower priority for the room builder threads
+
+# with glibc its own allocator takes a quarter to a third less memory (see main.rs)
+[target.'cfg(not(all(target_os = "linux", target_env = "gnu")))'.dependencies]
+mimalloc = "0.1"

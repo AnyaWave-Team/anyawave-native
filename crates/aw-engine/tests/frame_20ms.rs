@@ -7,7 +7,7 @@ use common::*;
 fn every_packet_is_20_ms_by_default() {
     for k in ["AW_FRAME_MS", "AW_BITRATE", "AW_QUALITY", "AW_10MS_BOOST", "AW_BUFFER_MS"] { std::env::remove_var(k); }
     assert_eq!(aw_engine::framemode::frame_ms(), 20);
-    assert_eq!(cfg().bitrate, 128_000, "no boost in 20 ms mode");
+    assert_eq!(cfg().bitrate, 192_000, "no boost in 20 ms mode");
 
     let dir = std::env::temp_dir().join(format!("aw-frame20-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
