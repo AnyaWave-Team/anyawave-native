@@ -30,7 +30,7 @@ use symphonia::core::conv::ConvertibleSample;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions, ReadOnlySource};
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions, MediaSource, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
@@ -134,7 +134,11 @@ pub struct Opts {
     pub start_ms: i64,
     /// called once the real sample rate is known; set filters here (None = bit-perfect passthrough)
     pub configure: Option<Box<dyn Fn(&mut FilterChain) + Send>>,
+    /// Some: called with the (Content-Type, human label) before the first byte is written. Who is told takes an MP3 source as MP3
+    /// for `Tier::High`; without it that is always AAC, as `content_type` says.
+    pub told: Option<Told>,
 }
+pub type Told = Box<dyn FnOnce(&'static str, String) + Send>;
 
 #[derive(Debug, Clone)]
 pub struct Info {
@@ -256,58 +260,125 @@ fn begin((src, ext, part): Opened, opts: &Opts) -> Result<Started, String> {
     Ok(Started { reader, first, rate, ch, codec: track.codec_params.codec, from_ms, part })
 }
 
-/// one AAC-LC frame (every player knows that kind) in its ADTS header: (bytes with the header, samples per channel, sample rate, channels)
-fn adts_frame(h: &[u8; 7]) -> Option<(usize, u64, u32, usize)> {
+struct Frame { len: usize, samples: u64, rate: u32, channels: usize }
+
+/// one AAC-LC frame (every player knows that kind) from its ADTS header on
+fn adts_frame(h: &[u8]) -> Option<Frame> {
     const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
-    if h[0] != 0xFF || h[1] & 0xF6 != 0xF0 || h[2] >> 6 != 1 { return None; }
+    if h.len() < 7 || h[0] != 0xFF || h[1] & 0xF6 != 0xF0 || h[2] >> 6 != 1 { return None; }
     let len = (h[3] as usize & 3) << 11 | (h[4] as usize) << 3 | h[5] as usize >> 5;
-    let ch = (h[2] as usize & 1) << 2 | h[3] as usize >> 6;
-    (len > 7).then_some((len, 1024 * (h[6] as u64 % 4 + 1), *RATES.get(h[2] as usize >> 2 & 15)?, ch))
+    let channels = (h[2] as usize & 1) << 2 | h[3] as usize >> 6;
+    (len > 7).then_some(Frame { len, samples: 1024 * (h[6] as u64 % 4 + 1), rate: *RATES.get(h[2] as usize >> 2 & 15)?, channels })
 }
 
-/// AAC that is wanted as AAC goes out as it came: nothing is lost a second time, and it takes next to no CPU time (to make
-/// AAC of it again took 15 s for a song of 3:26). Err: this source must be encoded.
-fn as_it_is((mut src, ext, part): Opened, opts: &Opts, sink: &mut dyn Write) -> Result<Result<Info, Opened>, String> {
-    const PIECE: usize = 16 * 1024;
-    if ext.as_deref() != Some("aac") || part.speed != 1.0 { return Ok(Err((src, ext, part))); }
-    // up to 7 bytes, fewer at the end
-    fn fill(src: &mut dyn Read, h: &mut [u8]) -> Result<usize, String> {
-        let mut n = 0;
-        while n < h.len() {
-            match src.read(&mut h[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
+/// one MP3 frame from its header on
+fn mp3_frame(h: &[u8]) -> Option<Frame> {
+    const V1: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const V2: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    // layer III
+    if h.len() < 4 || h[0] != 0xFF || h[1] & 0xE6 != 0xE2 { return None; }
+    let (v1, half) = match h[1] >> 3 & 3 { 3 => (true, 0), 2 => (false, 1), 0 => (false, 2), _ => return None };
+    let kbps = *(if v1 { V1 } else { V2 }).get(h[2] as usize >> 4).filter(|&&k| k > 0)?;
+    let rate = [44_100u32, 48_000, 32_000].get(h[2] as usize >> 2 & 3)? >> half;
+    let len = (if v1 { 144_000 } else { 72_000 }) * kbps / rate as usize + (h[2] as usize >> 1 & 1);
+    Some(Frame { len, samples: if v1 { 1152 } else { 576 }, rate, channels: if h[3] >> 6 == 3 { 1 } else { 2 } })
+}
+
+/// Many MP3 files begin with a frame without sound that says how long the file is.
+fn tells_the_length(frame: &[u8]) -> bool {
+    [13, 21, 36].iter().any(|&i| frame.get(i..i + 4).is_some_and(|t| t == b"Xing" || t == b"Info" || t == b"VBRI"))
+}
+
+/// a source with a look at what comes next. `keep`: what was passed over may still be needed
+struct Ahead { src: Box<dyn MediaSource>, buf: Vec<u8>, at: usize, keep: bool }
+
+impl Ahead {
+    /// true if `n` more bytes are there; false: the source ends before
+    fn has(&mut self, n: usize) -> Result<bool, String> {
+        const READ: usize = 16 * 1024;
+        while self.buf.len() - self.at < n {
+            if self.at >= READ && !self.keep { self.buf.drain(..self.at); self.at = 0; }
+            let old = self.buf.len();
+            self.buf.resize(old + READ, 0);
+            let r = self.src.read(&mut self.buf[old..]);
+            self.buf.truncate(old + *r.as_ref().unwrap_or(&0));
+            match r {
+                Ok(0) => return Ok(false),
+                Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(format!("read: {e}")),
             }
         }
-        Ok(n)
+        Ok(true)
     }
-    let mut h = [0u8; 7];
-    let n = fill(&mut src, &mut h)?;
-    let Some((_, _, rate, channels)) = Some(&h).filter(|_| n == 7).and_then(adts_frame) else {
-        let whole = std::io::Cursor::new(h[..n].to_vec()).chain(src);
+    fn rest(&self) -> &[u8] { &self.buf[self.at..] }
+
+    /// the tag before the sound of an MP3 file (title, a picture)
+    fn skip_tag(&mut self) -> Result<(), String> {
+        while self.has(10)? && self.rest().starts_with(b"ID3") {
+            let h = self.rest();
+            let mut left = 10 + h[6..10].iter().fold(0usize, |n, b| n << 7 | (b & 127) as usize) + if h[5] & 16 != 0 { 10 } else { 0 };
+            while left > 0 && self.has(1)? { let n = left.min(self.rest().len()); self.at += n; left -= n; }
+        }
+        Ok(())
+    }
+
+    /// An MP3 frame, and another one like it (or nothing) after it: four bytes in the middle of something else can look like one.
+    fn mp3(&mut self) -> Result<Option<Frame>, String> {
+        let Some(f) = mp3_frame(self.rest()) else { return Ok(None) };
+        if !self.has(f.len + 4)? { return Ok(Some(f)); }
+        Ok(mp3_frame(&self.rest()[f.len..]).is_some_and(|n| n.rate == f.rate).then_some(f))
+    }
+}
+
+/// Sound that is wanted as it is goes out as it came: nothing is lost a second time, and it takes next to no CPU time (to
+/// make AAC of AAC again took 15 s for a song of 3:26). MP3 only for who is told what comes. Err: this source must be encoded.
+fn as_it_is((src, ext, part): Opened, opts: &mut Opts, sink: &mut dyn Write) -> Result<Result<Info, Opened>, String> {
+    const PIECE: usize = 16 * 1024;
+    /// this much of something else may come before the first MP3 frame
+    const SEARCH: usize = 64 * 1024;
+    let mp3 = ext.as_deref() == Some("mp3") && opts.told.is_some();
+    if !(mp3 || ext.as_deref() == Some("aac")) || part.speed != 1.0 { return Ok(Err((src, ext, part))); }
+    let head = if mp3 { 4 } else { 7 };
+    let mut a = Ahead { src, buf: Vec::new(), at: 0, keep: false };
+    let mut first = None;
+    if mp3 {
+        a.skip_tag()?;
+        a.keep = true;
+        let from = a.at;
+        while first.is_none() && a.at - from < SEARCH && a.has(head)? {
+            first = a.mp3()?;
+            if first.is_none() { a.at += 1; }
+        }
+        if first.is_none() { a.at = from; }
+        a.keep = false;
+    } else if a.has(head)? { first = adts_frame(a.rest()); }
+    let Some(Frame { rate, channels, .. }) = first else {
+        let whole = std::io::Cursor::new(a.buf.split_off(a.at)).chain(a.src);
         return Ok(Err((Box::new(ReadOnlySource::new(whole)), ext, part)));
     };
+    if let Some(tell) = opts.told.take() { if mp3 { tell("audio/mpeg", "MP3 as it came".into()) } else { tell("audio/aac", "AAC as it came".into()) } }
     let samples = |ms: u64| ms.saturating_mul(rate as u64) / 1000;
     let from = samples(opts.start_ms.max(0) as u64 + part.skip_ms);
     let until = from.saturating_add(samples(longest_ms(part, opts)));
     let (mut at, mut out, mut sent, mut last) = (0u64, Vec::with_capacity(PIECE + 8192), 0u64, Instant::now());
-    loop {
-        let Some((len, long, ..)) = adts_frame(&h) else {
-            // something else between two frames: on to the next one
-            h.copy_within(1.., 0);
-            if fill(&mut src, &mut h[6..])? == 0 { break; }
-            continue;
-        };
-        if at >= until { break; }
-        let start = out.len();
-        out.extend_from_slice(&h);
-        out.resize(start + len, 0);
+    let (mut lost, mut begun) = (false, false);
+    while a.has(head)? {
+        let f = if !mp3 { adts_frame(a.rest()) } else if lost { a.mp3()? } else { mp3_frame(a.rest()).filter(|f| f.rate == rate) };
+        // something else between two frames: on to the next one
+        let Some(f) = f else { a.at += 1; lost = true; continue };
+        lost = false;
         // a frame that was cut off is of no use
-        if fill(&mut src, &mut out[start + 7..])? < len - 7 { out.truncate(start); break; }
-        if at + long <= from { out.truncate(start); }
-        at += long;
+        if at >= until || !a.has(f.len)? { break; }
+        let frame = &a.rest()[..f.len];
+        if mp3 && !begun && tells_the_length(frame) {
+            if from == 0 && part.len_ms.is_none() { out.extend_from_slice(frame); }
+        } else {
+            if at + f.samples > from { out.extend_from_slice(frame); }
+            at += f.samples;
+        }
+        begun = true;
+        a.at += f.len;
         // a radio station sends no faster than it plays
         if out.len() >= PIECE || !out.is_empty() && last.elapsed().as_millis() >= 200 {
             if sink.write_all(&out).is_err() { out.clear(); break; }
@@ -315,7 +386,6 @@ fn as_it_is((mut src, ext, part): Opened, opts: &Opts, sink: &mut dyn Write) -> 
             out.clear();
             last = Instant::now();
         }
-        if fill(&mut src, &mut h)? < 7 { break; }
     }
     if sink.write_all(&out).is_ok() { sent += out.len() as u64; }
     Ok(Ok(Info { in_rate: rate, out_rate: rate, channels, bytes_out: sent, filtered: false, mqa: None }))
@@ -329,24 +399,26 @@ fn longest_ms(part: Part, opts: &Opts) -> u64 {
 
 /// Blocking. Decodes `url` at its native rate, optionally filters, encodes with ffmpeg, writes the encoded bytes to `sink`.
 /// Returns when the source ends or the sink fails (client disconnected).
-pub fn stream(url: &str, opts: Opts, mut sink: Box<dyn Write + Send>) -> Result<Info, String> {
+pub fn stream(url: &str, mut opts: Opts, mut sink: Box<dyn Write + Send>) -> Result<Info, String> {
     if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
     // the original takes a second or two and more traffic: not for the tier that is there to save traffic
     let started = if opts.tier == Tier::Efficient { begin(open_track(url)?, &opts)? } else {
-        let (original, real) = open_original(url, opts.start_ms <= 0)?;
+        // to make AAC of an original is work, and who takes MP3 can do without
+        let (original, real) = open_original(url, opts.start_ms <= 0 && !(opts.tier == Tier::High && opts.told.is_some()))?;
         match original.and_then(|o| begin(o, &opts).ok()) {
             Some(s) => s,
             None => {
                 let mut found = open_found(url, &real)?;
                 let untouched = || { let mut c = FilterChain::new(48_000); if let Some(cfg) = &opts.configure { cfg(&mut c); } c.is_identity() };
                 if opts.tier == Tier::High && untouched() {
-                    found = match as_it_is(found, &opts, &mut sink)? { Ok(info) => return Ok(info), Err(f) => f };
+                    found = match as_it_is(found, &mut opts, &mut sink)? { Ok(info) => return Ok(info), Err(f) => f };
                 }
                 begin(found, &opts)?
             }
         }
     };
     let Started { mut reader, first, rate, ch, codec, from_ms, part } = started;
+    if let Some(tell) = opts.told.take() { let (kind, label) = content_type(opts.tier, opts.fmt); tell(kind, label); }
     let mut chain = FilterChain::new(rate);
     if let Some(cfg) = &opts.configure { cfg(&mut chain); }
     let filtered = !chain.is_identity();
@@ -480,7 +552,8 @@ pub fn describe() -> Value {
       "ffmpeg": c.ffmpeg, "ffmpegVersion": c.version,
       "tiers": [
         {"id":"efficient","appleName":"High Efficiency (HE-AAC)","output": l(Tier::Efficient, Fmt::Auto),"container":"ADTS (audio/aac)"},
-        {"id":"high","appleName":"High Quality (AAC 256 kbps)","output": l(Tier::High, Fmt::Auto),"container":"ADTS (audio/aac)"},
+        {"id":"high","appleName":"High Quality (AAC 256 kbps)","output": l(Tier::High, Fmt::Auto),
+         "container": if crate::cpushare::light() { "ADTS (audio/aac), or MP3 (audio/mpeg) when the source is MP3: see Content-Type" } else { "ADTS (audio/aac)" }},
         {"id":"lossless","appleName":"Lossless (ALAC up to 24-bit/48 kHz)","output": l(Tier::Lossless, Fmt::Auto),"formats":["flac","alac","wav"],"bitPerfect":"yes when no filter is active and the source is lossless"},
         {"id":"hires","appleName":"Hi-Res Lossless (ALAC up to 24-bit/192 kHz)","output": l(Tier::HiRes, Fmt::Auto),"formats":["flac","alac","wav"],"bitPerfect":"yes when no filter is active and the source is lossless"},
         {"id":"studio","appleName":null,"output": l(Tier::Studio, Fmt::Auto),"formats":["wav","flac","alac"],"bitPerfect":"yes when no filter is active and the source is lossless (flac and alac: up to 24-bit)"}
@@ -528,7 +601,7 @@ mod tests {
             let _ = s.write_all(&file);
         });
         let out = Kept::default();
-        let i = stream(&format!("http://127.0.0.1:{port}/a.wav"), Opts { tier, fmt, start_ms: 0, configure: None }, Box::new(out.clone())).unwrap();
+        let i = stream(&format!("http://127.0.0.1:{port}/a.wav"), Opts { tier, fmt, start_ms: 0, configure: None, told: None }, Box::new(out.clone())).unwrap();
         let v = out.0.lock().unwrap().clone();
         (i, v)
     }
@@ -592,7 +665,7 @@ mod tests {
                 };
             });
             let out = Kept::default();
-            let i = stream(&format!("http://127.0.0.1:{port}/made.wav"), Opts { tier, fmt: Fmt::Wav, start_ms, configure: None }, Box::new(out.clone())).unwrap();
+            let i = stream(&format!("http://127.0.0.1:{port}/made.wav"), Opts { tier, fmt: Fmt::Wav, start_ms, told: None, configure: None }, Box::new(out.clone())).unwrap();
             assert_eq!(i.in_rate, rate, "{why}");
             if rate == 96_000 { assert!(parts(&out.0.lock().unwrap()).3 == &data[..]); }
         }
@@ -602,7 +675,7 @@ mod tests {
     fn aac_is_not_made_into_aac_again() {
         if !capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
         let aac = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=440:r=44100:d=3", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts", "-"]).output().unwrap().stdout;
-        let frames = |b: &[u8]| { let (mut i, mut v) = (0, Vec::new()); while i + 7 <= b.len() { let n = adts_frame(b[i..i + 7].try_into().unwrap()).unwrap().0; v.push(b[i..i + n].to_vec()); i += n; } v };
+        let frames = |b: &[u8]| { let (mut i, mut v) = (0, Vec::new()); while i + 7 <= b.len() { let n = adts_frame(&b[i..]).unwrap().len; v.push(b[i..i + n].to_vec()); i += n; } v };
         let all = frames(&aac);
         let play = |file: Vec<u8>, mark: &str, tier, start_ms, configure: Option<Box<dyn Fn(&mut FilterChain) + Send>>| {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -612,7 +685,7 @@ mod tests {
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).as_bytes()).and_then(|_| s.write_all(&file));
             });
             let out = Kept::default();
-            let i = stream(&format!("http://127.0.0.1:{port}/a.aac{mark}"), Opts { tier, fmt: Fmt::Auto, start_ms, configure }, Box::new(out.clone())).unwrap();
+            let i = stream(&format!("http://127.0.0.1:{port}/a.aac{mark}"), Opts { tier, fmt: Fmt::Auto, start_ms, configure, told: None }, Box::new(out.clone())).unwrap();
             let v = out.0.lock().unwrap().clone();
             assert_eq!(i.bytes_out, v.len() as u64);
             (i, v)
@@ -631,6 +704,54 @@ mod tests {
         assert!(play(aac.clone(), "", Tier::Efficient, 0, None).1 != aac);
         let (i, louder) = play(aac.clone(), "", Tier::High, 0, Some(Box::new(|c: &mut FilterChain| { c.set("gain.volume", 0.5); c.commit(); })));
         assert!(i.filtered && louder != aac);
+    }
+
+    #[test]
+    fn who_is_told_gets_mp3_as_it_came() {
+        if !capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
+        // only a file gets the frame that tells the length
+        let f = std::env::temp_dir().join(format!("aw-hifi-{}.mp3", std::process::id()));
+        let _ = Command::new("ffmpeg").args(["-nostdin", "-y", "-v", "quiet", "-f", "lavfi", "-i", "sine=440:r=44100:d=3", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "0"]).arg(&f).status();
+        let made = std::fs::read(&f).unwrap_or_default();
+        let _ = std::fs::remove_file(&f);
+        if made.is_empty() { eprintln!("this ffmpeg makes no MP3: not tested"); return; }
+        let frames = |b: &[u8]| { let (mut i, mut v) = (0, Vec::new()); while i + 4 <= b.len() { let n = mp3_frame(&b[i..]).unwrap().len; v.push(b[i..i + n].to_vec()); i += n; } v };
+        let all = frames(&made);
+        assert!(tells_the_length(&all[0]) && !tells_the_length(&all[1]) && all.len() > 110);
+        let play = |file: Vec<u8>, name: &str, start_ms, told: bool, quiet: bool| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).as_bytes()).and_then(|_| s.write_all(&file));
+            });
+            let (out, kind) = (Kept::default(), Arc::new(Mutex::new("")));
+            let k = kind.clone();
+            let opts = Opts { tier: Tier::High, fmt: Fmt::Auto, start_ms, told: told.then(|| Box::new(move |c, _| *k.lock().unwrap() = c) as Told),
+                              configure: quiet.then(|| Box::new(|c: &mut FilterChain| { c.set("gain.volume", 0.5); c.commit(); }) as Box<dyn Fn(&mut FilterChain) + Send>) };
+            stream(&format!("http://127.0.0.1:{port}/{name}"), opts, Box::new(out.clone())).unwrap();
+            let v = out.0.lock().unwrap().clone();
+            let kind = *kind.lock().unwrap();
+            (kind, v)
+        };
+        assert!(play(made.clone(), "a.mp3", 0, true, false) == ("audio/mpeg", made.clone()));
+        // a tag with a picture in which there is something like a frame, and rubbish and a cut end
+        let picture = [&all[5][..60], &[0xFF; 300_000]].concat();
+        let n = picture.len();
+        let mut odd = [b"ID3\x04\0\0", &[(n >> 21) as u8 & 127, (n >> 14) as u8 & 127, (n >> 7) as u8 & 127, n as u8 & 127][..], &picture, b"\0\0"].concat();
+        odd.extend(all[..50].concat()); odd.extend(&all[7][4..44]); odd.extend(all[50..].concat()); odd.truncate(odd.len() - 5);
+        assert!(frames(&play(odd, "a.mp3", 0, true, false).1) == all[..all.len() - 1]);
+        // entered at 1 s, and 1 s of a longer file: the frame about the whole file would be wrong
+        assert!(frames(&play(made.clone(), "a.mp3", 1000, true, false).1) == all[39..]);
+        assert!(frames(&play(made.clone(), "a.mp3#aw-skip=1000+1000", 0, true, false).1) == all[39..78]);
+        // these are encoded, and that is what is said
+        let aac = |b: &[u8]| adts_frame(b).is_some();
+        let (kind, b) = play(made.clone(), "a.mp3", 0, false, false);
+        assert!(kind.is_empty() && aac(&b), "nobody was told: AAC, as always");
+        let (kind, b) = play(made.clone(), "a.mp3", 0, true, true);
+        assert!(kind == "audio/aac" && aac(&b), "with a filter");
+        let (kind, b) = play(wav(44_100, 1, 2, |x| (x as i16 / 4).to_le_bytes().to_vec()).0, "a.mp3", 0, true, false);
+        assert!(kind == "audio/aac" && aac(&b), "it only said it was MP3");
     }
 
     #[test]

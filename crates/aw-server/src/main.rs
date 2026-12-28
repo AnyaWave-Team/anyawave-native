@@ -1115,7 +1115,7 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
 
     let ffmpeg_ok = tokio::task::spawn_blocking(|| hifi::capabilities().ffmpeg).await.unwrap_or(false);
     if !ffmpeg_ok { return (StatusCode::SERVICE_UNAVAILABLE, "ffmpeg is not installed on this server").into_response(); }
-    let (ct, label) = hifi::content_type(tier, fmt);
+    let (mut ct, mut label) = hifi::content_type(tier, fmt);
 
     // Each stream = 1 decoder thread + 1 ffmpeg process. Cap them so a few listeners cannot starve the Discord audio shards.
     // The slot is held until the encode finishes (including when the client disconnects, which ends the write loop).
@@ -1132,18 +1132,24 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     let tx2 = tx.clone();
+    // The light mode sends MP3 as it is too. So it has to see the source before it can say what comes
+    let (told, kind) = if aw_engine::cpushare::light() && tier == Tier::High {
+        let (t, k) = tokio::sync::oneshot::channel();
+        (Some(Box::new(move |c, l| { let _ = t.send((c, l)); }) as hifi::Told), Some(k))
+    } else { (None, None) };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;   // dropped when this closure ends
         let configure: Option<Box<dyn Fn(&mut FilterChain) + Send>> = filters.map(|f| {
             Box::new(move |c: &mut FilterChain| filters::apply(c, &f, 100)) as Box<dyn Fn(&mut FilterChain) + Send>
         });
-        let opts = Opts { tier, fmt, start_ms, configure };
+        let opts = Opts { tier, fmt, start_ms, configure, told };
         match hifi::stream(&url, opts, Box::new(ChanWriter(tx2.clone()))) {
             Ok(i) => tracing::info!(icon = "🎧", easy = %say!(en: "Hi-fi stream finished ({size})", th: "ส่งเสียง Hi-fi จบแล้ว ({size})", es: "Transmisión hi-fi terminada ({size})", size = aw_engine::vlog::bytes(i.bytes_out as u64)), "hifi done: {}->{} Hz, {} ch, {} bytes, filtered={}", i.in_rate, i.out_rate, i.channels, i.bytes_out, i.filtered),
             Err(e) => { tracing::warn!(icon = "❌", easy = %say!(en: "Hi-fi stream failed: {why}", th: "ส่งเสียง Hi-fi ไม่สำเร็จ: {why}", es: "Falló la transmisión hi-fi: {why}", why = say::why(&e.to_string())), "hifi failed: {e}"); let _ = tx2.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))); }
         }
     });
     drop(tx);
+    if let Some(k) = kind { if let Ok(k) = k.await { (ct, label) = k; } }
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }));
     Response::builder()
         .status(StatusCode::OK)

@@ -28,7 +28,7 @@ Every 4xx / 5xx answer (except answers passed through from remote plugins):
 | `GET /v4/filters` **extra** | every filter the server understands |
 | `GET /v4/routeplanner/status`, `POST /v4/routeplanner/free/...` | there is no route planner |
 | `/v4/plugins/{name}/...` | forwarded to a remote plugin |
-| `GET /hifi/tiers`, `GET /hifi/stream?url=&tier=&format=&t=&filters=` **extra** | audio over HTTP (needs ffmpeg). `tier`: `efficient`, `high`, `lossless` (default), `hires`, `studio` (all bits of the source, up to 768 kHz). With `high`, a source that is AAC already (most of SoundCloud) is sent as it is, without `filters`. A song from the Internet Archive plays from its FLAC or WAV original if there is one that comes fast enough (not with `efficient`, not with `t`) |
+| `GET /hifi/tiers`, `GET /hifi/stream?url=&tier=&format=&t=&filters=` **extra** | audio over HTTP (needs ffmpeg). `tier`: `efficient`, `high`, `lossless` (default), `hires`, `studio` (all bits of the source, up to 768 kHz). With `high`, a source that is AAC already (most of SoundCloud) is sent as it is, without `filters`; with `AW_LIGHT=on` so is MP3, then `Content-Type` is `audio/mpeg`. A song from the Internet Archive plays from its FLAC or WAV original if there is one that comes fast enough (not with `efficient`, not with `t`) |
 
 ## Player update (`PATCH .../players/{guildId}`)
 `track {encoded | identifier, userData}`, `position`, `endTime`, `volume` (0 to 1000), `paused`, `filters`,
