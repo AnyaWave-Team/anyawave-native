@@ -59,7 +59,7 @@ const HURRIED_BITRATE: i64 = 128_000;
 ///   AW_CROSSFADE_MS    default crossfade length for new players, 0 = off (default 0). Max 12000.
 ///   AW_CROSSFADE_MODE  smart (default) | fixed   (fixed = plain equal-power fade, no silence/loudness logic)
 ///   AW_XF_HANDBACK     1 (default) = go back to Opus passthrough after a fade, 0 = keep re-encoding that track
-pub struct Config { pub bitrate: i32, pub hurried_bitrate: i32, pub complexity: i32, pub unconstrained_vbr: bool, pub target_ahead: usize, pub burst: usize, pub adaptive: bool }
+pub struct Config { pub bitrate: i32, pub hurried_bitrate: i32, pub complexity: i32, pub target_ahead: usize, pub burst: usize, pub adaptive: bool }
 fn env_i(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 pub fn cfg() -> &'static Config {
     static C: OnceLock<Config> = OnceLock::new();
@@ -68,13 +68,15 @@ pub fn cfg() -> &'static Config {
       // Bits are cheap and complexity is dear. Noise above what the ear masks, and time of the encoder, 6 songs:
       //   128 kbit/s, complexity 4: 17.9 % of the bands, 0.66 % of a core     192 kbit/s, complexity 1: 3.8 %, 0.62 %
       //   192 kbit/s, complexity 9:  3.7 %,              1.42 %               256 kbit/s, complexity 5: 1.2 %, 0.94 %
-      let (br, cx, unc) = match std::env::var("AW_QUALITY").unwrap_or_default().as_str() {
-          "eco" => (64_000, 1, false),
-          "high" => (256_000, 5, false),
-          "max" => (320_000, 10, true),
+      //   320 kbit/s, complexity 1:  0.8 %,              0.64 %               510 kbit/s, complexity 1: 0.04 %, 0.81 %
+      let (br, cx) = match std::env::var("AW_QUALITY").unwrap_or_default().as_str() {
+          "eco" => (64_000, 1),
+          "high" => (320_000, 1),
+          // all that Opus can: 1275 bytes in 20 ms. There is nothing left for a higher complexity to improve
+          "max" => (510_000, 1),
           // a small host: three packets of this size still fit into one datagram (AW_PACKET_MS=60)
-          _ if cpushare::small() => (144_000, 1, false),
-          _ => (192_000, 1, false),
+          _ if cpushare::small() => (144_000, 1),
+          _ => (192_000, 1),
       };
       let fm = framemode::settings();
       let boosted = |b: i64| b * (100 + framemode::boost_pct() as i64) / 100;   // short frames: pay back the extra side info
@@ -87,7 +89,6 @@ pub fn cfg() -> &'static Config {
         bitrate: bitrate.clamp(6_000, 510_000) as i32,
         hurried_bitrate: hurried.clamp(6_000, 510_000) as i32,
         complexity: env_i("AW_COMPLEXITY", cx).clamp(0, 10) as i32,
-        unconstrained_vbr: unc,
         target_ahead: ta,
         burst: (160 / fm.frame_ms as usize).min(ta / 3),   // refill when ~160 ms have drained
         adaptive: env_i("AW_ADAPTIVE", 1) != 0,
@@ -104,7 +105,6 @@ const OPUS_SET_COMPLEXITY: i32 = 4010;
 const OPUS_SET_SIGNAL: i32 = 4024;
 const OPUS_SET_MAX_BANDWIDTH: i32 = 4004;
 const OPUS_SET_PREDICTION_DISABLED: i32 = 4046;
-const OPUS_SET_VBR_CONSTRAINT: i32 = 4020;
 const OPUS_SET_LSB_DEPTH: i32 = 4036;
 const OPUS_BANDWIDTH_FULLBAND: i32 = 1105;
 const OPUS_SIGNAL_MUSIC: i32 = 3002;
@@ -289,7 +289,6 @@ impl OpusEnc {
             opus::opus_encoder_ctl(p, OPUS_SET_COMPLEXITY, cfg().complexity);
             opus::opus_encoder_ctl(p, OPUS_SET_MAX_BANDWIDTH, OPUS_BANDWIDTH_FULLBAND); // keep everything up to 20 kHz
             opus::opus_encoder_ctl(p, OPUS_SET_LSB_DEPTH, 24i32);                       // our input is float, treat as 24-bit
-            if cfg().unconstrained_vbr { opus::opus_encoder_ctl(p, OPUS_SET_VBR_CONSTRAINT, 0i32); }
             opus::opus_encoder_ctl(p, OPUS_SET_SIGNAL, OPUS_SIGNAL_MUSIC);
         }
         Ok(Self { e: p, stereo, complexity: cfg().complexity, bitrate: cfg().bitrate })

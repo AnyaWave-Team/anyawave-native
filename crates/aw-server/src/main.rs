@@ -1094,11 +1094,11 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
     if !key_ok(&app, &h, &q) { return bad_key().into_response(); }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, "missing &url=").into_response() };
     let tier = match q.get("tier").map(|s| s.as_str()).unwrap_or("lossless") {
-        "efficient" => Tier::Efficient, "high" => Tier::High, "lossless" => Tier::Lossless, "hires" => Tier::HiRes,
-        _ => return (StatusCode::BAD_REQUEST, "tier must be efficient|high|lossless|hires").into_response(),
+        "efficient" => Tier::Efficient, "high" => Tier::High, "lossless" => Tier::Lossless, "hires" => Tier::HiRes, "studio" => Tier::Studio,
+        _ => return (StatusCode::BAD_REQUEST, "tier must be efficient|high|lossless|hires|studio").into_response(),
     };
-    let fmt = match q.get("format").map(|s| s.as_str()).unwrap_or("flac") {
-        "alac" => Fmt::Alac, "wav" => Fmt::Wav, _ => Fmt::Flac,
+    let fmt = match q.get("format").map(|s| s.as_str()) {
+        Some("alac") => Fmt::Alac, Some("wav") => Fmt::Wav, None if tier == Tier::Studio => Fmt::Wav, _ => Fmt::Flac,
     };
     let start_ms = q.get("t").and_then(|s| s.parse::<f64>().ok()).map(|s| (s * 1000.0) as i64).unwrap_or(0);
     let filters: Option<Value> = q.get("filters").and_then(|s| serde_json::from_str(s).ok());

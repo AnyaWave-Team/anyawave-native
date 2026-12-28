@@ -116,7 +116,7 @@ impl Reference {
 
 fn cand(title: &serde_json::Value, author: &serde_json::Value, duration_ms: u64, url: &serde_json::Value) -> Option<Cand> {
     let url = url.as_str().filter(|u| u.starts_with("https://"))?.to_string();
-    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0 })
+    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0, low: false })
 }
 
 /// iTunes only finds a song in the shops that sell it
@@ -284,6 +284,8 @@ pub struct Found {
     pub clear: bool,
     /// the uploader had changed its speed: one that is as it was recorded is better
     pub respeeded: bool,
+    /// see `Cand::low`
+    pub low: bool,
 }
 
 /// lower is better: closeness first, then balance, then a length like the wanted one
@@ -337,7 +339,7 @@ fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) 
     let copy = true_copy(&m);
     if !copy && !(m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB) { return Ok(None); }
     // an upload at the right speed is better
-    Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true }))
+    Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true, low: c.low }))
 }
 
 /// Listens to one upload. Ok(None): it is not the song.
@@ -357,7 +359,7 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off) })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
     if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(None); }
-    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false });
+    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: c.low });
     let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, seekable) } else { None };
     Ok(match lead {
         // an album in one piece, the song in a loop, the end of a music video
@@ -411,7 +413,7 @@ mod tests {
 
     #[test]
     fn the_first_place_to_listen_is_known_when_the_size_is() {
-        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes };
+        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes, low: false };
         let (sc, au, ia) = ("https://soundcloud.com/a/b", format!("{AUDIUS_API}/tracks/x/stream"), format!("{}x/y.mp3", archive::FILES));
         let n = near(&c(&ia, 200_000, 4_000_000), true, 1_000).unwrap();
         assert_eq!((n.from_s, n.byte, n.size), (36.0, 720_000, 4_000_000));

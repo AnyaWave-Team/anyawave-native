@@ -219,6 +219,8 @@ pub struct ScTrack {
     pub permalink: String,
     pub artwork: Option<String>,
     pub preview_only: bool,
+    /// only 96 kbit/s, most uploads have 160
+    pub low: bool,
     /// where its stream address is asked for, when a search brought it
     door: Option<Door>,
 }
@@ -262,6 +264,7 @@ fn parse_track(v: &Value) -> Option<ScTrack> {
         permalink: v["permalink_url"].as_str()?.to_string(),
         artwork: v["artwork_url"].as_str().map(|s| s.replace("-large.", "-t500x500.")),
         preview_only: v["policy"] == "SNIP",
+        low: is_low(v),
         door: door_of(v),
     })
 }
@@ -369,6 +372,10 @@ fn choose(v: &Value) -> Result<(Value, Kind), String> {
         return Err(format!("soundcloud: this track only has DRM-encrypted streams (not playable) (available: {})", avail.join(", ")));
     }
     Err(format!("soundcloud: no playable stream, only MP3 and AAC-over-HLS are supported (available: {})", avail.join(", ")))
+}
+
+fn is_low(v: &Value) -> bool {
+    choose(v).is_ok_and(|(t, kind)| kind == Kind::HlsAac && !t["preset"].as_str().unwrap_or("").contains("160"))
 }
 
 /// Resolve a permalink to a playable media URL (done on the producer thread right before playback).

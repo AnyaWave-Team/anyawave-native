@@ -5,9 +5,11 @@
 //!   high        High Quality (AAC 256 kbps)       AAC-LC 256 kbps (ADTS)
 //!   lossless    Lossless (ALAC, up to 24/48)      FLAC (default) | ALAC (fMP4) | WAV, 24-bit, rate = min(source, 48 kHz)
 //!   hires       Hi-Res Lossless (up to 24/192)    same, rate = min(source, 192 kHz)
+//!   studio      -                                 WAV (default) with all bits of the source: 32-bit integer or 32/64-bit float,
+//!                                                 FLAC | ALAC with 24-bit; rate = min(source, 768 kHz)
 //!
 //! The decoder keeps the SOURCE sample rate / bit depth (no forced 48 kHz). With no filter active the samples are
-//! passed untouched (f32 holds every 24-bit integer exactly), so lossless tiers are bit-perfect w.r.t. the source.
+//! passed untouched (f32 holds every 24-bit integer exactly, for `studio` f64 every 32-bit one), so lossless tiers are bit-perfect w.r.t. the source.
 //! Encoding is done by an ffmpeg subprocess fed with raw f32le on stdin.
 //!
 //! MQA: sources are checked for the MQA sync word (see `mqa.rs`). Detection only - an MQA file is passed through as
@@ -16,11 +18,14 @@ use crate::dsp::FilterChain;
 use crate::mqa;
 use crate::sources::{open_track, open_url};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{CodecType, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE};
+use symphonia::core::conv::ConvertibleSample;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -30,7 +35,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tier { Efficient, High, Lossless, HiRes }
+pub enum Tier { Efficient, High, Lossless, HiRes, Studio }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fmt { Auto, Flac, Alac, Wav }
 
@@ -58,9 +63,10 @@ pub fn content_type(tier: Tier, fmt: Fmt) -> (&'static str, String) {
     match tier {
         Tier::Efficient => ("audio/aac", if c.fdk_aac { "HE-AAC 64 kbps".to_string() } else { "AAC-LC 96 kbps (HE-AAC encoder not available on this server)".to_string() }),
         Tier::High => ("audio/aac", "AAC-LC 256 kbps".to_string()),
-        Tier::Lossless | Tier::HiRes => {
-            let cap = if tier == Tier::Lossless { "24-bit up to 48 kHz" } else { "24-bit up to 192 kHz" };
+        Tier::Lossless | Tier::HiRes | Tier::Studio => {
+            let cap = match tier { Tier::Lossless => "24-bit up to 48 kHz", Tier::HiRes => "24-bit up to 192 kHz", _ => "24-bit up to 768 kHz" };
             match fmt {
+                Fmt::Auto | Fmt::Wav if tier == Tier::Studio => ("audio/wav", "PCM 32-bit (64-bit float when the source has it) up to 768 kHz".to_string()),
                 Fmt::Alac => ("audio/mp4", format!("ALAC {cap}")),
                 Fmt::Wav => ("audio/wav", format!("PCM {cap}")),
                 _ => ("audio/flac", format!("FLAC {cap}")),
@@ -73,7 +79,8 @@ struct Plan { args: Vec<String>, out_rate: u32 }
 
 fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
 
-fn plan(tier: Tier, fmt: Fmt, in_rate: u32) -> Result<Plan, String> {
+/// `codec`: of the source
+fn plan(tier: Tier, fmt: Fmt, in_rate: u32, codec: CodecType) -> Result<Plan, String> {
     let c = capabilities();
     match tier {
         Tier::Efficient | Tier::High => {
@@ -88,11 +95,19 @@ fn plan(tier: Tier, fmt: Fmt, in_rate: u32) -> Result<Plan, String> {
             a.extend(s(&["-ar", &out.to_string(), "-f", "adts"]));
             Ok(Plan { args: a, out_rate: out })
         }
-        Tier::Lossless | Tier::HiRes => {
-            let cap = if tier == Tier::Lossless { 48000 } else { 192000 };
+        Tier::Lossless | Tier::HiRes | Tier::Studio => {
+            let cap = match tier { Tier::Lossless => 48_000, Tier::HiRes => 192_000, _ => 768_000 };
             let out = in_rate.min(cap);
             let o = out.to_string();
             let a = match fmt {
+                Fmt::Auto | Fmt::Wav if tier == Tier::Studio => {
+                    let pcm = match codec {
+                        CODEC_TYPE_PCM_F64LE | CODEC_TYPE_PCM_F64BE => "pcm_f64le",
+                        CODEC_TYPE_PCM_F32LE | CODEC_TYPE_PCM_F32BE => "pcm_f32le",
+                        _ => "pcm_s32le",
+                    };
+                    s(&["-c:a", pcm, "-ar", &o, "-f", "wav"])
+                }
                 Fmt::Wav => s(&["-c:a", "pcm_s24le", "-ar", &o, "-f", "wav"]),
                 Fmt::Alac => {
                     if !c.alac { return Err("this server's ffmpeg has no ALAC encoder".into()); }
@@ -127,9 +142,26 @@ pub struct Info {
     pub mqa: Option<mqa::Report>,
 }
 
-type Block = (Vec<f32>, u32, usize);
+type Block<S> = (Vec<S>, u32, usize);
 
-pub(crate) fn next_block(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn Decoder>, track_id: u32, sbuf: &mut Option<SampleBuffer<f32>>) -> Result<Option<Block>, String> {
+/// Decoded samples: f64 for `Tier::Studio`, which keeps more than 24 bits
+enum Wave { Usual(Vec<f32>), Wide(Vec<f64>) }
+
+impl Wave {
+    fn len(&self) -> usize { match self { Wave::Usual(v) => v.len(), Wave::Wide(v) => v.len() } }
+    fn f32(&self) -> Cow<'_, [f32]> { match self { Wave::Usual(v) => Cow::Borrowed(v), Wave::Wide(v) => Cow::Owned(v.iter().map(|x| *x as f32).collect()) } }
+}
+
+struct Reader { format: Box<dyn FormatReader>, dec: Box<dyn Decoder>, track_id: u32, usual: Option<SampleBuffer<f32>>, wide: Option<SampleBuffer<f64>>, is_wide: bool }
+
+impl Reader {
+    fn next(&mut self) -> Result<Option<(Wave, u32, usize)>, String> {
+        Ok(if self.is_wide { next_block(&mut self.format, &mut self.dec, self.track_id, &mut self.wide)?.map(|(v, r, c)| (Wave::Wide(v), r, c)) }
+           else { next_block(&mut self.format, &mut self.dec, self.track_id, &mut self.usual)?.map(|(v, r, c)| (Wave::Usual(v), r, c)) })
+    }
+}
+
+pub(crate) fn next_block<S: ConvertibleSample>(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn Decoder>, track_id: u32, sbuf: &mut Option<SampleBuffer<S>>) -> Result<Option<Block<S>>, String> {
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -144,7 +176,7 @@ pub(crate) fn next_block(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn D
                 let ch = spec.channels.count();
                 let need = decoded.frames() * ch;
                 if sbuf.as_ref().map(|b| b.capacity() < need).unwrap_or(true) {
-                    *sbuf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                    *sbuf = Some(SampleBuffer::<S>::new(decoded.capacity() as u64, spec));
                 }
                 let sb = sbuf.as_mut().unwrap();
                 sb.copy_interleaved_ref(decoded);
@@ -156,7 +188,7 @@ pub(crate) fn next_block(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn D
     }
 }
 
-fn to_stereo(inter: &[f32], ch: usize, out: &mut Vec<f32>) {
+fn to_stereo<S: Copy>(inter: &[S], ch: usize, out: &mut Vec<S>) {
     match ch {
         0 => {}
         1 => for &x in inter { out.push(x); out.push(x); },
@@ -165,13 +197,16 @@ fn to_stereo(inter: &[f32], ch: usize, out: &mut Vec<f32>) {
     }
 }
 
+/// the first two channels; mono stays mono
+fn two_channels<S: Copy>(samples: &[S], ch: usize) -> Vec<S> {
+    if ch <= 2 { return samples.to_vec(); }
+    let mut v = Vec::with_capacity(samples.len() / ch * 2);
+    to_stereo(samples, ch, &mut v);
+    v
+}
+
 fn process_block(samples: &[f32], ch: usize, filtered: bool, chain: &mut FilterChain, tmp: &mut Vec<f32>) -> Vec<f32> {
-    if !filtered {
-        if ch <= 2 { return samples.to_vec(); }
-        let mut v = Vec::with_capacity(samples.len() / ch * 2);
-        to_stereo(samples, ch, &mut v);
-        return v;
-    }
+    if !filtered { return two_channels(samples, ch); }
     let mut st = Vec::with_capacity(samples.len() + 8);
     to_stereo(samples, ch, &mut st);
     tmp.clear();
@@ -203,23 +238,23 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     }
 
     // decode one block first: gives the real sample rate / channel count before ffmpeg is configured
-    let mut sbuf: Option<SampleBuffer<f32>> = None;
-    let (first, rate, ch) = next_block(&mut format, &mut dec, track_id, &mut sbuf)?.ok_or("empty audio")?;
+    let mut reader = Reader { format, dec, track_id, usual: None, wide: None, is_wide: opts.tier == Tier::Studio };
+    let (first, rate, ch) = reader.next()?.ok_or("empty audio")?;
     let mut chain = FilterChain::new(rate);
     if let Some(cfg) = &opts.configure { cfg(&mut chain); }
     let filtered = !chain.is_identity();
     let ch_out = if filtered { 2 } else { ch.clamp(1, 2) };
-    let plan = plan(opts.tier, opts.fmt, rate)?;
+    let plan = plan(opts.tier, opts.fmt, rate, track.codec_params.codec)?;
 
     // MQA sync-word scan on the RAW decoded samples (before any filter). Only meaningful for stereo sources.
     // Skipped when seeking (the sync word is near the start of the file). Finishes as soon as it has an answer.
     let mut det = (ch == 2 && from_ms == 0).then(mqa::Detector::new);
     let mut mqa_report: Option<mqa::Report> = None;
     if let Some(d) = det.as_mut() {
-        if d.push(&first, ch) { mqa_report = det.take().map(|d| d.finish()); }
+        if d.push(&first.f32(), ch) { mqa_report = det.take().map(|d| d.finish()); }
     }
 
-    let mut args = s(&["-hide_banner", "-loglevel", "error", "-f", "f32le"]);
+    let mut args = s(&["-hide_banner", "-loglevel", "error", "-f", if reader.is_wide && !filtered { "f64le" } else { "f32le" }]);
     // an upload at another speed is put right by reading it at another rate
     args.extend(s(&["-ar", &((rate as f64 * part.speed).round() as u32).to_string(), "-ac", &ch_out.to_string(), "-i", "pipe:0"]));
     args.extend(plan.args.iter().cloned());
@@ -265,10 +300,10 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     loop {
         let samples = match pending.take() {
             Some(x) => x,
-            None => match next_block(&mut format, &mut dec, track_id, &mut sbuf) {
+            None => match reader.next() {
                 Ok(Some((x, _, _))) => {
                     if let Some(d) = det.as_mut() {
-                        if d.push(&x, ch) { mqa_report = det.take().map(|d| d.finish()); }
+                        if d.push(&x.f32(), ch) { mqa_report = det.take().map(|d| d.finish()); }
                     }
                     x
                 }
@@ -278,9 +313,11 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
         };
         seen += samples.len() as u64;
         if dead.load(Relaxed) || seen > max_samples { break; }
-        let out = process_block(&samples, ch, filtered, &mut chain, &mut tmp);
         bytes.clear();
-        for f in &out { bytes.extend_from_slice(&f.to_le_bytes()); }
+        match &samples {
+            Wave::Wide(v) if !filtered => for f in two_channels(v, ch) { bytes.extend_from_slice(&f.to_le_bytes()); },
+            v => for f in process_block(&v.f32(), ch, filtered, &mut chain, &mut tmp) { bytes.extend_from_slice(&f.to_le_bytes()); },
+        }
         if stdin.write_all(&bytes).is_err() { ffmpeg_died = true; break; }
     }
     drop(stdin);
@@ -341,7 +378,8 @@ pub fn describe() -> Value {
         {"id":"efficient","appleName":"High Efficiency (HE-AAC)","output": l(Tier::Efficient, Fmt::Auto),"container":"ADTS (audio/aac)"},
         {"id":"high","appleName":"High Quality (AAC 256 kbps)","output": l(Tier::High, Fmt::Auto),"container":"ADTS (audio/aac)"},
         {"id":"lossless","appleName":"Lossless (ALAC up to 24-bit/48 kHz)","output": l(Tier::Lossless, Fmt::Auto),"formats":["flac","alac","wav"],"bitPerfect":"yes when no filter is active and the source is lossless"},
-        {"id":"hires","appleName":"Hi-Res Lossless (ALAC up to 24-bit/192 kHz)","output": l(Tier::HiRes, Fmt::Auto),"formats":["flac","alac","wav"],"bitPerfect":"yes when no filter is active and the source is lossless"}
+        {"id":"hires","appleName":"Hi-Res Lossless (ALAC up to 24-bit/192 kHz)","output": l(Tier::HiRes, Fmt::Auto),"formats":["flac","alac","wav"],"bitPerfect":"yes when no filter is active and the source is lossless"},
+        {"id":"studio","appleName":null,"output": l(Tier::Studio, Fmt::Auto),"formats":["wav","flac","alac"],"bitPerfect":"yes when no filter is active and the source is lossless (flac and alac: up to 24-bit)"}
       ],
       "mqa": {"detect": true, "decode": false},
       "notes": [
@@ -351,4 +389,91 @@ pub fn describe() -> Value {
         "MQA: sources are scanned for the MQA sync word and reported; there is no MQA unfold, the file is passed through as its 24-bit core."
       ]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// 0.3 s of stereo noise that uses all bits. `tag`: 1 = integer, 3 = float
+    fn wav(rate: u32, tag: u16, bytes: u16, sample: impl Fn(u64) -> Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+        let (mut data, mut x) = (Vec::new(), 1u64);
+        for _ in 0..rate / 10 * 3 * 2 { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); data.extend(sample(x >> 16)); }
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + data.len() as u32).to_le_bytes()); w.extend(b"WAVEfmt "); w.extend(16u32.to_le_bytes());
+        w.extend(tag.to_le_bytes()); w.extend(2u16.to_le_bytes()); w.extend(rate.to_le_bytes()); w.extend((rate * bytes as u32 * 2).to_le_bytes());
+        w.extend((bytes * 2).to_le_bytes()); w.extend((bytes * 8).to_le_bytes()); w.extend(b"data"); w.extend((data.len() as u32).to_le_bytes());
+        w.extend(&data);
+        (w, data)
+    }
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+    impl Write for Kept {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend(b); Ok(b.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    fn played(file: Vec<u8>, tier: Tier, fmt: Fmt) -> (Info, Vec<u8>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
+            let _ = s.read(&mut [0u8; 4096]);
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).as_bytes());
+            let _ = s.write_all(&file);
+        });
+        let out = Kept::default();
+        let i = stream(&format!("http://127.0.0.1:{port}/a.wav"), Opts { tier, fmt, start_ms: 0, configure: None }, Box::new(out.clone())).unwrap();
+        let v = out.0.lock().unwrap().clone();
+        (i, v)
+    }
+
+    /// (format tag, rate, bits, samples) of a WAV that was written to a pipe
+    fn parts(w: &[u8]) -> (u16, u32, u16, &[u8]) {
+        let at = |id: &[u8]| w.windows(4).position(|x| x == id).unwrap() + 8;
+        let (f, d) = (at(b"fmt "), at(b"data"));
+        let n16 = |i: usize| u16::from_le_bytes([w[i], w[i + 1]]);
+        // "extensible": the real tag comes later
+        let tag = if n16(f) == 0xFFFE { n16(f + 24) } else { n16(f) };
+        (tag, u32::from_le_bytes(w[f + 4..f + 8].try_into().unwrap()), n16(f + 14), &w[d..])
+    }
+
+    #[test]
+    fn studio_changes_not_a_single_bit() {
+        if !capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
+        for (rate, tag, bytes, sample) in [
+            (768_000, 1, 4, (|x| (x as i32).to_le_bytes().to_vec()) as fn(u64) -> Vec<u8>),
+            (384_000, 1, 4, |x| (x as i32).to_le_bytes().to_vec()),
+            // louder than full scale, and very quiet: a float file can hold both
+            (192_000, 3, 4, |x| ((x as i32 as f32 / 1e9) * if x & 1 == 0 { 1.0 } else { 1e-9 }).to_le_bytes().to_vec()),
+            (96_000, 3, 8, |x| (x as i32 as f64 / 1.0e9 / 3.0).to_le_bytes().to_vec()),
+        ] {
+            let (file, data) = wav(rate, tag, bytes, sample);
+            let (i, out) = played(file, Tier::Studio, Fmt::Wav);
+            assert_eq!((i.in_rate, i.out_rate, i.filtered), (rate, rate, false));
+            let (t, r, bits, got) = parts(&out);
+            assert_eq!((t, r, bits), (tag, rate, bytes * 8));
+            assert!(got == &data[..], "{rate} Hz, {} bit: samples differ", bytes * 8);
+        }
+    }
+
+    #[test]
+    fn the_other_tiers_are_as_they_were() {
+        if !capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
+        let s24 = |x: u64| (x as u32).to_le_bytes()[..3].to_vec();
+        let (file, data) = wav(192_000, 1, 3, s24);
+        let (_, out) = played(file, Tier::HiRes, Fmt::Wav);
+        let (t, r, bits, got) = parts(&out);
+        assert_eq!((t, r, bits), (1, 192_000, 24));
+        assert!(got == &data[..]);
+        let (file, _) = wav(384_000, 1, 3, s24);
+        assert_eq!(played(file.clone(), Tier::HiRes, Fmt::Flac).0.out_rate, 192_000);
+        assert_eq!(played(file.clone(), Tier::Lossless, Fmt::Flac).0.out_rate, 48_000);
+        let (i, flac) = played(file, Tier::Studio, Fmt::Flac);
+        assert!(i.out_rate == 384_000 && flac.starts_with(b"fLaC"));
+        // STREAMINFO: 20 bits of rate, 3 of channels, 5 of depth
+        assert_eq!((flac[18] as u32) << 12 | (flac[19] as u32) << 4 | flac[20] as u32 >> 4, 384_000);
+        assert_eq!(((flac[20] & 1) << 4 | flac[21] >> 4) + 1, 24);
+    }
 }

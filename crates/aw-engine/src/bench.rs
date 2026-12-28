@@ -34,7 +34,6 @@ const OPUS_SET_VBR: i32 = 4006;
 const OPUS_SET_COMPLEXITY: i32 = 4010;
 const OPUS_SET_SIGNAL: i32 = 4024;
 const OPUS_SET_MAX_BANDWIDTH: i32 = 4004;
-const OPUS_SET_VBR_CONSTRAINT: i32 = 4020;
 const OPUS_SET_LSB_DEPTH: i32 = 4036;
 const OPUS_BANDWIDTH_FULLBAND: i32 = 1105;
 const OPUS_SIGNAL_MUSIC: i32 = 3002;
@@ -56,7 +55,6 @@ impl OpusEnc {
             opus::opus_encoder_ctl(p, OPUS_SET_COMPLEXITY, cfg.complexity);
             opus::opus_encoder_ctl(p, OPUS_SET_MAX_BANDWIDTH, OPUS_BANDWIDTH_FULLBAND);
             opus::opus_encoder_ctl(p, OPUS_SET_LSB_DEPTH, 24i32);
-            if cfg.unconstrained_vbr { opus::opus_encoder_ctl(p, OPUS_SET_VBR_CONSTRAINT, 0i32); }
             opus::opus_encoder_ctl(p, OPUS_SET_SIGNAL, OPUS_SIGNAL_MUSIC);
         }
         Ok(Self(p))

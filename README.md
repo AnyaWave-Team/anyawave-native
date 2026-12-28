@@ -40,7 +40,7 @@ AnyaWave คือเซิร์ฟเวอร์เสียงที่เ�
 - 🔌 **Lavalink v4 API (4.2.0)** ทั้ง REST และ WebSocket รองรับ voice แบบ DAVE
 - 🎚️ **ฟิลเตอร์เสียง** volume, equalizer, karaoke, timescale, tremolo, vibrato, distortion, rotation, channelMix, lowPass, preamp, parametricEq, stereo, echo, reverb, compressor, limiter, preset
 - 🔀 **Crossfade และ Gapless** เป็นส่วนเสริมของ AnyaWave (ส่งผ่าน `crossfade` และ `nextTrack` ตอนอัปเดต player)
-- 🎧 **Hi-fi stream** ส่งเสียงคุณภาพสูงผ่าน HTTP (`/hifi/stream`) ได้หลายระดับ (`efficient`, `high`, `lossless`, `hires`) เป็น FLAC / ALAC / WAV ต้องมี ffmpeg
+- 🎧 **Hi-fi stream** ส่งเสียงคุณภาพสูงผ่าน HTTP (`/hifi/stream`) ได้หลายระดับ (`efficient`, `high`, `lossless`, `hires`, `studio`) เป็น FLAC / ALAC / WAV สูงสุด 32-bit / 768 kHz ถ้าไฟล์ต้นทางมี ต้องมี ffmpeg
 - 🧩 **ระบบปลั๊กอิน** แหล่งเพลงเป็นไฟล์เดียวต่อหนึ่งปลั๊กอิน เพิ่มใหม่ได้ง่าย
   - **SoundCloud** เปิดเสมอ: เสียงและข้อมูลเพลง (ลิงก์, เพลย์ลิสต์, `scsearch:`)
   - **YouTube / YouTube Music / Spotify / Apple Music** เป็นแบบ metadata เท่านั้น แล้วระบบจะหาเพลงที่ตรงที่สุดบน SoundCloud มาเล่นแทน
@@ -130,7 +130,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
 | `AW_LOG_LANG` | ภาษาของระบบ | ภาษาของล็อก: `th`, `en`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = อ่านง่าย, `full` = แบบเทคนิค ดู [LOGGING.md](LOGGING.md) |
-| `AW_QUALITY` | 192 kbps (เครื่องเล็ก 144) | คุณภาพเสียงที่ส่งเข้า Discord: `eco` = 64, `high` = 256, `max` = 320 kbps ยิ่งสูงยิ่งใช้เน็ตมาก: 192 ใช้ราว 86 MB ต่อชั่วโมงต่อห้อง, 128 ใช้ 58 MB |
+| `AW_QUALITY` | 192 kbps (เครื่องเล็ก 144) | คุณภาพเสียงที่ส่งเข้า Discord: `eco` = 64, `high` = 320, `max` = 510 kbps (สูงสุดที่ Opus ทำได้ ราว 230 MB ต่อชั่วโมงต่อห้อง) ยิ่งสูงยิ่งใช้เน็ตมาก: 192 ใช้ราว 86 MB ต่อชั่วโมงต่อห้อง, 128 ใช้ 58 MB |
 | `AW_BITRATE` | ไม่ตั้ง | กำหนดบิตเรตเอง (bit/s) แทนค่าของ `AW_QUALITY` เช่น `128000` = เท่ารุ่นก่อน |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
 | `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
@@ -198,7 +198,7 @@ AnyaWave is a **Lavalink v4-compatible audio server** written in **Rust**. It pl
 - 🔌 **Lavalink v4 API (4.2.0)**: REST and WebSocket, with DAVE voice support
 - 🎚️ **Audio filters**: volume, equalizer, karaoke, timescale, tremolo, vibrato, distortion, rotation, channelMix, lowPass, preamp, parametricEq, stereo, echo, reverb, compressor, limiter, preset
 - 🔀 **Crossfade and gapless**: AnyaWave extras (send `crossfade` and `nextTrack` when updating a player)
-- 🎧 **Hi-fi streaming** over HTTP (`/hifi/stream`) in several tiers (`efficient`, `high`, `lossless`, `hires`) as FLAC / ALAC / WAV. Requires ffmpeg.
+- 🎧 **Hi-fi streaming** over HTTP (`/hifi/stream`) in several tiers (`efficient`, `high`, `lossless`, `hires`, `studio`) as FLAC / ALAC / WAV, up to 32-bit / 768 kHz when the source has it. Requires ffmpeg.
 - 🧩 **Plugin system**: one file per source plugin, easy to extend
   - **SoundCloud** is always on: audio and metadata (links, playlists, `scsearch:`)
   - **YouTube / YouTube Music / Spotify / Apple Music** are metadata-only; the engine finds the best SoundCloud match and plays that audio
@@ -288,7 +288,7 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
 | `AW_LOG_LANG` | system language | Language of the log: `en`, `th`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = short lines for people, `full` = technical. See [LOGGING.md](LOGGING.md) |
-| `AW_QUALITY` | 192 kbit/s (144 on a small host) | Quality of the audio sent to Discord: `eco` = 64, `high` = 256, `max` = 320 kbit/s. More takes more traffic: 192 is about 86 MB per hour and room, 128 is 58 MB |
+| `AW_QUALITY` | 192 kbit/s (144 on a small host) | Quality of the audio sent to Discord: `eco` = 64, `high` = 320, `max` = 510 kbit/s (the most Opus can do, about 230 MB per hour and room). More takes more traffic: 192 is about 86 MB per hour and room, 128 is 58 MB |
 | `AW_BITRATE` | unset | Bitrate in bit/s, instead of the one of `AW_QUALITY`. `128000` = as before |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
 | `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
@@ -356,7 +356,7 @@ AnyaWave es un **servidor de audio compatible con Lavalink v4** escrito en **Rus
 - 🔌 **API de Lavalink v4 (4.2.0)**: REST y WebSocket, con soporte de voz DAVE
 - 🎚️ **Filtros de audio**: volume, equalizer, karaoke, timescale, tremolo, vibrato, distortion, rotation, channelMix, lowPass, preamp, parametricEq, stereo, echo, reverb, compressor, limiter, preset
 - 🔀 **Crossfade y gapless**: extras de AnyaWave (envía `crossfade` y `nextTrack` al actualizar un player)
-- 🎧 **Streaming hi-fi** por HTTP (`/hifi/stream`) en varios niveles (`efficient`, `high`, `lossless`, `hires`) como FLAC / ALAC / WAV. Requiere ffmpeg.
+- 🎧 **Streaming hi-fi** por HTTP (`/hifi/stream`) en varios niveles (`efficient`, `high`, `lossless`, `hires`, `studio`) como FLAC / ALAC / WAV, hasta 32 bits / 768 kHz si la fuente los tiene. Requiere ffmpeg.
 - 🧩 **Sistema de plugins**: un archivo por plugin de fuente, fácil de ampliar
   - **SoundCloud** siempre activo: audio y metadatos (enlaces, listas, `scsearch:`)
   - **YouTube / YouTube Music / Spotify / Apple Music** solo metadatos; el motor busca la mejor coincidencia en SoundCloud y reproduce ese audio
@@ -433,7 +433,7 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `PORT` | `2333` (Docker: `10000`) | Puerto en el que escucha el servidor |
 | `AW_LOG_LANG` | idioma del sistema | Idioma del log: `es`, `en`, `th` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = líneas cortas para personas, `full` = técnico. Ver [LOGGING.md](LOGGING.md) |
-| `AW_QUALITY` | 192 kbit/s (144 en un servidor pequeño) | Calidad del audio enviado a Discord: `eco` = 64, `high` = 256, `max` = 320 kbit/s. Más calidad usa más tráfico: 192 son unos 86 MB por hora y sala, 128 son 58 MB |
+| `AW_QUALITY` | 192 kbit/s (144 en un servidor pequeño) | Calidad del audio enviado a Discord: `eco` = 64, `high` = 320, `max` = 510 kbit/s (lo máximo de Opus, unos 230 MB por hora y sala). Más calidad usa más tráfico: 192 son unos 86 MB por hora y sala, 128 son 58 MB |
 | `AW_BITRATE` | sin definir | Bitrate en bit/s, en lugar del de `AW_QUALITY`. `128000` = como antes |
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
 | `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
