@@ -130,6 +130,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
 | `AW_LOG_LANG` | ภาษาของระบบ | ภาษาของล็อก: `th`, `en`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = อ่านง่าย, `full` = แบบเทคนิค ดู [LOGGING.md](LOGGING.md) |
+| `AW_LIGHT` | ปิด | `on` = โหมดเบา: ใช้ CPU น้อยที่สุดโดยยังส่ง 192 kbps ทำงานบนคอร์เดียว เพลงที่เล่นซ้ำไม่ต้องแปลงใหม่ (เก็บไว้ 2 นาที ใช้แรมเพิ่มได้ถึง 32 MB) และไม่ค้นหาทั้งเพลย์ลิสต์ล่วงหน้า ไม่สนใจ `AW_QUALITY` |
 | `AW_QUALITY` | 192 kbps (เครื่องเล็ก 144) | คุณภาพเสียงที่ส่งเข้า Discord: `eco` = 64, `high` = 320, `max` = 510 kbps (สูงสุดที่ Opus ทำได้ ราว 230 MB ต่อชั่วโมงต่อห้อง) ยิ่งสูงยิ่งใช้เน็ตมาก: 192 ใช้ราว 86 MB ต่อชั่วโมงต่อห้อง, 128 ใช้ 58 MB |
 | `AW_BITRATE` | ไม่ตั้ง | กำหนดบิตเรตเอง (bit/s) แทนค่าของ `AW_QUALITY` เช่น `128000` = เท่ารุ่นก่อน |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
@@ -142,8 +143,8 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_FRAME_MS` | `20` | ความยาวแพ็กเก็ตเสียงที่ส่งไป Discord: `20`, `10` หรือ `5` มิลลิวินาที (`10` และ `5` เป็นโหมดทดลอง ใช้เน็ตและ CPU มากขึ้น ดู `application.yml`) |
 | `AW_PACKET_MS` | `20` | `60` = รวม 3 แพ็กเก็ตส่งเป็นก้อนเดียว เสียงเหมือนเดิมทุกบิต แต่ส่งน้อยลง 3 เท่า ช่วยเครื่องเล็กที่มีหลายห้อง (ถ้าเน็ตทำหาย 1 ก้อน เสียงหาย 60 ms แทน 20 ms) |
 | `AW_CPU_LIMIT` | อ่านจากคอนเทนเนอร์ | จำนวนคอร์ที่ใช้ได้ เช่น `0.1` ต่ำกว่า `0.5` = โหมดเครื่องเล็ก (`0` = ไม่จำกัด) |
-| `AW_SONG_CACHE_MB` | เครื่องเล็ก: 1/4 ของแรม ไม่เกิน `128` / เครื่องอื่น: `0` | แรมสำหรับเก็บเพลงที่แปลงแล้ว เพลงเดียวกันแปลงครั้งเดียว ใช้ร่วมกันทุกห้อง (`0` = ปิด ไม่มีการเขียนลงดิสก์) |
-| `AW_ONE_CORE` | `1` | เฉพาะเครื่องเล็ก: ให้ทุกเธรดอยู่คอร์เดียว ใช้ CPU น้อยลง (`0` = ปิด) |
+| `AW_SONG_CACHE_MB` | เครื่องเล็ก: 1/4 ของแรม ไม่เกิน `128` / โหมดเบา: `32` / เครื่องอื่น: `0` | แรมสำหรับเก็บเพลงที่แปลงแล้ว เพลงเดียวกันแปลงครั้งเดียว ใช้ร่วมกันทุกห้อง (`0` = ปิด ไม่มีการเขียนลงดิสก์) |
+| `AW_ONE_CORE` | `1` | เฉพาะเครื่องเล็กและโหมดเบา: ให้ทุกเธรดอยู่คอร์เดียว ใช้ CPU น้อยลง (`0` = ปิด) |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -288,6 +289,7 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
 | `AW_LOG_LANG` | system language | Language of the log: `en`, `th`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = short lines for people, `full` = technical. See [LOGGING.md](LOGGING.md) |
+| `AW_LIGHT` | off | `on` = light mode: as little CPU as possible, still at 192 kbit/s. Everything on one core, a song that plays again is not encoded again (kept for two minutes, up to 32 MB more memory), and only the next track of a playlist is looked up ahead. `AW_QUALITY` is not used |
 | `AW_QUALITY` | 192 kbit/s (144 on a small host) | Quality of the audio sent to Discord: `eco` = 64, `high` = 320, `max` = 510 kbit/s (the most Opus can do, about 230 MB per hour and room). More takes more traffic: 192 is about 86 MB per hour and room, 128 is 58 MB |
 | `AW_BITRATE` | unset | Bitrate in bit/s, instead of the one of `AW_QUALITY`. `128000` = as before |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
@@ -300,8 +302,8 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `AW_FRAME_MS` | `20` | Length of the voice packets sent to Discord: `20`, `10` or `5` ms (`10` and `5` are experimental and use more network and CPU, see `application.yml`) |
 | `AW_PACKET_MS` | `20` | `60` = three packets go out as one: the very same audio with a third of the datagrams, for small hosts with many rooms (a lost datagram then costs 60 ms of sound, not 20) |
 | `AW_CPU_LIMIT` | read from the container | Cores the server may use, for example `0.1`. Below `0.5` = small host mode (`0` = no limit) |
-| `AW_SONG_CACHE_MB` | small host: 1/4 of the memory, `128` at most / others: `0` | Memory for encoded songs: a song is encoded once and shared by all rooms (`0` = off; nothing is written to disk) |
-| `AW_ONE_CORE` | `1` | Small hosts only: all threads stay on one core, which takes less CPU (`0` = off) |
+| `AW_SONG_CACHE_MB` | small host: 1/4 of the memory, `128` at most / light mode: `32` / others: `0` | Memory for encoded songs: a song is encoded once and shared by all rooms (`0` = off; nothing is written to disk) |
+| `AW_ONE_CORE` | `1` | Small hosts and the light mode only: all threads stay on one core, which takes less CPU (`0` = off) |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot
@@ -433,6 +435,7 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `PORT` | `2333` (Docker: `10000`) | Puerto en el que escucha el servidor |
 | `AW_LOG_LANG` | idioma del sistema | Idioma del log: `es`, `en`, `th` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = líneas cortas para personas, `full` = técnico. Ver [LOGGING.md](LOGGING.md) |
+| `AW_LIGHT` | no | `on` = modo ligero: la menor CPU posible, aún a 192 kbit/s. Todo en un núcleo, una canción que se repite no se codifica otra vez (se guarda dos minutos, hasta 32 MB más de memoria) y solo se busca por adelantado la siguiente pista de una lista. No se usa `AW_QUALITY` |
 | `AW_QUALITY` | 192 kbit/s (144 en un servidor pequeño) | Calidad del audio enviado a Discord: `eco` = 64, `high` = 320, `max` = 510 kbit/s (lo máximo de Opus, unos 230 MB por hora y sala). Más calidad usa más tráfico: 192 son unos 86 MB por hora y sala, 128 son 58 MB |
 | `AW_BITRATE` | sin definir | Bitrate en bit/s, en lugar del de `AW_QUALITY`. `128000` = como antes |
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |

@@ -69,7 +69,10 @@ pub fn cfg() -> &'static Config {
       //   128 kbit/s, complexity 4: 17.9 % of the bands, 0.66 % of a core     192 kbit/s, complexity 1: 3.8 %, 0.62 %
       //   192 kbit/s, complexity 9:  3.7 %,              1.42 %               256 kbit/s, complexity 5: 1.2 %, 0.94 %
       //   320 kbit/s, complexity 1:  0.8 %,              0.64 %               510 kbit/s, complexity 1: 0.04 %, 0.81 %
+      //   192 kbit/s, complexity 0:  3.8 %,              0.49 %               128 kbit/s, complexity 0: 22 %, 0.40 %
       let (br, cx) = match std::env::var("AW_QUALITY").unwrap_or_default().as_str() {
+          // one switch for all of it, whatever AW_QUALITY says
+          _ if cpushare::light() => (if cpushare::small() { 144_000 } else { 192_000 }, 0),
           "eco" => (64_000, 1),
           "high" => (320_000, 1),
           // all that Opus can: 1275 bytes in 20 ms. There is nothing left for a higher complexity to improve
@@ -95,6 +98,10 @@ pub fn cfg() -> &'static Config {
       }
     })
 }
+
+/// Below the complexity that is set, down to 0. Where 0 is what is set (the light mode) there is a step below it, or its
+/// bitrate would never be used.
+fn last_step(complexity: i32) -> i32 { if complexity > 0 { 0 } else { -1 } }
 
 // libopus ctl numbers (stable ABI constants from opus_defines.h)
 const OPUS_APPLICATION_AUDIO: i32 = 2049;
@@ -449,18 +456,18 @@ impl Pipe {
         }
     }
 
-    /// Complexity 0 is for a host that cannot keep up. More bits take more time too: a preset gives up some of them there.
+    /// The last step is for a host that cannot keep up. More bits take more time too: a preset gives up some of them there.
     fn effort(&mut self, cx: i32) {
         self.cx = cx;
-        self.enc.set_complexity(cx);
-        self.enc.set_bitrate(if cx == 0 { cfg().hurried_bitrate } else { cfg().bitrate });
+        self.enc.set_complexity(cx.max(0));
+        self.enc.set_bitrate(if cx <= last_step(cfg().complexity) { cfg().hurried_bitrate } else { cfg().bitrate });
     }
 
     /// CPU-pressure feedback: buffer draining => cheaper encode; buffer full for a while => restore quality.
     fn adapt(&mut self) {
         if !self.throttle || !cfg().adaptive { return; }
         let t = cfg().target_ahead;
-        let top = if cpushare::crowded(framemode::frame_ms()) { 0 } else { cfg().complexity };
+        let top = if cpushare::crowded(framemode::frame_ms()) { last_step(cfg().complexity) } else { cfg().complexity };
         if self.cx > top { self.effort(top); self.healthy = 0; }
         let occ = framemode::ring_frames() - self.tx.slots();
         // An empty buffer right after a start or seek is normal (we produce faster than real time), not
@@ -468,7 +475,7 @@ impl Pipe {
         if occ + cfg().burst + 1 >= t { self.primed = true; }
         if occ * 3 < t && self.primed {
             self.healthy = 0;
-            if self.cx > 0 {
+            if self.cx > last_step(cfg().complexity) {
                 self.effort(self.cx - 1);
                 if self.cx_log.ready(Duration::from_secs(1)) { tracing::debug!("adaptive quality: buffer low ({occ}/{t} frames), Opus complexity lowered to {} (CPU too busy?)", self.cx); }
             }
@@ -1382,8 +1389,8 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         let smart = ctl.xfade_smart.load(Relaxed);
         let manual = ctl.skip_fade.load(SeqCst) && cached_next.is_some();
         let xf_eff = if manual { xf.max(crossfade::MIN_FADE_MS) } else { xf };
-        // on a small host the first seconds are not decoded only to cut off some silence
-        let analyse = smart && (xf_eff > 0 || !cpushare::small());
+        // on a small host and in the light mode the first seconds are not decoded only to cut off some silence
+        let analyse = smart && (xf_eff > 0 || !cpushare::thrifty());
         let remaining_ms = cur.len_ms.map(|l| l.saturating_sub(cur.pos_ms()));
 
         // ---- start the loader shortly before it is needed

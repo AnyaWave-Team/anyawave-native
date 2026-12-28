@@ -10,6 +10,9 @@
 //! And all threads stay on one core (`stay_on_one_core`): the CPU caches then stay warm.
 //! On a host with half a core or more nothing here does anything.
 //!
+//! AW_LIGHT=on is for a host of any size that has better things to do: it takes over what saves work and costs little
+//! (`thrifty`), and nothing is slowed down.
+//!
 //! AW_CPU_LIMIT = cores this process may use, for example 0.1 (default: read from the container's limit; 0 = no limit)
 use std::{cell::Cell, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
@@ -33,6 +36,17 @@ fn limit() -> &'static Limit {
 
 /// true on a host with less than half a core
 pub fn small() -> bool { limit().cores.is_some_and(|c| c < SMALL) }
+
+fn is_on(v: &str) -> bool { matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes") }
+
+/// the light mode (AW_LIGHT=on)
+pub fn light() -> bool {
+    static L: OnceLock<bool> = OnceLock::new();
+    *L.get_or_init(|| std::env::var("AW_LIGHT").is_ok_and(|v| is_on(&v)))
+}
+
+/// work that only might be of use is left out
+pub fn thrifty() -> bool { small() || light() }
 
 /// one line for the start-up log
 pub fn describe() -> String {
@@ -232,12 +246,12 @@ const TOO_BUSY: f64 = 0.35;
 const LESS_BUSY: f64 = 0.20;
 const LOOK_EVERY: Duration = Duration::from_secs(4);
 
-/// On a small host all threads stay on ONE core. A share of a tenth of a core is used up just as fast on several cores,
+/// On a small host and in the light mode all threads stay on ONE core. A share of a tenth of a core is used up just as fast on several cores,
 /// but what the CPU caches hold then has to be fetched again and again: with 20 rooms that is a quarter of all the work.
 /// Call it before other threads are started (they stay where the thread that starts them is). A core that turns out to be
 /// busy with other programs is left for a quieter one. AW_ONE_CORE=0 turns it off. The text is for the start-up log.
 pub fn stay_on_one_core() -> Option<String> {
-    if !small() || std::env::var("AW_ONE_CORE").is_ok_and(|v| v.trim() == "0") { return None; }
+    if !thrifty() || std::env::var("AW_ONE_CORE").is_ok_and(|v| v.trim() == "0") { return None; }
     #[cfg(target_os = "linux")]
     return onecore::start();
     #[cfg(not(target_os = "linux"))]

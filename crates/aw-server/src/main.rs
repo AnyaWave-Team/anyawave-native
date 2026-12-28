@@ -88,11 +88,13 @@ fn mimalloc_gives_back_soon() {
     unsafe { if mi_option_get(PURGE_DELAY) == 1000 { mi_option_set(PURGE_DELAY, 10); } }
 }
 
-/// glibc gives back only what is free at the end of a heap. Once a minute the pages in between go back too.
+/// Once a minute songs that are not needed any more go. And glibc gives back only what is free at the end of a heap: the
+/// pages in between go back too.
 async fn give_memory_back() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
+        aw_engine::songs::forget_old();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         // SAFETY: may be called at any time, from any thread
         unsafe { libc::malloc_trim(0); }
     }
@@ -178,7 +180,10 @@ fn main() {
     use_little_memory();
     // before any other thread is started
     let core = aw_engine::cpushare::stay_on_one_core();
-    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the async runtime cannot start").block_on(serve(core));
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    // one for each core of the machine is of no use on a single one
+    if core.is_some() { b.worker_threads(2); }
+    b.enable_all().build().expect("the async runtime cannot start").block_on(serve(core));
 }
 
 async fn serve(core: Option<String>) {
@@ -253,9 +258,14 @@ async fn serve(core: Option<String>) {
     let Some(auth) = auth else { std::process::exit(1) };
 
     bootlog::ok("CPU share (AW_CPU_LIMIT)", &aw_engine::cpushare::describe());
+    if aw_engine::cpushare::light() {
+        let kbps = aw_engine::producer::cfg().bitrate / 1000;
+        bootlog::ok_say("Light mode (AW_LIGHT)", &format!("on: {kbps} kbit/s with the least work (AW_QUALITY is not used), one core, fewer searches ahead"),
+            &say!(en: "Light mode is on: {kbps} kbit/s to Discord, as little CPU as possible", th: "เปิดโหมดเบา: ส่งเข้า Discord {kbps} kbps ใช้ CPU น้อยที่สุด", es: "Modo ligero activado: {kbps} kbit/s a Discord, con la menor CPU posible"));
+    }
     if let Some(c) = &core { bootlog::ok("All threads on one core (AW_ONE_CORE)", c); }
     let stop = Arc::new(AtomicBool::new(false));
-    let n = if aw_engine::cpushare::small() { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4) };
+    let n = if aw_engine::cpushare::thrifty() { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4) };
     bootlog::ok("Audio shards", &format!("{n} thread(s)"));
     {
         let (fine, text) = aw_engine::framemode::describe();

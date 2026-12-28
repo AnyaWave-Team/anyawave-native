@@ -9,7 +9,8 @@
 //! seeks to a part that is not there yet plays on by itself, as if there were no song store.
 //!
 //! AW_SONG_CACHE_MB = memory for the songs (0 = off). Default: off, but on a small host (see cpushare.rs) a quarter of its
-//! memory, 128 MB at most. A song of 3.5 minutes takes 3.8 MB at 144 kbit/s. Nothing is written to disk.
+//! memory, 128 MB at most; in the light mode 32 MB at most, for two minutes. A song of 3.5 minutes takes 3.8 MB at
+//! 144 kbit/s. Nothing is written to disk.
 use crate::{cpushare, framemode};
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,11 +27,15 @@ const SAMPLES: u64 = PACKET_MS * 48;
 /// longer ones (mixes) are left alone: they are seldom played twice
 const LONGEST_MS: u64 = 15 * 60_000;
 const KEEP: Duration = Duration::from_secs(6 * 3600);
+/// The light mode is to be light on memory too: only songs on repeat, and those that rooms play at the same time
+const KEEP_LIGHT: Duration = Duration::from_secs(120);
 /// a room that starts the song again (a seek of the client) may need a moment
 const GRACE: Duration = Duration::from_secs(3);
 /// a writer that gives nothing for this long is not waited for
 const PATIENCE: Duration = Duration::from_secs(45);
 const CHUNK: usize = 256;
+
+fn keep() -> Duration { if cpushare::light() && !cpushare::small() { KEEP_LIGHT } else { KEEP } }
 
 /// bytes for all songs together
 fn budget() -> u64 {
@@ -41,6 +46,8 @@ fn budget() -> u64 {
         match std::env::var("AW_SONG_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             Some(mb) => mb.min(1 << 20) << 20,
             None if cpushare::small() => cpushare::memory_limit().map_or(96 << 20, |b| (b / 4).min(128 << 20)),
+            // six songs or so
+            None if cpushare::light() => 32 << 20,
             None => 0,
         }
     })
@@ -193,13 +200,20 @@ pub enum Begin {
 /// A song that is not in the store was opened at its start: may it be written?
 pub fn begin(key: &str, len_ms: Option<u64>, bitrate: i32) -> Begin { begin_in(&mut store(), budget(), key, len_ms, bitrate) }
 
+/// Songs that nobody has listened to for a while. Called once a minute, or the last ones would stay when no other song follows.
+pub fn forget_old() { if on() { forget_in(&mut store(), keep()); } }
+
+fn forget_in(all: &mut Vec<Arc<Song>>, keep: Duration) {
+    all.retain(|s| { let st = s.state(); !st.readers.is_empty() || st.end.is_none() || st.used.elapsed() < keep });
+}
+
 fn begin_in(all: &mut Vec<Arc<Song>>, budget: u64, key: &str, len_ms: Option<u64>, bitrate: i32) -> Begin {
     let Some(len) = len_ms.filter(|&l| l > 0 && l <= LONGEST_MS) else { return Begin::No };
     if let Some(s) = all.iter().find(|s| s.key == key) {
         return s.reader(0).map_or(Begin::No, Begin::Read);
     }
     let size = len * (bitrate.max(0) as u64 / 8) / 1000 * 11 / 10 + (64 << 10);
-    all.retain(|s| { let st = s.state(); !st.readers.is_empty() || st.end.is_none() || st.used.elapsed() < KEEP });
+    forget_in(all, keep());
     // the ones nobody has listened to for the longest time make room
     while all.iter().map(|s| s.reserved.load(Relaxed)).sum::<u64>() + size > budget {
         let oldest = all.iter().enumerate().filter_map(|(i, s)| {
@@ -409,6 +423,22 @@ mod tests {
         for (i, x) in all.iter().enumerate() { assert_eq!(p.get(i), &x[..], "{i}"); }
         let net: usize = all.iter().map(|x| x.len() + 4).sum();
         assert!(p.bytes() as usize <= net + net / 5 + 100_000, "{} for {net}", p.bytes());
+    }
+
+    #[test]
+    fn songs_that_nobody_hears_are_forgotten() {
+        let mut all = Vec::new();
+        let (song, a) = write(begin_in(&mut all, 10 << 20, "x", Some(2_000), 128_000));
+        song.push(&[1; 8], &[8]);
+        song.finish(Ok(()));
+        forget_in(&mut all, Duration::ZERO);
+        assert_eq!(all.len(), 1, "a room is still playing it");
+        drop(a);
+        forget_in(&mut all, Duration::from_secs(60));
+        assert_eq!(all.len(), 1, "it may be on repeat");
+        std::thread::sleep(Duration::from_millis(5));
+        forget_in(&mut all, Duration::from_millis(1));
+        assert!(all.is_empty());
     }
 
     #[test]

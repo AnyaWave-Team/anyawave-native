@@ -534,14 +534,14 @@ struct Prefetch {
 static AHEAD: Mutex<Prefetch> = Mutex::new(Prefetch { queue: VecDeque::new(), workers: 0, errors: 0 });
 
 /// AW_PREFETCH = searches running at once (default 16, at most 32, 0 = match only when a track is played).
-/// A small host does not search for a whole playlist, only for its next track.
+/// A small host, or one in the light mode, does not search for a whole playlist, only for its next track.
 fn prefetch_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("AW_PREFETCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if cpushare::small() { 0 } else { PREFETCH_DEFAULT }).min(PREFETCH_MAX_WORKERS))
+    *N.get_or_init(|| std::env::var("AW_PREFETCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if cpushare::thrifty() { 0 } else { PREFETCH_DEFAULT }).min(PREFETCH_MAX_WORKERS))
 }
 
 /// may anything be looked for before it is played?
-fn looks_ahead() -> bool { prefetch_workers() > 0 || (cpushare::small() && std::env::var_os("AW_PREFETCH").is_none()) }
+fn looks_ahead() -> bool { prefetch_workers() > 0 || (cpushare::thrifty() && std::env::var_os("AW_PREFETCH").is_none()) }
 
 /// Match these play URLs in the background so that playing them later needs no search. Never blocks.
 /// Other URLs, and tracks already matched or queued, are skipped.

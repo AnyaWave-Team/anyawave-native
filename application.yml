@@ -53,6 +53,8 @@ anyawave:
 #                 network traffic of 20 ms. Experimental like 10, and it needs a host whose CPU does not pause.
 # The three ten_ms_* settings only matter when frame_ms is 10, the five_ms_* ones when it is 5.
 audio:
+  # Light mode: 'on' = as little CPU as possible at 192 kbit/s, whatever the quality below says. '' = normal mode
+  light: ''                    # -> AW_LIGHT
   # Opus quality: '' = 192 kbit/s (144 on a small host) | eco = 64 | high = 320 | max = 510. More kbit/s = more network traffic:
   # 192 takes about 86 MB per hour and room, eco 29. When the CPU is too busy the quality goes down for a while by itself
   quality: ''                  # -> AW_QUALITY
@@ -60,7 +62,7 @@ audio:
   frame_ms: ''                 # -> AW_FRAME_MS               (20, 10 or 5; '' = 20)
   # Small hosts (a container with 0.1 CPU) with many rooms:
   packet_ms: ''                # -> AW_PACKET_MS              (60 = three 20 ms packets go out as one, same audio, far less CPU; test it on your own bot; '' = 20)
-  song_cache_mb: ''            # -> AW_SONG_CACHE_MB          (each song is encoded once for all rooms; '' = a quarter of the memory, 128 at most, on a small host, else off; 0 = off)
+  song_cache_mb: ''            # -> AW_SONG_CACHE_MB          (each song is encoded once for all rooms; '' = a quarter of the memory, 128 at most, on a small host, 32 in the light mode, else off; 0 = off)
   cpu_limit: ''                # -> AW_CPU_LIMIT              (cores, for example 0.1; '' = read from the container; 0 = no limit)
   ten_ms_boost: ''             # -> AW_10MS_BOOST             (percent more bitrate to pay for short frames, 0-100; '' = 15)
   ten_ms_passthrough: ''       # -> AW_10MS_PASSTHROUGH       (1 = untouched source Opus stays 20 ms and costs no CPU; '' = 0, every packet is 10 ms)
