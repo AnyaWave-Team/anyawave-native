@@ -88,8 +88,12 @@ fn plan(tier: Tier, fmt: Fmt, in_rate: u32, codec: CodecType) -> Result<Plan, St
             let out = if in_rate == 44100 { 44100 } else { 48000 };
             let mut a = if tier == Tier::Efficient && c.fdk_aac {
                 s(&["-c:a", "libfdk_aac", "-profile:a", "aac_he", "-b:a", "64k"])
+            } else if c.aac && tier == Tier::High {
+                // The slow search and the tricks for low bitrates (noise and one side made up, not kept) do harm at this one.
+                // Measured on nine songs: half the CPU time, and less noise in eight; in the ninth it stays far below what is heard
+                s(&["-c:a", "aac", "-b:a", "256k", "-aac_coder", "fast", "-aac_pns", "0", "-aac_is", "0", "-aac_tns", "0"])
             } else if c.aac {
-                s(&["-c:a", "aac", "-b:a", if tier == Tier::High { "256k" } else { "96k" }])
+                s(&["-c:a", "aac", "-b:a", "96k"])
             } else {
                 return Err("this server's ffmpeg has no AAC encoder".into());
             };
@@ -361,8 +365,8 @@ pub fn stream(url: &str, opts: Opts, mut sink: Box<dyn Write + Send>) -> Result<
     // an upload at another speed is put right by reading it at another rate
     args.extend(s(&["-ar", &((rate as f64 * part.speed).round() as u32).to_string(), "-ac", &ch_out.to_string(), "-i", "pipe:0"]));
     args.extend(plan.args.iter().cloned());
-    // in pieces of 32 KB: with each AAC frame on its own, sending took as much CPU time as four times the decoding
-    args.push("pipe:1".into());
+    // In pieces of 32 KB. To a pipe ffmpeg sends each AAC frame on its own unless told not to: a second or two of CPU time a song
+    args.extend(s(&["-flush_packets", "0", "pipe:1"]));
     let mut child = Command::new("ffmpeg").args(&args)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("ffmpeg: {e}"))?;
