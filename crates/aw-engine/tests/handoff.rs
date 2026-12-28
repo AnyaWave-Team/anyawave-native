@@ -119,3 +119,28 @@ fn the_start_of_the_next_track_is_not_lost() {
         .map(|(n, ms, smart)| s.spawn(move || (n, length_of_both(n, ms, smart), 32_000 - ms as u64))).map(|h| h.join().unwrap()));
     for (name, got, want) in t { assert!(got.abs_diff(want) <= 60, "{name}: {got} ms, expected {want}"); }
 }
+
+/// An MP4 file in fragments does not say how long it is (it says 0): with a crossfade it was left for the next track at once.
+#[test]
+fn a_file_that_says_it_is_empty_is_played() {
+    let f = |n: &str| std::env::temp_dir().join(format!("aw-handoff-{}-frag-{n}", std::process::id()));
+    let (wav, m4a) = (f("a.wav"), f("a.m4a"));
+    common::write_sine_wav(&wav, 44100, 20.0, 440.0, 0.3);
+    let made = std::process::Command::new("ffmpeg").args(["-nostdin", "-v", "error", "-y", "-i"]).arg(&wav)
+        .args(["-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", "-frag_duration", "1000000"]).arg(&m4a).status();
+    if made.is_ok_and(|s| s.success()) {
+        let ctl = Control::new();
+        ctl.set_crossfade(4000, true);
+        ctl.len_hint_ms.store(20_000, SeqCst);
+        ctl.set_next(Some(NextTrack { input: Input::File(wav.clone()), start_ms: 0, len_ms: Some(20_000) }));
+        let (tx, mut rx) = packet_ring();
+        spawn(Input::File(m4a.clone()), Arc::new(Mutex::new(FilterChain::new(48000))), tx, ctl.clone(), 0);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) { let _ = rx.pop(); std::thread::sleep(Duration::from_millis(20)); }
+        ctl.stop.store(true, SeqCst);
+        assert_eq!((ctl.cur_len_ms.load(SeqCst), ctl.track_seq.load(SeqCst)), (20_000, 0));
+    } else {
+        eprintln!("skipped: no ffmpeg here");
+    }
+    for p in [wav, m4a] { let _ = std::fs::remove_file(p); }
+}

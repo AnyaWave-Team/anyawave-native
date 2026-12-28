@@ -873,8 +873,9 @@ impl Track {
         }
         // Opus is forwarded as it is
         let speed = match track.codec_params.sample_rate { Some(sr) if sr > 0 && !is_opus => played_rate(sr, speed) as f64 / sr as f64, _ => 1.0 };
+        // an MP4 file in fragments says 0 here: not known. As a length it would end the song at once with a crossfade
         let len_ms = match (track.codec_params.n_frames, track.codec_params.sample_rate) {
-            (Some(n), Some(sr)) if sr > 0 => Some(((n * 1000 / sr as u64).saturating_sub(skip_ms) as f64 / speed) as u64),
+            (Some(n), Some(sr)) if n > 0 && sr > 0 => Some(((n * 1000 / sr as u64).saturating_sub(skip_ms) as f64 / speed) as u64),
             _ => None,
         };
         // a part cannot be longer than the file
