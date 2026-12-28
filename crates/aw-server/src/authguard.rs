@@ -12,6 +12,7 @@
 //!
 //! Address of the caller: the LAST entry of X-Forwarded-For (the one the platform's own proxy added, so a client
 //! cannot dodge the limit by sending a fake header), else the peer address, else one shared bucket.
+use aw_engine::say;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -87,7 +88,7 @@ impl LoginGuard {
             e.locked_until = Some(now + lock);
             e.fails = 0;
             e.first = now;
-            eprintln!("[WARN] auth: {ip} locked for {} s after {} wrong passwords", lock.as_secs(), self.max_fails);
+            tracing::warn!(icon = "🔒", easy = %say!(en: "{ip} is locked out for {s} seconds after {n} wrong passwords", th: "ล็อก {ip} ไว้ {s} วินาที เพราะใส่รหัสผ่านผิด {n} ครั้ง", es: "{ip} queda bloqueada {s} segundos tras {n} contraseñas incorrectas", s = lock.as_secs(), n = self.max_fails), "auth: {ip} locked for {} s after {} wrong passwords", lock.as_secs(), self.max_fails);
         }
     }
 }

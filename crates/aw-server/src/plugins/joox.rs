@@ -8,6 +8,7 @@
 //! Settings: AW_JOOX_COUNTRY=th        two letters: hk th id my za mm ... (default th). A link such as
 //!                                     joox.com/hk/single/... uses its own country.
 //!           AW_JOOX_LANG=th           language of the answers (default: chosen from the country)
+use aw_engine::say;
 use super::util::{get_json, meta_track, path_segments, query_param, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
@@ -222,7 +223,7 @@ fn open_tracks(a: &ureq::Agent, path: &str, r: &Region, cover: Option<&str>) -> 
         let v = match api(a, &url) {
             Ok(v) => v,
             // the tracks read so far are still a good answer
-            Err(e) if !out.is_empty() => { tracing::warn!("{path}: stopped after {} tracks ({e})", out.len()); break; }
+            Err(e) if !out.is_empty() => { tracing::warn!(easy = %say!(en: "Only the first {n} songs of this list could be read: {why}", th: "อ่านรายการเพลงนี้ได้แค่ {n} เพลงแรก: {why}", es: "Solo se pudieron leer las primeras {n} canciones de esta lista: {why}", n = out.len(), why = say::why(&e.to_string())), "{path}: stopped after {} tracks ({e})", out.len()); break; }
             Err(e) => return Err(e),
         };
         for it in v["tracks"]["items"].as_array().into_iter().flatten() {

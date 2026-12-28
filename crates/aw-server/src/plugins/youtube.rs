@@ -6,6 +6,7 @@
 //! passed. If `ytsearch:` still cannot be served, SoundCloud answers the same query (AW_YT_SEARCH_FALLBACK=off
 //! turns that off), so a search never ends in an error just because YouTube refused this server.
 //! music.youtube.com and `ytmsearch:` are taken by youtubemusic.rs; they only come here when that plugin is off.
+use aw_engine::say;
 use super::util::{clock_ms, collect_key, get, get_follow, json_after, meta_track, path_segments, query_param, text_of, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
@@ -230,7 +231,7 @@ fn playlist(list: &str) -> Result<Loaded, String> {
                 token = next_token(&v);
             }
             // the tracks read so far are still a good answer
-            Err(e) => tracing::warn!("youtube: playlist {list}: stopped after {} tracks ({e})", items.len()),
+            Err(e) => tracing::warn!(easy = %say!(en: "Only the first {n} songs of this list could be read: {why}", th: "อ่านรายการเพลงนี้ได้แค่ {n} เพลงแรก: {why}", es: "Solo se pudieron leer las primeras {n} canciones de esta lista: {why}", n = items.len(), why = say::why(&e.to_string())), "youtube: playlist {list}: stopped after {} tracks ({e})", items.len()),
         }
     }
     items.truncate(max_tracks());
@@ -330,7 +331,7 @@ pub(super) fn search_with_fallback(q: &str) -> Result<Loaded, String> {
     if !fallback_on() {
         return if was_error { Err(why) } else { Ok(Loaded::Empty) };
     }
-    tracing::warn!("ytsearch \"{q}\": {why}; using SoundCloud instead");
+    tracing::warn!(easy = %say!(en: "YouTube search does not work, searching SoundCloud for \"{q}\" instead", th: "ค้นใน YouTube ไม่ได้ จะค้น \"{q}\" ใน SoundCloud แทน", es: "La búsqueda de YouTube no funciona, se busca \"{q}\" en SoundCloud"), "ytsearch \"{q}\": {why}; using SoundCloud instead");
     match soundcloud_search(&q) {
         Ok(v) if !v.is_empty() => Ok(Loaded::Search(v)),
         Ok(_) => if was_error { Err(why) } else { Ok(Loaded::Empty) },

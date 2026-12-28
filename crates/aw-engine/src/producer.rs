@@ -20,6 +20,7 @@
 //!   window (the Opus decoder is warmed up 2 s earlier so the switch is clean) and resumes afterwards.
 //! * `Control::request_skip` = manual skip: quick fade (<= 2.5 s) into the queued track.
 //! * Hand-offs are reported through `Control::on_handoff`, and `Control::track_seq` counts them.
+use crate::say;
 use crate::cpushare;
 use crate::framemode;
 use crate::songs;
@@ -298,7 +299,7 @@ impl OpusDec {
         if self.0.is_null() {
             let mut err: i32 = 0;
             self.0 = unsafe { opus::opus_decoder_create(48000, 2, &mut err) };
-            if self.0.is_null() { tracing::error!("opus_decoder_create failed ({err})"); return err.min(-1); }
+            if self.0.is_null() { tracing::error!(easy = %say!(en: "The sound decoder cannot start ({err})", th: "เริ่มตัวถอดเสียงไม่ได้ ({err})", es: "El decodificador de audio no arranca ({err})"), "opus_decoder_create failed ({err})"); return err.min(-1); }
         }
         out.resize(5760 * 2, 0.0);
         unsafe { opus::opus_decode_float(self.0, pkt.as_ptr(), pkt.len() as i32, out.as_mut_ptr(), (out.len() / 2) as i32, 0) }
@@ -589,7 +590,7 @@ impl std::io::Read for SniffSource {
         }
         if let Some(m) = progress { tracing::trace!("{m}"); }
         if dt >= 1000 {
-            if self.slow.ready(Duration::from_secs(5)) { tracing::warn!("source {}: one read took {dt} ms (slow network or server?)", self.label); }
+            if self.slow.ready(Duration::from_secs(5)) { tracing::warn!(easy = %say!(en: "The music website is slow: waited {s:.1} seconds for sound", th: "เว็บต้นทางส่งเสียงมาช้า ต้องรอ {s:.1} วินาที", es: "El sitio de música va lento: {s:.1} segundos de espera", s = dt as f64 / 1000.0), "source {}: one read took {dt} ms (slow network or server?)", self.label); }
         } else if dt >= 250 && self.slow.ready(Duration::from_secs(1)) {
             tracing::debug!("source {}: a read took {dt} ms", self.label);
         }
@@ -738,14 +739,14 @@ impl Track {
         match Track::open_once(input, start_ms, len_hint) {
             Ok(t) => Ok(t),
             Err((e, true)) => {
-                tracing::warn!("track open failed ({e}); trying once more");
+                tracing::warn!(easy = "", "track open failed ({e}); trying once more");
                 std::thread::sleep(Duration::from_millis(400));
                 Track::open_once(input, start_ms, len_hint).map_err(|(e2, _)| {
-                    tracing::warn!("track open failed again for {}: {e2}", Track::shown(input));
+                    tracing::warn!(easy = "", "track open failed again for {}: {e2}", Track::shown(input));
                     e2
                 })
             }
-            Err((e, false)) => { tracing::warn!("track open failed for {}: {e}", Track::shown(input)); Err(e) }
+            Err((e, false)) => { tracing::warn!(easy = "", "track open failed for {}: {e}", Track::shown(input)); Err(e) }
         }
     }
 
@@ -849,7 +850,7 @@ impl Track {
             match t.seek_to(start_ms.max(0)) {
                 Ok(()) => tracing::debug!("track {label}: start offset {start_ms} ms reached in {} ms", t_seek.elapsed().as_millis()),
                 Err(e) => {
-                    tracing::warn!("cannot start at {start_ms} ms, playing from the beginning: {e}");
+                    tracing::warn!(easy = %say!(en: "Cannot start in the middle of this song, playing it from the beginning", th: "เริ่มกลางเพลงไม่ได้ จะเล่นตั้งแต่ต้น", es: "No se puede empezar a mitad de esta canción, suena desde el principio"), "cannot start at {start_ms} ms, playing from the beginning: {e}");
                     t.start_ms = 0;
                 }
             }
@@ -1250,14 +1251,14 @@ pub fn run(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produce
         .unwrap_or_else(|p| {
             // the reason used to be thrown away: it is the first thing needed to find a crash
             let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".into());
-            tracing::error!("producer panicked while playing {shown}: {why}");
+            tracing::error!(easy = %say!(en: "The player broke on this song ({shown}): {why}", th: "ตัวเล่นเพลงผิดพลาดกับเพลงนี้ ({shown}): {why}", es: "El reproductor falló con esta canción ({shown}): {why}"), "producer panicked while playing {shown}: {why}");
             chain.clear_poison();
             Err("decoder crashed on this track".to_string())
         });
     match &res {
         Ok(st) => tracing::debug!("producer: {shown} finished after {:.1} s: {} frames ({} passthrough), {} crossfades, {} gapless hand-offs, source {} Hz",
             t0.elapsed().as_secs_f64(), st.frames, st.passthrough_frames, st.crossfades, st.handoffs, st.source_rate),
-        Err(e) => tracing::warn!("producer: {shown} ended with an error after {:.1} s: {e}", t0.elapsed().as_secs_f64()),
+        Err(e) => tracing::warn!(easy = "", "producer: {shown} ended with an error after {:.1} s: {e}", t0.elapsed().as_secs_f64()),
     }
     if let Err(e) = &res { if let Ok(mut g) = ctl.error.lock() { *g = Some(e.clone()); } }
     ctl.finished.store(true, SeqCst);
@@ -1318,7 +1319,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     pipe.chain.lock().unwrap_or_else(|e| e.into_inner()).reset_state();
                     pref = None; ready = None; level.reset(); quiet.reset();
                 }
-                Err(e) => tracing::warn!("seek to {s} ms refused, still playing from the old position: {e}"),
+                Err(e) => tracing::warn!(easy = %say!(en: "Cannot jump to {to} in this song, it plays on", th: "เลื่อนไปที่ {to} ไม่ได้ จะเล่นต่อจากเดิม", es: "No se puede saltar a {to}, la canción sigue donde estaba", to = crate::say::length(s.max(0) as u64)), "seek to {s} ms refused, still playing from the old position: {e}"),
             }
         }
 
@@ -1364,7 +1365,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
             _ => {}
         }
         if let Some(e) = failed {
-            tracing::warn!("next track could not be loaded: {e}");
+            tracing::warn!(easy = "", "next track could not be loaded: {e}");
             // replaced meanwhile: the failure is about a track nobody waits for any more
             if ctl.claim_next(cached_id).is_some() { if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); } }
             continue;
@@ -1478,7 +1479,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                         level.reset(); quiet.reset(); pref = None;
                     }
                     Err(e) => {
-                        tracing::warn!("hand-off to the next track failed: {e}");
+                        tracing::warn!(easy = "", "hand-off to the next track failed: {e}");
                         if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); }
                         break;
                     }

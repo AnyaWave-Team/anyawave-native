@@ -34,6 +34,7 @@
 //! Speed (hash mode): Argon2id is slow on purpose (~100+ ms). The first correct login pays that cost once;
 //! the server then remembers a per-process, randomly-keyed HMAC of the correct password in memory, so every
 //! later request is checked in microseconds (and wrong passwords are rejected without running Argon2).
+use aw_engine::say;
 use argon2::{password_hash::PasswordHash, Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use hmac::{Hmac, Mac};
@@ -167,16 +168,18 @@ fn verify_argon2(pepper: &[u8], phc: &str, pw: &str) -> bool {
     bool::from(out.as_slice().ct_eq(expected.as_bytes()))
 }
 
-/// Problems that make an AW_PASSWORD value unusable (the server must not start). None = acceptable.
-fn plain_error(pw: &str) -> Option<String> {
+/// Problems that make an AW_PASSWORD value unusable (the server must not start): the technical text and the easy one.
+/// None = acceptable.
+fn plain_error(pw: &str) -> Option<(String, String)> {
     if pw.trim().is_empty() {
-        return Some("it is empty or only spaces".into());
+        return Some(("it is empty or only spaces".into(), say!(en: "it is empty", th: "รหัสว่างเปล่า", es: "está vacía")));
     }
     if pw.len() > MAX_PRESENTED {
-        return Some(format!("it is too long ({} bytes, maximum {MAX_PRESENTED})", pw.len()));
+        return Some((format!("it is too long ({} bytes, maximum {MAX_PRESENTED})", pw.len()), say!(en: "it is too long", th: "รหัสยาวเกินไป", es: "es demasiado larga")));
     }
     if pw.eq_ignore_ascii_case(WELL_KNOWN_DEFAULT) {
-        return Some(format!("'{WELL_KNOWN_DEFAULT}' is the well-known Lavalink default, anyone can guess it"));
+        return Some((format!("'{WELL_KNOWN_DEFAULT}' is the well-known Lavalink default, anyone can guess it"),
+            say!(en: "everybody knows '{WELL_KNOWN_DEFAULT}', it is the Lavalink default", th: "'{WELL_KNOWN_DEFAULT}' เป็นรหัสเริ่มต้นของ Lavalink ที่ใครๆ ก็รู้", es: "todos conocen '{WELL_KNOWN_DEFAULT}', es la de Lavalink por defecto")));
     }
     None
 }
@@ -237,7 +240,8 @@ impl Auth {
 /// server does not start.
 pub fn from_env_checked() -> Option<Auth> {
     if std::env::var("AW_PASSWORD_DIGEST").is_ok() {
-        bootlog::warn("Old variable (AW_PASSWORD_DIGEST)", "ignored (old HMAC format); you can delete it");
+        bootlog::warn("Old variable (AW_PASSWORD_DIGEST)", "ignored (old HMAC format); you can delete it",
+            &say!(en: "AW_PASSWORD_DIGEST is no longer used, you can delete it", th: "ไม่ใช้ AW_PASSWORD_DIGEST แล้ว ลบได้เลย", es: "AW_PASSWORD_DIGEST ya no se usa, puedes borrarlo"));
     }
 
     let hash_env = std::env::var("AW_PASSWORD_HASH").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
@@ -245,12 +249,15 @@ pub fn from_env_checked() -> Option<Auth> {
 
     match (hash_env, plain_env) {
         (None, None) => {
-            bootlog::fail("Password (AW_PASSWORD / AW_PASSWORD_HASH)", "no password is set", FIX_NONE);
+            bootlog::fail("Password (AW_PASSWORD / AW_PASSWORD_HASH)", "no password is set", FIX_NONE,
+                &say!(en: "No password is set", th: "ยังไม่ได้ตั้งรหัสผ่าน", es: "No hay contraseña configurada"),
+                &say!(en: "set AW_PASSWORD to a password of your own (20 characters or more)", th: "ตั้ง AW_PASSWORD เป็นรหัสผ่านของคุณเอง (20 ตัวอักษรขึ้นไป)", es: "pon en AW_PASSWORD una contraseña tuya (20 caracteres o más)"));
             None
         }
         (Some(h), plain) => {
             if plain.is_some() {
-                bootlog::warn("Password (AW_PASSWORD)", "ignored: AW_PASSWORD_HASH is set and takes priority");
+                bootlog::warn("Password (AW_PASSWORD)", "ignored: AW_PASSWORD_HASH is set and takes priority",
+                    &say!(en: "AW_PASSWORD is not used, because AW_PASSWORD_HASH is set too", th: "ไม่ได้ใช้ AW_PASSWORD เพราะตั้ง AW_PASSWORD_HASH ไว้ด้วย", es: "AW_PASSWORD no se usa, porque AW_PASSWORD_HASH también está puesto"));
             }
             from_hash_env(&h)
         }
@@ -261,24 +268,30 @@ pub fn from_env_checked() -> Option<Auth> {
 /// Mode 1: AW_PASSWORD (plain text).
 fn from_plain_env(pw: &str) -> Option<Auth> {
     if std::env::var("AW_PEPPER").map(|p| !p.is_empty()).unwrap_or(false) {
-        bootlog::warn("Pepper (AW_PEPPER)", "ignored: a pepper only works with AW_PASSWORD_HASH");
+        bootlog::warn("Pepper (AW_PEPPER)", "ignored: a pepper only works with AW_PASSWORD_HASH",
+            &say!(en: "AW_PEPPER is not used, it only works with AW_PASSWORD_HASH", th: "ไม่ได้ใช้ AW_PEPPER เพราะใช้ได้กับ AW_PASSWORD_HASH เท่านั้น", es: "AW_PEPPER no se usa, solo funciona con AW_PASSWORD_HASH"));
     }
-    if let Some(why) = plain_error(pw) {
-        bootlog::fail("Password (AW_PASSWORD)", &why, FIX_PLAIN);
+    if let Some((detail, why)) = plain_error(pw) {
+        bootlog::fail("Password (AW_PASSWORD)", &detail, FIX_PLAIN,
+            &say!(en: "The password in AW_PASSWORD cannot be used ({why})", th: "ใช้รหัสผ่านใน AW_PASSWORD ไม่ได้ ({why})", es: "La contraseña de AW_PASSWORD no sirve ({why})"),
+            &say!(en: "choose another one, 20 random characters or more", th: "เลือกรหัสใหม่ แบบสุ่ม 20 ตัวอักษรขึ้นไป", es: "elige otra, de 20 caracteres al azar o más"));
         return None;
     }
     let n = pw.chars().count();
     if pw != pw.trim() {
-        bootlog::warn("Password (AW_PASSWORD)", "starts or ends with a space: your Lavalink client must send exactly the same text");
+        bootlog::warn("Password (AW_PASSWORD)", "starts or ends with a space: your Lavalink client must send exactly the same text",
+            &say!(en: "The password starts or ends with a space, the bot has to send that space too", th: "รหัสผ่านมีช่องว่างอยู่หัวหรือท้าย บอทต้องส่งช่องว่างนั้นมาด้วย", es: "La contraseña empieza o termina con un espacio, el bot también debe enviarlo"));
     }
     if n < MIN_PASSWORD {
-        bootlog::warn("Password (AW_PASSWORD)", &format!("only {n} characters; {MIN_PASSWORD}+ random characters is recommended"));
+        bootlog::warn("Password (AW_PASSWORD)", &format!("only {n} characters; {MIN_PASSWORD}+ random characters is recommended"),
+            &say!(en: "The password is short ({n} characters), {MIN_PASSWORD} or more are safer", th: "รหัสผ่านสั้น ({n} ตัวอักษร) ควรใช้ {MIN_PASSWORD} ตัวขึ้นไป", es: "La contraseña es corta ({n} caracteres), es más seguro usar {MIN_PASSWORD} o más"));
     } else {
         bootlog::ok("Password (AW_PASSWORD)", &format!("set, {n} characters"));
     }
-    bootlog::warn("Password storage", "plain text in the environment variable (AW_PASSWORD_HASH is safer)");
+    bootlog::warn("Password storage", "plain text in the environment variable (AW_PASSWORD_HASH is safer)", "");
     let auth = Auth::build_plain(pw);
-    bootlog::ok("Authentication", "ready (plain-text password; kept in memory only as a keyed digest)");
+    bootlog::ok_say("Authentication", "ready (plain-text password; kept in memory only as a keyed digest)",
+        &say!(en: "Password is set", th: "ตั้งรหัสผ่านแล้ว", es: "Contraseña configurada"));
     Some(auth)
 }
 
@@ -291,11 +304,13 @@ fn from_hash_env(phc: &str) -> Option<Auth> {
             Some(p.into_bytes())
         }
         Ok(p) if !p.is_empty() => {
-            bootlog::fail("Pepper (AW_PEPPER)", &format!("too short ({} characters, need {MIN_PEPPER}+)", p.chars().count()), FIX_PEPPER);
+            bootlog::fail("Pepper (AW_PEPPER)", &format!("too short ({} characters, need {MIN_PEPPER}+)", p.chars().count()), FIX_PEPPER,
+                &say!(en: "AW_PEPPER is too short", th: "AW_PEPPER สั้นเกินไป", es: "AW_PEPPER es demasiado corto"),
+                &say!(en: "use {MIN_PEPPER} characters or more and make a new password hash, or remove AW_PEPPER", th: "ใช้ {MIN_PEPPER} ตัวอักษรขึ้นไปแล้วสร้างแฮชรหัสผ่านใหม่ หรือลบ AW_PEPPER ออก", es: "usa {MIN_PEPPER} caracteres o más y crea un hash nuevo, o quita AW_PEPPER"));
             None
         }
         _ => {
-            bootlog::warn("Pepper (AW_PEPPER)", "not set (optional): running without a pepper");
+            bootlog::warn("Pepper (AW_PEPPER)", "not set (optional): running without a pepper", "");
             Some(Vec::new())
         }
     };
@@ -309,7 +324,9 @@ fn from_hash_env(phc: &str) -> Option<Auth> {
             Some(i)
         }
         Err(e) => {
-            bootlog::fail("Password hash (AW_PASSWORD_HASH)", &e, FIX_HASH);
+            bootlog::fail("Password hash (AW_PASSWORD_HASH)", &e, FIX_HASH,
+                &say!(en: "AW_PASSWORD_HASH is not an argon2id hash that this server accepts", th: "AW_PASSWORD_HASH ไม่ใช่แฮช argon2id ที่เซิร์ฟเวอร์นี้รับ", es: "AW_PASSWORD_HASH no es un hash argon2id que este servidor acepte"),
+                &say!(en: "copy the whole line that begins with $argon2id$, printed by: printf '%s' 'YOUR_PASSWORD' | aw-server --make-hash", th: "คัดลอกทั้งบรรทัดที่ขึ้นต้นด้วย $argon2id$ จากคำสั่ง: printf '%s' 'รหัสผ่านของคุณ' | aw-server --make-hash", es: "copia la línea completa que empieza con $argon2id$, la imprime: printf '%s' 'TU_CONTRASEÑA' | aw-server --make-hash"));
             None
         }
     };
@@ -321,13 +338,15 @@ fn from_hash_env(phc: &str) -> Option<Auth> {
     let _ = verify_argon2(&pepper, phc, "startup-self-test");
     let ms = t0.elapsed().as_millis();
     if ms > 1500 {
-        bootlog::warn("Password check speed", &format!("{ms} ms per Argon2 run (slow: lower memory/iterations or use a bigger instance)"));
+        bootlog::warn("Password check speed", &format!("{ms} ms per Argon2 run (slow: lower memory/iterations or use a bigger instance)"),
+            &say!(en: "Checking the password is slow here, the first login takes {s:.1} seconds", th: "เครื่องนี้ตรวจรหัสผ่านช้า ล็อกอินครั้งแรกใช้ {s:.1} วินาที", es: "Comprobar la contraseña es lento aquí, el primer acceso tarda {s:.1} segundos", s = ms as f64 / 1000.0));
     } else {
         bootlog::ok("Password check speed", &format!("{ms} ms for the first login; later logins are instant"));
     }
     let mode = if pepper.is_empty() { "Argon2id, no pepper" } else { "Argon2id + pepper" };
     let auth = Auth::build_hash(pepper, phc.to_string());
-    bootlog::ok("Authentication", &format!("ready ({mode}; plaintext password is never stored)"));
+    bootlog::ok_say("Authentication", &format!("ready ({mode}; plaintext password is never stored)"),
+        &say!(en: "Password is set", th: "ตั้งรหัสผ่านแล้ว", es: "Contraseña configurada"));
     Some(auth)
 }
 

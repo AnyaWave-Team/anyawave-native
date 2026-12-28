@@ -557,7 +557,7 @@ struct Ctl {
 impl Ctl {
     fn log(&mut self, s: impl Into<String>) {
         let s = s.into();
-        tracing::info!("antutu: {s}");
+        tracing::info!(easy = %format!("antutu: {s}"), "antutu: {s}");
         let t = self.started.elapsed().as_secs();
         self.log.push(format!("[{:02}:{:02}] {}", t / 60, t % 60, s));
         if self.log.len() > 40 { self.log.remove(0); }

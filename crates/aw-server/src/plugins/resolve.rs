@@ -7,6 +7,7 @@
 //! Runs on the producer thread (blocking). A match is reused, also after a restart (matchfile.rs), until it is old or cannot be
 //! opened. Misses are remembered for a few minutes so a
 //! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
+use aw_engine::say;
 use super::{archive, contest::{Contest, Patience, Rules, Search}, matchfile, soundcheck::{self, Found, Listed, Mode, Verdict}, util, youtubemusic, ytdirect};
 use aw_engine::{cpushare, sources::{shortcut, slimjson, soundcloud::{self as sc, ScTrack}}};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
@@ -151,7 +152,7 @@ pub fn resolve_play_url(u: &str) -> Option<Result<String, String>> {
         Ok(url) => Some(Ok(url)),
         Err(e) => match fallback_of(token) {
             Some(f) => {
-                tracing::info!("resolve: no full-length match found, playing the last-resort URL instead");
+                tracing::info!(icon = "🔎", easy = %say!(en: "The full song was not found, a short preview plays instead", th: "ไม่เจอเพลงเต็ม จะเล่นตัวอย่างสั้นแทน", es: "No se encontró la canción completa, suena un fragmento"), "resolve: no full-length match found, playing the last-resort URL instead");
                 Some(Ok(f))
             }
             None => Some(Err(e)),
@@ -364,15 +365,15 @@ fn compare_sound(run: Running, token: &str) {
     let copy = |c: Found| {
         let from = if c.lead_ms > 0 { format!(", the song begins at {:.1} s", c.lead_ms as f32 / 1000.0) } else { String::new() };
         let place = if c.url.starts_with(archive::FILES) { " in the Internet Archive" } else { "" };
-        tracing::info!("resolve: \"{}\": true copy \"{}\"{place} (difference {:.2}{from})", want.title, c.title, c.distance);
+        tracing::info!(icon = "✅", easy = %say!(en: "\"{t}\": found the original (\"{f}\")", th: "\"{t}\": เจอต้นฉบับแล้ว (\"{f}\")", es: "\"{t}\": se encontró la original (\"{f}\")", t = want.title, f = c.title), "resolve: \"{}\": true copy \"{}\"{place} (difference {:.2}{from})", want.title, c.title, c.distance);
         // one at the right speed may be where nobody answered
         let again = c.respeeded && (o.unsure || o.extra_unsure);
         settle(c.url, Verdict::TrueCopy, SystemTime::now() - if again { COPY_TTL - ARCHIVE_AGAIN } else { Duration::ZERO });
     };
     if let Some(c) = o.copy.clone() { return copy(c); }
     if o.unsure { return; }
-    tracing::info!("resolve: \"{}\": none of {} uploads is a true copy", want.title, o.heard);
-    if let Some(n) = &o.near { tracing::info!("resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, n.title, n.distance); }
+    tracing::info!(icon = "🔎", easy = %say!(en: "\"{t}\": listened to {n} uploads, none is surely the original", th: "\"{t}\": ลองฟังแล้ว {n} ไฟล์ ยังไม่เจอต้นฉบับที่แน่ใจ", es: "\"{t}\": se escucharon {n} archivos, ninguno es con seguridad la original", t = want.title, n = o.heard), "resolve: \"{}\": none of {} uploads is a true copy", want.title, o.heard);
+    if let Some(n) = &o.near { tracing::info!(easy = "", "resolve: \"{}\": \"{}\" is close (difference {:.2})", want.title, n.title, n.distance); }
     let other = o.near.map(|n| n.url).or_else(|| contest.named().ok());
     // without an answer of the archive it is asked again before long
     let at = SystemTime::now() - if o.extra_unsure { OTHER_TTL - ARCHIVE_AGAIN } else { Duration::ZERO };
@@ -397,7 +398,7 @@ fn on_youtube(token: &str) -> Option<String> {
             if m.len() >= CACHE_MAX { m.clear(); }
             m.insert(key, id.clone());
             drop(g);
-            if id.is_none() { tracing::info!("resolve: \"{}\" by {} is not on YouTube Music either", w.title, w.author); }
+            if id.is_none() { tracing::info!(easy = "", "resolve: \"{}\" by {} is not on YouTube Music either", w.title, w.author); }
             id?
         }
     };
@@ -421,7 +422,7 @@ fn by_sound(token: &str) -> (Result<String, String>, bool) {
     // no room for a comparison: then by name
     let Some(contest) = comparison(token, SOUND_JOBS, true) else { return named() };
     if let Some(f) = contest.best_in_time(t0, patience()).filter(|f| f.copy || !strict) {
-        tracing::info!("resolve: \"{}\" plays after {:.1} s, the comparison goes on for the next time", f.title, t0.elapsed().as_secs_f32());
+        tracing::info!(easy = "", "resolve: \"{}\" plays after {:.1} s, the comparison goes on for the next time", f.title, t0.elapsed().as_secs_f32());
         return (Ok(f.url), f.copy);
     }
     match verdict(token) {
@@ -514,7 +515,7 @@ pub fn save_now() {
     // cleared first: a match that comes in from here on starts the next save
     let (Some(path), true) = (FILE.get(), SAVING.swap(false, Relaxed)) else { return };
     let Some(text) = CACHE.lock().ok().and_then(|g| Some(matchfile::to_text(g.as_ref()?, &file_settings()))) else { return };
-    if let Err(e) = matchfile::write(path, &text) { tracing::warn!("resolve: cannot write {}: {e}", path.display()); }
+    if let Err(e) = matchfile::write(path, &text) { tracing::warn!(easy = %say!(en: "The list of found songs cannot be saved ({e})", th: "บันทึกรายการเพลงที่เคยหาเจอไม่ได้ ({e})", es: "No se puede guardar la lista de canciones encontradas ({e})"), "resolve: cannot write {}: {e}", path.display()); }
 }
 
 // ------------------------------------------------------------------ matching ahead of time
@@ -576,7 +577,7 @@ fn prefetch_worker() {
                 Some(u) => u,
                 None => {
                     p.workers -= 1;
-                    if p.workers == 0 { tracing::info!("resolve: background matching finished"); }
+                    if p.workers == 0 { tracing::info!(easy = "", "resolve: background matching finished"); }
                     return;
                 }
             }
@@ -586,7 +587,7 @@ fn prefetch_worker() {
         let Ok(mut p) = AHEAD.lock() else { return };
         p.errors = if network { p.errors + 1 } else { 0 };
         if p.errors >= PREFETCH_GIVE_UP {
-            tracing::warn!("resolve: {PREFETCH_GIVE_UP} searches failed in a row, {} tracks will be matched when played", p.queue.len());
+            tracing::warn!(easy = %say!(en: "Searching ahead stopped after {PREFETCH_GIVE_UP} failures, the other {n} songs are searched when they play", th: "หยุดหาเพลงล่วงหน้าเพราะล้มเหลว {PREFETCH_GIVE_UP} ครั้งติดกัน อีก {n} เพลงจะหาตอนเล่น", es: "La búsqueda anticipada paró tras {PREFETCH_GIVE_UP} fallos, las otras {n} canciones se buscan al sonar", n = p.queue.len()), "resolve: {PREFETCH_GIVE_UP} searches failed in a row, {} tracks will be matched when played", p.queue.len());
             p.queue.clear();
             p.errors = 0;
         }
@@ -1344,7 +1345,7 @@ fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, film: Option<
             match audius_search(q) {
                 Ok(cands) => {
                     if let Some((_, c)) = best(&cands, pairs, full, len_ms, MIN_AUDIUS) {
-                        tracing::info!("resolve: no SoundCloud match for \"{}\", using Audius \"{}\"", qs[0], c.title);
+                        tracing::info!(easy = "", "resolve: no SoundCloud match for \"{}\", using Audius \"{}\"", qs[0], c.title);
                         return Ok((c.url.clone(), !transient));
                     }
                 }
@@ -1354,7 +1355,7 @@ fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, film: Option<
     }
 
     if let Some(c) = stand_in(&as_long, pairs, film, full, len_ms) {
-        tracing::info!("resolve: nothing for \"{}\", \"{}\" by {} is the likeliest", qs[0], c.title, c.author);
+        tracing::info!(icon = "🔎", easy = %say!(en: "\"{q}\" was not found by name, the closest is \"{f}\" by {a}", th: "ไม่เจอชื่อ \"{q}\" ตรงๆ ที่ใกล้ที่สุดคือ \"{f}\" ของ {a}", es: "\"{q}\" no se encontró por nombre, lo más parecido es \"{f}\" de {a}", q = qs[0], f = c.title, a = c.author), "resolve: nothing for \"{}\", \"{}\" by {} is the likeliest", qs[0], c.title, c.author);
         return Ok((c.url.clone(), !transient));
     }
 

@@ -6,6 +6,7 @@
 //!
 //! A music video is longer or shorter than its song. The song's own length is looked up when the audio is matched
 //! (`song_of`), so that the scenes around it are not taken for a part of it.
+use aw_engine::say;
 use super::util::{clock_ms, collect_key, match_track, path_segments, query_param, text_of, Meta};
 use super::{resolve::{self, Cand}, youtube, Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
@@ -215,7 +216,7 @@ fn list(list: &str, video: Option<&str>, name: Option<String>) -> Result<Loaded,
                 token = youtube::next_token(&v).filter(|new| *new != t);
             }
             // the tracks read so far are still a good answer
-            Err(e) => tracing::warn!("youtube music: list {list}: stopped after {} tracks ({e})", items.len()),
+            Err(e) => tracing::warn!(easy = %say!(en: "Only the first {n} songs of this list could be read: {why}", th: "อ่านรายการเพลงนี้ได้แค่ {n} เพลงแรก: {why}", es: "Solo se pudieron leer las primeras {n} canciones de esta lista: {why}", n = items.len(), why = say::why(&e.to_string())), "youtube music: list {list}: stopped after {} tracks ({e})", items.len()),
         }
     }
     items.truncate(youtube::max_tracks());
@@ -300,7 +301,7 @@ impl Plugin for YouTubeMusic {
             match search(&q) {
                 Ok(v) if !v.is_empty() => return Ok(Loaded::Search(v)),
                 Ok(_) => tracing::debug!("ytmsearch \"{q}\": no songs, asking YouTube"),
-                Err(e) => tracing::warn!("ytmsearch \"{q}\": {e}; asking YouTube"),
+                Err(e) => tracing::warn!(easy = %say!(en: "YouTube Music search does not work, searching YouTube for \"{q}\" instead", th: "ค้นใน YouTube Music ไม่ได้ จะค้น \"{q}\" ใน YouTube แทน", es: "La búsqueda de YouTube Music no funciona, se busca \"{q}\" en YouTube"), "ytmsearch \"{q}\": {e}; asking YouTube"),
             }
             return youtube::search_with_fallback(&q);
         }

@@ -38,6 +38,7 @@
 //! A plugin whose service stops answering is paused for a minute at a time (health.rs, `GET /v5/plugins`).
 //! Plugin code must not panic: the load runs on its own thread, so a panic only ends that load, but the caller then
 //! gets no useful message.
+use aw_engine::say;
 use crate::bootlog;
 use serde_json::{json, Value};
 use std::{
@@ -228,7 +229,7 @@ pub fn init() {
             "tidal" => {
                 reg.push(Box::new(tidal::Tidal));
                 // the official TIDAL API needs a free developer app; say so at start-up instead of failing later
-                if let Some(problem) = tidal::config_problem() { bootlog::warn("Plugin: tidal", &problem); }
+                if let Some(problem) = tidal::config_problem() { bootlog::warn("Plugin: tidal", &problem, &say!(en: "TIDAL links do not work yet: set AW_TIDAL_CLIENT_ID and AW_TIDAL_CLIENT_SECRET (free, developer.tidal.com)", th: "ลิงก์ TIDAL ยังใช้ไม่ได้: ต้องตั้ง AW_TIDAL_CLIENT_ID กับ AW_TIDAL_CLIENT_SECRET (ฟรีที่ developer.tidal.com)", es: "Los enlaces de TIDAL aún no funcionan: configura AW_TIDAL_CLIENT_ID y AW_TIDAL_CLIENT_SECRET (gratis, developer.tidal.com)")); }
             }
             "audius" => reg.push(Box::new(audius::Audius)),
             "bandcamp" => reg.push(Box::new(bandcamp::Bandcamp)),
@@ -238,20 +239,24 @@ pub fn init() {
             "radio" | "radiobrowser" | "radio-browser" => reg.push(Box::new(radio::Radio)),
             "mixcloud" => reg.push(Box::new(mixcloud::Mixcloud)),
             "soundcloud" => {}
-            other => bootlog::warn("Plugin (AW_PLUGINS)", &format!("unknown plugin '{other}' ignored")),
+            other => bootlog::warn("Plugin (AW_PLUGINS)", &format!("unknown plugin '{other}' ignored"), &say!(en: "There is no music source called '{other}' (AW_PLUGINS)", th: "ไม่มีแหล่งเพลงชื่อ '{other}' (AW_PLUGINS)", es: "No existe ninguna fuente de música '{other}' (AW_PLUGINS)")),
         }
     }
     for p in &reg {
         bootlog::ok(&format!("Plugin: {}", p.name()), p.describes());
     }
+    if crate::logging::easy() {
+        let names = reg.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ");
+        bootlog::ok_say("", "", &say!(en: "{n} music sources: {names}", th: "แหล่งเพลง {n} แห่ง: {names}", es: "{n} fuentes de música: {names}", n = reg.len()));
+    }
     // remote plugins (protocol aw-plugin/1): built-in plugins come first, so a remote plugin can never take over
     // links that a built-in plugin handles
     let (remote_plugins, remote_warnings) = remote::load_manifests();
     for w in &remote_warnings {
-        bootlog::warn("Remote plugin", w);
+        bootlog::warn("Remote plugin", w, &say!(en: "Plugin problem: {w}", th: "ปลั๊กอินมีปัญหา: {w}", es: "Problema con un plugin: {w}"));
     }
     for m in &remote_plugins {
-        bootlog::ok(&format!("Remote plugin: {}", m.name), &remote::summary(m));
+        bootlog::ok_say(&format!("Remote plugin: {}", m.name), &remote::summary(m), &say!(en: "Plugin {n} loaded", th: "โหลดปลั๊กอิน {n} แล้ว", es: "Plugin {n} cargado", n = m.name));
         if !m.prefixes.is_empty() || !m.hosts.is_empty() {
             reg.push(Box::new(remote::RemoteSource::new(m.clone())));
         }
@@ -260,26 +265,27 @@ pub fn init() {
     bootlog::ok("Audio matching", &resolve::describe());
     match resolve::open_file() {
         Ok(t) => bootlog::ok("Known matches (AW_MATCH_FILE)", &t),
-        Err(t) => bootlog::warn("Known matches (AW_MATCH_FILE)", &t),
+        Err(t) => bootlog::warn("Known matches (AW_MATCH_FILE)", &t, &say!(en: "The list of songs found before cannot be used: {t}", th: "ใช้รายการเพลงที่เคยหาเจอไม่ได้: {t}", es: "No se puede usar la lista de canciones ya encontradas: {t}")),
     }
     if let Some((fine, text)) = ytdirect::describe() {
         let name = "YouTube direct audio (AW_YOUTUBE_DIRECT)";
-        if fine { bootlog::ok(name, &text); } else { bootlog::warn(name, &text); }
+        if fine { bootlog::ok_say(name, &text, &say!(en: "Songs that are nowhere else play straight from YouTube", th: "เพลงที่หาที่อื่นไม่เจอจะเล่นจาก YouTube โดยตรง", es: "Las canciones que no están en otro sitio suenan directamente de YouTube")); }
+        else { bootlog::warn(name, &text, &say!(en: "Playing straight from YouTube has a problem: {text}", th: "การเล่นจาก YouTube โดยตรงมีปัญหา: {text}", es: "Hay un problema para reproducir directamente de YouTube: {text}")); }
     }
     match cache_ttl_from_env() {
         Ok(d) if d.is_zero() => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", "off"),
         Ok(d) => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("{} s", d.as_secs())),
-        Err(v) => bootlog::warn("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("invalid value '{v}', using default: {CACHE_DEFAULT_SECS} s")),
+        Err(v) => bootlog::warn("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("invalid value '{v}', using default: {CACHE_DEFAULT_SECS} s"), &bootlog::bad_value("AW_PLUGIN_CACHE_SECONDS", &v)),
     }
     match env_u64("AW_PLUGIN_TIMEOUT_SECONDS", TIMEOUT_DEFAULT_SECS) {
         Ok(0) => bootlog::ok("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", "off"),
         Ok(n) => bootlog::ok("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", &format!("{n} s")),
-        Err(v) => bootlog::warn("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", &format!("invalid value '{v}', using default: {TIMEOUT_DEFAULT_SECS} s")),
+        Err(v) => bootlog::warn("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", &format!("invalid value '{v}', using default: {TIMEOUT_DEFAULT_SECS} s"), &bootlog::bad_value("AW_PLUGIN_TIMEOUT_SECONDS", &v)),
     }
     match env_u64("AW_PLUGIN_MAX_PARALLEL", PARALLEL_DEFAULT) {
         Ok(0) => bootlog::ok("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", "no limit"),
         Ok(n) => bootlog::ok("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", &format!("{n} at once")),
-        Err(v) => bootlog::warn("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", &format!("invalid value '{v}', using default: {PARALLEL_DEFAULT} at once")),
+        Err(v) => bootlog::warn("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", &format!("invalid value '{v}', using default: {PARALLEL_DEFAULT} at once"), &bootlog::bad_value("AW_PLUGIN_MAX_PARALLEL", &v)),
     }
     let _ = REG.set(reg);
     aw_engine::sources::set_url_resolver(resolve_any);

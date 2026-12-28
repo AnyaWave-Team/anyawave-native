@@ -1,6 +1,7 @@
 //! How each plugin is doing, for `GET /v5/plugins`, and a pause for a plugin whose service has stopped answering.
 //! Without the pause every request for a dead service waits for the full deadline and holds a load slot meanwhile.
 //! Only slow failures count towards a pause: a quick error ("not found", "private") means the service is there.
+use aw_engine::say;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -72,7 +73,7 @@ pub fn paused(name: &'static str) -> Option<Duration> { with(name, |h| h.paused(
 
 pub fn record(name: &'static str, took: Duration, error: Option<&str>) {
     if with(name, |h| h.record(took, error, Instant::now())) {
-        tracing::warn!("plugin {name}: its service does not answer, paused for {} s ({})", PAUSE.as_secs(), error.unwrap_or(""));
+        tracing::warn!(easy = %say!(en: "{name} does not answer, left alone for {s} seconds", th: "{name} ไม่ตอบ พักไว้ {s} วินาที", es: "{name} no responde, en pausa {s} segundos", s = PAUSE.as_secs()), "plugin {name}: its service does not answer, paused for {} s ({})", PAUSE.as_secs(), error.unwrap_or(""));
     }
 }
 

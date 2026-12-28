@@ -9,6 +9,7 @@
 //! Logging (see vlog.rs): a shard that wakes up very late or needs longer than one tick for its players warns at once
 //! (at most every 10 s); with AW_LOG_VERBOSE a stats line per shard is logged every AW_LOG_STATS_SECS seconds
 //! (players, how late the ticks started, how long the work took) and every player joining / leaving is logged.
+use crate::say;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Sender, RecvTimeoutError};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
@@ -34,7 +35,7 @@ pub trait Tickable: Send {
 /// One tick of one player; a panic removes that player and never reaches the shard thread.
 fn tick_guarded(p: &mut Box<dyn Tickable>, now: Instant) -> bool {
     catch_unwind(AssertUnwindSafe(|| p.tick(now))).unwrap_or_else(|_| {
-        tracing::error!("voice sender panicked: this player was removed, the others keep playing");
+        tracing::error!(easy = %say!(en: "The sound of one room broke and was stopped, the other rooms play on", th: "เสียงของห้องหนึ่งผิดพลาดและถูกหยุด ห้องอื่นยังเล่นปกติ", es: "El audio de una sala falló y se detuvo, las demás siguen"), "voice sender panicked: this player was removed, the others keep playing");
         let _ = catch_unwind(AssertUnwindSafe(|| p.on_panic()));
         false
     })
@@ -69,6 +70,12 @@ fn env_u(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// a tick has to be this late, and 3 ticks, before it is worth a warning: less than that nobody hears
 const WARN_LATE: Duration = Duration::from_millis(30);
+
+/// A computer that is too busy is one thing to know, however many shards notice it and in how many ways.
+fn once_a_minute(text: impl FnOnce() -> String) -> String {
+    static TOLD: std::sync::Mutex<crate::vlog::Throttle> = std::sync::Mutex::new(crate::vlog::Throttle::new());
+    if TOLD.lock().unwrap_or_else(|e| e.into_inner()).ready(Duration::from_secs(60)) { text() } else { String::new() }
+}
 
 pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
     let (tx, rx) = channel::<Box<dyn Tickable>>();
@@ -115,17 +122,17 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
             let work = t.elapsed();
             win.add(late, work, players.len());
             if late >= (period * 3).max(WARN_LATE) && !players.is_empty() && warn_late.ready(Duration::from_secs(10)) {
-                tracing::warn!("shard {nm}: a tick started {} ms late (limit for one tick: {period_ms} ms): CPU throttling or a paused VM? Audio may stutter. (AW_SPIN_US / AW_CATCHUP_FRAMES tune this)", late.as_millis());
+                tracing::warn!(easy = %once_a_minute(|| say!(en: "This computer was busy for {ms} ms, the music may stutter", th: "เครื่องทำงานไม่ทัน {ms} มิลลิวินาที เสียงอาจสะดุด", es: "El equipo estuvo ocupado {ms} ms, la música puede cortarse", ms = late.as_millis())), "shard {nm}: a tick started {} ms late (limit for one tick: {period_ms} ms): CPU throttling or a paused VM? Audio may stutter. (AW_SPIN_US / AW_CATCHUP_FRAMES tune this)", late.as_millis());
             }
             if work > period && warn_work.ready(Duration::from_secs(10)) {
-                tracing::warn!("shard {nm}: one tick of {} player(s) took {} ms, longer than the {period_ms} ms tick: this host is too slow for that many rooms on one shard", players.len(), work.as_millis());
+                tracing::warn!(easy = %once_a_minute(|| say!(en: "This computer is too slow for {n} rooms at once", th: "เครื่องนี้ช้าเกินไปสำหรับ {n} ห้องพร้อมกัน", es: "Este equipo es demasiado lento para {n} salas a la vez", n = players.len())), "shard {nm}: one tick of {} player(s) took {} ms, longer than the {period_ms} ms tick: this host is too slow for that many rooms on one shard", players.len(), work.as_millis());
             }
             next += period;
             // missed deadlines are caught up by looping without sleeping (bounded burst)
             let end = Instant::now();
             if end > next + period * catchup {
                 if warn_sync.ready(Duration::from_secs(10)) {
-                    tracing::warn!("shard {nm}: fell {} ms behind (more than {catchup} ticks): resynchronising, the audio of that time is skipped", end.saturating_duration_since(next).as_millis());
+                    tracing::warn!(easy = %once_a_minute(|| say!(en: "This computer fell {ms} ms behind, that bit of music was skipped", th: "เครื่องตามไม่ทัน {ms} มิลลิวินาที ข้ามเสียงช่วงนั้นไป", es: "El equipo se retrasó {ms} ms, se saltó ese trozo de música", ms = end.saturating_duration_since(next).as_millis())), "shard {nm}: fell {} ms behind (more than {catchup} ticks): resynchronising, the audio of that time is skipped", end.saturating_duration_since(next).as_millis());
                 }
                 next = Instant::now() + period;
             }

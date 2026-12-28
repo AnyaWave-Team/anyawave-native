@@ -37,6 +37,11 @@ anyawave:
   # SoundCloud is always on.  Example: 'youtube,spotify'
   plugins: ''                  # -> AW_PLUGINS
 
+  # Language of the log: en, th or es. '' = the language of the system, else English
+  log_lang: ''                 # -> AW_LOG_LANG
+  # easy = one short line for each thing that happens; full = the technical log for developers. '' = easy
+  log_format: ''               # -> AW_LOG_FORMAT
+
   # Apple Music storefront (us, th, jp, gb ...)
   apple_country: us            # -> AW_APPLE_COUNTRY
 

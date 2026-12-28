@@ -52,6 +52,8 @@ if [ -f "$CONFIG" ]; then
       anyawave.pepper)        set_default AW_PEPPER "$val" ;;
       anyawave.hifi_max)      set_default AW_HIFI_MAX "$val" ;;
       anyawave.plugins)       set_default AW_PLUGINS "$val" ;;
+      anyawave.log_lang)      set_default AW_LOG_LANG "$val" ;;
+      anyawave.log_format)    set_default AW_LOG_FORMAT "$val" ;;
       anyawave.apple_country) set_default AW_APPLE_COUNTRY "$val" ;;
       anyawave.auth_max_fails) set_default AW_AUTH_MAX_FAILS "$val" ;;
       anyawave.auth_lock_seconds) set_default AW_AUTH_LOCK_SECS "$val" ;;
@@ -86,15 +88,30 @@ if [ -f "$CONFIG" ]; then
       env.*)                  set_default "${key#env.}" "$val" ;;
     esac
   done < <(awk "$AWK_PROG" "$CONFIG")
-  echo "[ OK ] Config loaded: $CONFIG"
+  CONFIG_FOUND=1
 else
-  echo "[WARN] Config file not found: $CONFIG (using environment variables only)"
+  CONFIG_FOUND=0
+fi
+
+# The language of the log (AW_LOG_LANG: en, th, es), as in aw-server.  say EN TH ES
+LOG_LANG="${AW_LOG_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-en}}}}"
+say() {
+  case "$LOG_LANG" in
+    [Tt][Hh]*|ไทย) printf '%s\n' "$2" ;;
+    [Ee][Ss]*|[Ss][Pp][Aa]*) printf '%s\n' "$3" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+if [ "$CONFIG_FOUND" -eq 1 ]; then
+  say "[ OK ] Settings read from $CONFIG" "[ OK ] อ่านการตั้งค่าจาก $CONFIG แล้ว" "[ OK ] Ajustes leídos de $CONFIG"
+else
+  say "[WARN] No settings file at $CONFIG (using environment variables only)" "[WARN] ไม่เจอไฟล์ตั้งค่า $CONFIG (ใช้ตัวแปรแวดล้อมอย่างเดียว)" "[WARN] No hay archivo de ajustes en $CONFIG (solo se usan variables de entorno)"
 fi
 
 # ---------- first start: make a password for the user ----------
 ensure_password() {
   if [ -n "${AW_PASSWORD_HASH:-}" ]; then
-    echo "[ OK ] Password: already set"
     return 0
   fi
   local pass out hash saved=0
@@ -102,7 +119,7 @@ ensure_password() {
   out="$(printf '%s' "$pass" | "$BIN" --make-hash 2>&1 || true)"
   hash="$(printf '%s\n' "$out" | grep -o '\$argon2id\$[^[:space:]]*' | tail -n1 || true)"
   if [ "${#pass}" -lt 20 ] || [ -z "$hash" ]; then
-    echo "[FAIL] Could not make a password hash automatically:" >&2
+    say "[FAIL] Could not make a password automatically:" "[FAIL] สร้างรหัสผ่านอัตโนมัติไม่สำเร็จ:" "[FAIL] No se pudo crear una contraseña automáticamente:" >&2
     echo "$out" >&2
     return 1
   fi
@@ -121,16 +138,15 @@ ensure_password() {
 
   echo
   echo "=============================================================="
-  echo " FIRST START - a password was made for you"
+  say " FIRST START - a password was made for you" " เปิดครั้งแรก - สร้างรหัสผ่านให้คุณแล้ว" " PRIMER ARRANQUE - se creó una contraseña para ti"
   echo
   echo "   PASSWORD:  $pass"
   echo
-  echo " DO NOT SHARE IT. Your bot sends this password to connect."
+  say " DO NOT SHARE IT. Your bot sends this password to connect." " ห้ามบอกใคร บอทของคุณใช้รหัสนี้เชื่อมต่อ" " NO LA COMPARTAS. Tu bot envía esta contraseña para conectarse."
   if [ "$saved" -eq 1 ]; then
-    echo " It is shown only this once (only its hash is saved in the file)."
+    say " It is shown only this once (only its hash is saved in the file)." " แสดงครั้งนี้ครั้งเดียว (ในไฟล์เก็บแค่แฮช)" " Solo se muestra esta vez (en el archivo solo se guarda su hash)."
   else
-    echo " This place cannot save files, so a NEW password is made on every"
-    echo " restart. To keep THIS one, set this environment variable now:"
+    say " This place cannot save files, so a NEW password is made on every restart. To keep THIS one, set this environment variable now:" " ที่นี่บันทึกไฟล์ไม่ได้ จึงสร้างรหัสใหม่ทุกครั้งที่เปิด ถ้าจะใช้รหัสนี้ต่อ ให้ตั้งตัวแปรแวดล้อมนี้ตอนนี้เลย:" " Aquí no se pueden guardar archivos: cada reinicio crea una contraseña NUEVA. Para conservar ESTA, define ahora esta variable de entorno:"
     echo "   AW_PASSWORD_HASH='$hash'"
   fi
   echo "=============================================================="

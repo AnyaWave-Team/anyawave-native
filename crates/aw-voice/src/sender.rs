@@ -15,6 +15,7 @@
 //! Logging (see aw_engine::vlog): an empty buffer of 250 ms or more (audible stutter) always warns, with how long it lasted;
 //! with AW_LOG_VERBOSE every underrun, pause/resume, seek-drop, first packet of a track and the end of a track is logged,
 //! plus a stats line every AW_LOG_STATS_SECS seconds (packets sent, buffer fill, stutter ticks, position).
+use aw_engine::say;
 use crate::{crypto::Transport, dave::DaveCtx, pack, rtp::Rtp};
 use aw_engine::player::OPUS_SILENCE;
 use aw_engine::producer::{Control, Packet};
@@ -122,12 +123,14 @@ impl VoiceSender {
             self.enc_fail += 1;
             self.stats.encrypt_failed.fetch_add(1, Relaxed);
             if self.enc_fail == 1 || self.enc_fail % 500 == 0 {
-                tracing::warn!("voice sender: an audio frame was not sent: {e} ({} frames dropped in a row)", self.enc_fail);
+                let easy = if self.enc_fail < 500 { String::new() } else { say!(en: "{room}: no sound is sent, there is no encryption key yet (normal while the bot is alone in the channel)", th: "{room}: ยังไม่ส่งเสียง เพราะยังไม่ได้กุญแจเข้ารหัส (ปกติถ้าบอทอยู่คนเดียวในห้อง)", es: "{room}: no se envía audio, aún no hay clave de cifrado (normal si el bot está solo en el canal)", room = say::room(self.who())) };
+                tracing::warn!(easy = %easy, "voice sender: an audio frame was not sent: {e} ({} frames dropped in a row)", self.enc_fail);
             }
             return;
         }
         if self.enc_fail > 0 {
-            tracing::info!("voice sender: sending works again after {} dropped frames", self.enc_fail);
+            let easy = if self.enc_fail < 500 { String::new() } else { say!(en: "{room}: the sound is back", th: "{room}: เสียงกลับมาแล้ว", es: "{room}: el audio ha vuelto", room = say::room(self.who())) };
+            tracing::info!(icon = "✅", easy = %easy, "voice sender: sending works again after {} dropped frames", self.enc_fail);
             self.enc_fail = 0;
         }
         let _ = self.sock.send(&self.buf);
@@ -235,14 +238,14 @@ impl Tickable for VoiceSender {
                 if !started {
                     tracing::debug!("voice[{}] the track took {ms} ms to load", self.who());
                 } else if ms >= 250 && self.long_under.ready(Duration::from_secs(2)) {
-                    tracing::warn!("voice[{}] audio stuttered: the buffer was empty for {ms} ms at {} ms (network or CPU too slow? AW_LOG_VERBOSE=1 shows the source and shard timings)", self.who(), self.last_pos);
+                    tracing::warn!(easy = %say!(en: "{room}: the music stopped for {s:.1} seconds (slow network or computer)", th: "{room}: เสียงสะดุด {s:.1} วินาที (เน็ตหรือเครื่องช้า)", es: "{room}: la música se cortó {s:.1} segundos (red o equipo lento)", room = say::room(self.who()), s = ms as f64 / 1000.0), "voice[{}] audio stuttered: the buffer was empty for {ms} ms at {} ms (network or CPU too slow? AW_LOG_VERBOSE=1 shows the source and shard timings)", self.who(), self.last_pos);
                 } else {
                     tracing::debug!("voice[{}] buffer filled again after {ms} ms", self.who());
                 }
             }
         }
         if limit > 0 && underrun && stall >= limit {
-            tracing::warn!("voice sender: no audio for {} s, ending the track (AW_STALL_SECS changes this, 0 = off)", limit * self.tick_ms / 1000);
+            tracing::warn!(easy = %say!(en: "{room}: no sound came for {s} seconds, this song ends here", th: "{room}: ไม่มีเสียงมา {s} วินาที จบเพลงนี้", es: "{room}: no llegó audio en {s} segundos, la canción termina aquí", room = say::room(self.who()), s = limit * self.tick_ms / 1000), "voice sender: no audio for {} s, ending the track (AW_STALL_SECS changes this, 0 = off)", limit * self.tick_ms / 1000);
         }
 
         if let Some(p) = frame {

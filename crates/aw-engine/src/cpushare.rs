@@ -331,7 +331,7 @@ mod onecore {
             (before, used, at) = (now, u, Instant::now());
             if let Some(c) = better_core(core, ours, &b) {
                 tracing::debug!("core {core} is busy with other programs, going on on core {c}");
-                if !go_to(&[c]) { tracing::warn!("could not leave core {core}: using all cores again"); go_to(&cores); return; }
+                if !go_to(&[c]) { tracing::warn!(easy = "", "could not leave core {core}: using all cores again"); go_to(&cores); return; }
                 core = c;
             }
         }

@@ -33,7 +33,7 @@ AnyaWave คือเซิร์ฟเวอร์เสียงที่เ�
 - 🆕 **AnyaWave API v.1.3** (preview, อยู่ที่ `/v5`) ใช้คู่กับ v4 ได้ มีคิวเพลง, undo, sleep timer, snapshot และ WebSocket ที่รับอีเวนต์และส่งคำสั่งได้ ดู [docs/api-v5.md](docs/api-v5.md)
 - 🔌 **ปลั๊กอินภายนอก** เขียนด้วยภาษาอะไรก็ได้ ดู [docs/plugin-protocol.md](docs/plugin-protocol.md)
 - 🎵 แหล่งเพลงเพิ่ม: Deezer, Tidal, Audius, Bandcamp, QQ Music, JOOX, Amazon Music, วิทยุ และ Mixcloud
-- 📝 ล็อกแบบละเอียด ดู [docs/changelog-1.3.md](docs/changelog-1.3.md)
+- 📝 **ล็อกอ่านง่าย 3 ภาษา** (ไทย อังกฤษ สเปน) ตั้ง `AW_LOG_LANG=th` หนึ่งเหตุการณ์ต่อหนึ่งบรรทัด และยังมีล็อกแบบละเอียดไว้ไล่ปัญหา ดู [LOGGING.md](LOGGING.md)
 
 ### ความสามารถ
 
@@ -45,7 +45,7 @@ AnyaWave คือเซิร์ฟเวอร์เสียงที่เ�
   - **SoundCloud** เปิดเสมอ: เสียงและข้อมูลเพลง (ลิงก์, เพลย์ลิสต์, `scsearch:`)
   - **YouTube / YouTube Music / Spotify / Apple Music** เป็นแบบ metadata เท่านั้น แล้วระบบจะหาเพลงที่ตรงที่สุดบน SoundCloud มาเล่นแทน
 - 🛡️ **ความปลอดภัย** รหัสผ่านสองโหมด, ล็อกเมื่อใส่รหัสผิดบ่อย (ตอบ 429), ไม่พิมพ์ความลับลงล็อก
-- 📋 **ล็อกตอนสตาร์ตอ่านง่าย** มี `[ OK ]` `[WARN]` `[FAIL]` และบอกวิธีแก้ทุกบรรทัดที่ผิด
+- 📋 **ล็อกตอนสตาร์ตอ่านง่าย** บอกเฉพาะที่ต้องรู้ และบอกวิธีแก้ทุกบรรทัดที่ผิด (`AW_LOG_FORMAT=full` แสดงครบทุกการตั้งค่า)
 - ♻️ **ปิดเครื่องอย่างนุ่มนวล** รับ SIGTERM แล้วปิดการเชื่อมต่อเสียงก่อน (เหมาะกับการ deploy บน Render)
 
 ### ตั้งรหัสผ่าน (จำเป็น)
@@ -128,6 +128,8 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_PASSWORD_HASH` | ไม่มี | hash Argon2id (โหมด 2) |
 | `AW_PEPPER` | ไม่ตั้ง | pepper สำหรับ hash (ไม่บังคับ, 16+ ตัวอักษร) |
 | `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
+| `AW_LOG_LANG` | ภาษาของระบบ | ภาษาของล็อก: `th`, `en`, `es` |
+| `AW_LOG_FORMAT` | `easy` | `easy` = อ่านง่าย, `full` = แบบเทคนิค ดู [LOGGING.md](LOGGING.md) |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
 | `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
@@ -187,7 +189,7 @@ AnyaWave is a **Lavalink v4-compatible audio server** written in **Rust**. It pl
 - 🆕 **AnyaWave API v.1.3** (preview, served under `/v5`), alongside v4: server-side queue, undo, sleep timer, snapshots, and a WebSocket for events and commands. See [docs/api-v5.md](docs/api-v5.md).
 - 🔌 **Remote plugins** in any language. See [docs/plugin-protocol.md](docs/plugin-protocol.md).
 - 🎵 More sources: Deezer, Tidal, Audius, Bandcamp, QQ Music, JOOX, Amazon Music, radio and Mixcloud.
-- 📝 Detailed logging. See [docs/changelog-1.3.md](docs/changelog-1.3.md).
+- 📝 **An easy log in 3 languages** (English, Thai, Spanish): `AW_LOG_LANG=en`, one short line for each thing that happens. The detailed log is still there for hard problems. See [LOGGING.md](LOGGING.md).
 
 ### Features
 
@@ -199,7 +201,7 @@ AnyaWave is a **Lavalink v4-compatible audio server** written in **Rust**. It pl
   - **SoundCloud** is always on: audio and metadata (links, playlists, `scsearch:`)
   - **YouTube / YouTube Music / Spotify / Apple Music** are metadata-only; the engine finds the best SoundCloud match and plays that audio
 - 🛡️ **Security**: two password modes, a lock after repeated wrong passwords (HTTP 429), secrets never printed to logs
-- 📋 **Readable startup log** with `[ OK ]`, `[WARN]` and `[FAIL]` lines and a "How to fix" hint for every failure
+- 📋 **Readable startup log** with only what you have to know and a "How to fix" hint for every failure (`AW_LOG_FORMAT=full` lists every setting)
 - ♻️ **Graceful shutdown**: on SIGTERM it closes voice connections first (good for Render deploys)
 
 ### Set the password (required)
@@ -282,6 +284,8 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `AW_PASSWORD_HASH` | none | Argon2id hash (mode 2) |
 | `AW_PEPPER` | unset | Optional pepper for the hash (16+ characters) |
 | `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
+| `AW_LOG_LANG` | system language | Language of the log: `en`, `th`, `es` |
+| `AW_LOG_FORMAT` | `easy` | `easy` = short lines for people, `full` = technical. See [LOGGING.md](LOGGING.md) |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
 | `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
@@ -341,7 +345,7 @@ AnyaWave es un **servidor de audio compatible con Lavalink v4** escrito en **Rus
 - 🆕 **AnyaWave API v.1.3** (preview, en `/v5`), junto a v4: cola en el servidor, deshacer, temporizador de apagado, snapshots y un WebSocket para eventos y comandos. Ver [docs/api-v5.md](docs/api-v5.md).
 - 🔌 **Plugins externos** en cualquier lenguaje. Ver [docs/plugin-protocol.md](docs/plugin-protocol.md).
 - 🎵 Más fuentes: Deezer, Tidal, Audius, Bandcamp, QQ Music, JOOX, Amazon Music, radio y Mixcloud.
-- 📝 Logs detallados. Ver [docs/changelog-1.3.md](docs/changelog-1.3.md).
+- 📝 **Un log fácil en 3 idiomas** (español, inglés, tailandés): `AW_LOG_LANG=es`, una línea corta por cada cosa que pasa. El log detallado sigue ahí para los problemas difíciles. Ver [LOGGING.md](LOGGING.md).
 
 ### Características
 
@@ -353,7 +357,7 @@ AnyaWave es un **servidor de audio compatible con Lavalink v4** escrito en **Rus
   - **SoundCloud** siempre activo: audio y metadatos (enlaces, listas, `scsearch:`)
   - **YouTube / YouTube Music / Spotify / Apple Music** solo metadatos; el motor busca la mejor coincidencia en SoundCloud y reproduce ese audio
 - 🛡️ **Seguridad**: dos modos de contraseña, bloqueo tras varias contraseñas incorrectas (HTTP 429), nunca imprime secretos en los logs
-- 📋 **Log de arranque legible** con líneas `[ OK ]`, `[WARN]` y `[FAIL]` y una pista "How to fix" en cada fallo
+- 📋 **Log de arranque legible** solo con lo que hace falta saber y una pista "Cómo arreglarlo" en cada fallo (`AW_LOG_FORMAT=full` muestra todos los ajustes)
 - ♻️ **Apagado ordenado**: con SIGTERM cierra primero las conexiones de voz (ideal para despliegues en Render)
 
 ### Configura la contraseña (obligatorio)
@@ -423,6 +427,8 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `AW_PASSWORD_HASH` | ninguna | Hash Argon2id (modo 2) |
 | `AW_PEPPER` | sin definir | Pepper opcional para el hash (16+ caracteres) |
 | `PORT` | `2333` (Docker: `10000`) | Puerto en el que escucha el servidor |
+| `AW_LOG_LANG` | idioma del sistema | Idioma del log: `es`, `en`, `th` |
+| `AW_LOG_FORMAT` | `easy` | `easy` = líneas cortas para personas, `full` = técnico. Ver [LOGGING.md](LOGGING.md) |
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
 | `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins que se cargan (SoundCloud siempre activo) |

@@ -8,6 +8,7 @@ pub mod mqa;
 pub mod player;
 pub mod producer;
 pub mod resample;
+pub mod say;
 pub mod scheduler;
 pub mod songs;
 pub mod soundprint;

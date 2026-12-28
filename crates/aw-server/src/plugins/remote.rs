@@ -9,6 +9,7 @@
 //!             them to {url}/load; the answer lists tracks (with their own audio URL, or metadata only)
 //!   rest      GET/POST/... /v4/plugins/{name}/{path} (with the server password) is forwarded to {url}/rest/{path}
 //! The plugin's own token is sent as the Authorization header; the server password is NEVER sent to a plugin.
+use aw_engine::say;
 use super::{resolve, Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use serde_json::{json, Value};
@@ -175,7 +176,7 @@ pub fn start(ms: Vec<Manifest>) {
             .spawn(move || event_worker(mm, rx));
         match spawned {
             Ok(_) => sinks.push(Sink { events: m.events.clone(), tx }),
-            Err(e) => tracing::warn!("plugin '{}': could not start the event thread: {e}", m.name),
+            Err(e) => tracing::warn!(easy = %say!(en: "Plugin {n} gets no events ({e})", th: "ปลั๊กอิน {n} จะไม่ได้รับเหตุการณ์ ({e})", es: "El plugin {n} no recibe eventos ({e})", n = m.name), "plugin '{}': could not start the event thread: {e}", m.name),
         }
     }
     let _ = SINKS.set(sinks);
@@ -205,7 +206,7 @@ fn event_worker(m: Manifest, rx: Receiver<String>) {
             failed += 1;
             let due = last_warn.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true);
             if due {
-                tracing::warn!("plugin '{}': {failed} event(s) could not be delivered ({})", m.name, describe_err(&e));
+                tracing::warn!(easy = %say!(en: "Plugin {n} did not take {failed} events", th: "ปลั๊กอิน {n} ไม่รับเหตุการณ์ {failed} รายการ", es: "El plugin {n} no aceptó {failed} eventos", n = m.name), "plugin '{}': {failed} event(s) could not be delivered ({})", m.name, describe_err(&e));
                 last_warn = Some(Instant::now());
                 failed = 0;
             }

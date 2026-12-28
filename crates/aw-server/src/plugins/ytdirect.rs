@@ -5,6 +5,7 @@
 //! audio is looked up in YouTube Music by name, artist and length (resolve.rs).
 //! A "not a bot" answer from YouTube starts a rest at once. The quota is kept in memory: a restart clears it. YouTube's terms do not allow this and it can get the
 //! server's address blocked.
+use aw_engine::say;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     io::{Read, Write},
@@ -237,23 +238,23 @@ fn direct(c: &Config, id: &str) -> Option<String> {
     }
     let quota = || QUOTA.lock().unwrap_or_else(|e| e.into_inner());
     if !quota().take(Instant::now(), c.limit, c.rest) {
-        tracing::info!("youtube direct: resting, using the matched audio for {id}");
+        tracing::info!(easy = "", "youtube direct: resting, using the matched audio for {id}");
         return None;
     }
     match audio_url(c, id) {
         Ok(url) => {
-            tracing::info!("youtube direct: playing {id} from YouTube");
+            tracing::info!(icon = "▶️", easy = %say!(en: "This song plays straight from YouTube", th: "เพลงนี้เล่นจาก YouTube โดยตรง", es: "Esta canción suena directamente de YouTube"), "youtube direct: playing {id} from YouTube");
             lock(&LAST).push((id.to_string(), url.clone(), Instant::now()));
             Some(url)
         }
         Err(e) if e.contains("not a bot") => {
             quota().pause(Instant::now(), c.rest);
-            tracing::warn!("youtube direct: YouTube is asking this server to prove it is not a bot; resting {} s", c.rest.as_secs());
+            tracing::warn!(easy = %say!(en: "YouTube blocks this server, no songs from there for {m} minutes", th: "YouTube บล็อกเครื่องนี้ จะไม่ดึงเพลงจากที่นั่น {m} นาที", es: "YouTube bloquea este servidor, sin canciones de allí durante {m} minutos", m = c.rest.as_secs() / 60), "youtube direct: YouTube is asking this server to prove it is not a bot; resting {} s", c.rest.as_secs());
             None
         }
         Err(e) => {
             quota().give_back();
-            tracing::warn!("youtube direct: {id}: {e}; using the matched audio");
+            tracing::warn!(easy = %say!(en: "YouTube did not give this song, another source plays it: {why}", th: "ดึงเพลงนี้จาก YouTube ไม่ได้ จะเล่นจากแหล่งอื่น: {why}", es: "YouTube no dio esta canción, suena de otra fuente: {why}", why = say::why(&e)), "youtube direct: {id}: {e}; using the matched audio");
             None
         }
     }

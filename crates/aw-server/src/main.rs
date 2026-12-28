@@ -8,6 +8,7 @@
 //!   GET    /v4/decodetrack?encodedTrack=                       POST /v4/decodetracks ["enc",...]
 //!   GET    /v4/routeplanner/status   POST /v4/routeplanner/free/{address,all}
 //!   GET    /v4/info  /v4/stats  /version      GET /debug/probe?url=&secs=&key=
+use aw_engine::say;
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -43,7 +44,9 @@ mod auth;
 mod authguard;
 mod bootlog;
 mod codec;
+mod eventlog;
 mod filters;
+mod logging;
 mod plugins;
 mod xfade;
 
@@ -134,6 +137,7 @@ struct Player {
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
 fn emit(s: &Session, v: Value) {
+    eventlog::log(&v);
     plugins::publish_event(&v);   // remote plugins that asked for this event (never blocks)
     let _ = s.events.send(v.to_string());
 }
@@ -164,7 +168,7 @@ async fn serve(core: Option<String>) {
         eprintln!("--make-digest was replaced by --make-hash (Argon2id). Use: printf '%s' 'PASSWORD' | aw-server --make-hash   (optional: AW_PEPPER=... in front)");
         std::process::exit(1);
     }
-    tracing_subscriber::fmt::init();
+    logging::init();
     bootlog::banner();
 
     // Setup helper for hosts without a shell (e.g. a phone + Render free plan):
@@ -173,6 +177,11 @@ async fn serve(core: Option<String>) {
     // (Even easier: set nothing, and the server makes a password for you on start - see auth.rs.)
     if let Ok(pw) = std::env::var("AW_SETUP_PASSWORD") {
         match auth::make_hash_for(&pw) {
+            Ok(h) if logging::easy() => {
+                println!("{}", logging::line("✅", &say!(en: "Your password hash is ready. Put this whole line in AW_PASSWORD_HASH:", th: "สร้างแฮชรหัสผ่านแล้ว นำทั้งบรรทัดนี้ไปใส่ใน AW_PASSWORD_HASH:", es: "Tu hash está listo. Pon esta línea completa en AW_PASSWORD_HASH:")));
+                println!("\n{h}\n");
+                println!("{}", logging::line("🔧", &say!(en: "Then delete AW_SETUP_PASSWORD and start again. The server does not start while it is set", th: "จากนั้นลบ AW_SETUP_PASSWORD แล้วเปิดใหม่ เซิร์ฟเวอร์จะไม่เริ่มทำงานถ้ายังตั้งค่านี้อยู่", es: "Después borra AW_SETUP_PASSWORD y reinicia. El servidor no arranca mientras esté puesta")));
+            }
             Ok(h) => {
                 println!(" [ OK ] Setup mode: hash created. Put the line below in AW_PASSWORD_HASH (the whole line, starting with $argon2id$):");
                 println!();
@@ -181,7 +190,9 @@ async fn serve(core: Option<String>) {
                 println!(" NEXT: 1) set AW_PASSWORD_HASH to the line above  2) DELETE AW_SETUP_PASSWORD  3) redeploy.");
                 println!(" The server does not start while AW_SETUP_PASSWORD is set.");
             }
-            Err(e) => bootlog::fatal("Setup (AW_SETUP_PASSWORD)", &e, "use a password of at least 20 characters (and AW_PEPPER of 16+ characters, or unset)."),
+            Err(e) => bootlog::fatal("Setup (AW_SETUP_PASSWORD)", &e, "use a password of at least 20 characters (and AW_PEPPER of 16+ characters, or unset).",
+                &say!(en: "AW_SETUP_PASSWORD cannot be used ({e})", th: "ใช้ AW_SETUP_PASSWORD ไม่ได้ ({e})", es: "AW_SETUP_PASSWORD no sirve ({e})"),
+                &say!(en: "use a password of 20 characters or more", th: "ใช้รหัสผ่าน 20 ตัวอักษรขึ้นไป", es: "usa una contraseña de 20 caracteres o más")),
         }
         std::process::exit(0);
     }
@@ -195,7 +206,7 @@ async fn serve(core: Option<String>) {
         Err(_) => { bootlog::ok("Hi-fi stream limit (AW_HIFI_MAX)", "not set, using default: 2 at once"); 2 }
         Ok(v) => match v.trim().parse::<usize>() {
             Ok(n) if n > 0 => { bootlog::ok("Hi-fi stream limit (AW_HIFI_MAX)", &format!("{n} at once")); n }
-            _ => { bootlog::warn("Hi-fi stream limit (AW_HIFI_MAX)", &format!("invalid value '{v}', using default: 2 at once")); 2 }
+            _ => { bootlog::warn("Hi-fi stream limit (AW_HIFI_MAX)", &format!("invalid value '{v}', using default: 2 at once"), &bootlog::bad_value("AW_HIFI_MAX", &v)); 2 }
         },
     };
     let max_players: usize = match std::env::var("AW_MAX_PLAYERS") {
@@ -203,7 +214,7 @@ async fn serve(core: Option<String>) {
         Ok(v) => match v.trim().parse::<usize>() {
             Ok(0) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", "0 = no limit"); 0 }
             Ok(n) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", &format!("{n} players at most")); n }
-            Err(_) => { bootlog::warn("Player limit (AW_MAX_PLAYERS)", &format!("invalid value '{v}', using no limit")); 0 }
+            Err(_) => { bootlog::warn("Player limit (AW_MAX_PLAYERS)", &format!("invalid value '{v}', using no limit"), &bootlog::bad_value("AW_MAX_PLAYERS", &v)); 0 }
         },
     };
     let port = std::env::var("PORT").unwrap_or("2333".into());
@@ -221,7 +232,7 @@ async fn serve(core: Option<String>) {
     bootlog::ok("Audio shards", &format!("{n} thread(s)"));
     {
         let (fine, text) = aw_engine::framemode::describe();
-        if fine { bootlog::ok("Voice frame mode (AW_FRAME_MS)", &text); } else { bootlog::warn("Voice frame mode (AW_FRAME_MS)", &text); }
+        if fine { bootlog::ok("Voice frame mode (AW_FRAME_MS)", &text); } else { bootlog::warn("Voice frame mode (AW_FRAME_MS)", &text, &say!(en: "A setting of the sound packets has a problem: {text}", th: "การตั้งค่าแพ็กเก็ตเสียงมีปัญหา: {text}", es: "Un ajuste de los paquetes de audio tiene un problema: {text}")); }
     }
     let shards = Shards { tx: (0..n).map(|i| spawn_shard(&format!("aw-shard-{i}"), stop.clone()).tx).collect(), next: AtomicUsize::new(0) };
     plugins::init();
@@ -265,7 +276,9 @@ async fn serve(core: Option<String>) {
         .layer(axum::middleware::from_fn(api::error_format));
     let l = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
-        Err(e) => bootlog::fatal("Network port", &format!("cannot listen on {addr}: {e}"), "make sure PORT is a free, valid port number."),
+        Err(e) => bootlog::fatal("Network port", &format!("cannot listen on {addr}: {e}"), "make sure PORT is a free, valid port number.",
+            &say!(en: "Port {port} cannot be used ({e})", th: "ใช้พอร์ต {port} ไม่ได้ ({e})", es: "No se puede usar el puerto {port} ({e})"),
+            &say!(en: "close the other program on this port, or set PORT to another number", th: "ปิดโปรแกรมอื่นที่ใช้พอร์ตนี้ หรือตั้ง PORT เป็นเลขอื่น", es: "cierra el otro programa en ese puerto o pon otro número en PORT")),
     };
     bootlog::ready(&addr);
     // Render stops the old instance with SIGTERM on every deploy: close voice connections and stop the audio
@@ -275,7 +288,7 @@ async fn serve(core: Option<String>) {
         let stop = stop.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
-            tracing::info!("shutdown signal received: closing voice connections");
+            tracing::info!(icon = "👋", easy = %say!(en: "The server is stopping, leaving all voice channels", th: "กำลังปิดเซิร์ฟเวอร์ ออกจากห้องเสียงทั้งหมด", es: "El servidor se está cerrando, sale de todos los canales de voz"), "shutdown signal received: closing voice connections");
             shutdown_all(&app);
             stop.store(true, Relaxed);
             plugins::shutdown();
@@ -284,7 +297,9 @@ async fn serve(core: Option<String>) {
         });
     }
     if let Err(e) = axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
-        bootlog::fatal("HTTP server", &format!("stopped with an error: {e}"), "check the log lines above this one.");
+        bootlog::fatal("HTTP server", &format!("stopped with an error: {e}"), "check the log lines above this one.",
+            &say!(en: "The server stopped with an error: {e}", th: "เซิร์ฟเวอร์หยุดเพราะข้อผิดพลาด: {e}", es: "El servidor se detuvo por un error: {e}"),
+            &say!(en: "look at the lines above this one", th: "ดูบรรทัดก่อนหน้านี้", es: "mira las líneas anteriores"));
     }
 }
 
@@ -476,7 +491,7 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
     tokio::spawn(async move {
         while let Some(ev) = vrx.recv().await {
             match ev {
-                VoiceEvent::Connected => {}
+                VoiceEvent::Connected => tracing::info!(icon = "🔊", easy = %say!(en: "{room}: joined the voice channel", th: "{room}: เข้าห้องเสียงแล้ว", es: "{room}: entró al canal de voz", room = say::room(&gid)), "guild {gid}: voice connected"),
                 VoiceEvent::TrackEnded { ctl, error } => {
                     let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(p) = ps.get_mut(&gid) else { continue };
@@ -487,8 +502,6 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
                     let Some(t) = p.track.take() else { continue };
                     let reason = if error.is_some() { "loadFailed" } else { "finished" };
                     if let Some(e) = &error {
-                        // without this line nothing in the server log explains why a track failed
-                        tracing::warn!("guild {gid}: track failed: \"{}\": {e}", t["info"]["title"].as_str().unwrap_or("?"));
                         emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
                             "exception":{"message":e,"severity":"common","cause":e}}));
                     }
@@ -559,6 +572,7 @@ async fn delete_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     let Some(s) = get_session(&app, &sid) else { return StatusCode::NOT_FOUND };
     let removed = s.players.lock().unwrap_or_else(|e| e.into_inner()).remove(&gid);
     if let Some(mut p) = removed {
+        tracing::info!(icon = "👋", easy = %say!(en: "{room}: the bot left", th: "{room}: บอทออกจากห้องแล้ว", es: "{room}: el bot salió", room = say::room(&gid)), "guild {gid}: player removed");
         stop_track(&mut p, &s, "cleanup");
         if let Some(v) = p.voice.take() { v.close(); }
     }
@@ -816,6 +830,7 @@ fn attach_session(app: &App, uid: u64, wanted: Option<String>) -> (Arc<Session>,
         let rx = s.inbox.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(rx) = rx {
             s.generation.fetch_add(1, Relaxed);
+            tracing::info!(icon = "🤖", easy = %say!(en: "Bot {id} is back, its music played on", th: "บอท {id} กลับมาแล้ว เพลงเล่นต่อเนื่อง", es: "El bot {id} volvió, su música siguió sonando", id = say::last4(uid)), "bot {uid}: session resumed");
             return (s, rx, true);
         }
     }
@@ -825,6 +840,7 @@ fn attach_session(app: &App, uid: u64, wanted: Option<String>) -> (Arc<Session>,
         resume: Mutex::new((false, 60)), generation: AtomicUsize::new(0), frames: Mutex::new(HashMap::new()),
         players: Mutex::new(HashMap::new()) });
     all.insert(id, sess.clone());
+    tracing::info!(icon = "🤖", easy = %say!(en: "Bot {id} connected", th: "บอท {id} เชื่อมต่อแล้ว", es: "Bot {id} conectado", id = say::last4(uid)), "bot {uid}: connected");
     (sess, erx, false)
 }
 
@@ -840,11 +856,14 @@ fn destroy_players(sess: &Session) {
 /// socket gone: destroy now, or keep the players running until the resume timeout
 fn detach_session(app: Arc<App>, sess: Arc<Session>, rx: UnboundedReceiver<String>) {
     let (resuming, timeout) = *sess.resume.lock().unwrap_or_else(|e| e.into_inner());
+    let (uid, id) = (sess.user_id, say::last4(sess.user_id));
     if !resuming {
+        tracing::info!(icon = "🔌", easy = %say!(en: "Bot {id} disconnected, its music ends", th: "บอท {id} ตัดการเชื่อมต่อ หยุดเพลงของบอทนี้แล้ว", es: "Bot {id} desconectado, su música termina"), "bot {uid}: disconnected");
         app.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&sess.id);
         destroy_players(&sess);
         return;
     }
+    tracing::info!(icon = "🔌", easy = %say!(en: "Bot {id} disconnected, its music plays on for {timeout} seconds", th: "บอท {id} หลุด เพลงยังเล่นต่ออีก {timeout} วินาทีระหว่างรอ", es: "Bot {id} desconectado, su música sigue {timeout} segundos"), "bot {uid}: disconnected, waiting {timeout} s for a resume");
     let generation = sess.generation.load(Relaxed);
     *sess.inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
     tokio::spawn(async move {
@@ -855,6 +874,7 @@ fn detach_session(app: Arc<App>, sess: Arc<Session>, rx: UnboundedReceiver<Strin
             if sess.generation.load(Relaxed) != generation { return; }
             all.remove(&sess.id);
         }
+        tracing::info!(icon = "🔌", easy = %say!(en: "Bot {id} did not come back, its music ends", th: "บอท {id} ไม่กลับมา หยุดเพลงของบอทนี้แล้ว", es: "El bot {id} no volvió, su música termina"), "bot {uid}: no resume within {timeout} s");
         destroy_players(&sess);
     });
 }
@@ -903,7 +923,8 @@ async fn ws_loop(app: Arc<App>, uid: u64, wanted: Option<String>, mut s: WebSock
 /// Benchmark and debug endpoints cost CPU and fetch arbitrary links: off unless AW_DEBUG_ENDPOINTS=1.
 fn diagnostics() -> Router<Arc<App>> {
     if std::env::var("AW_DEBUG_ENDPOINTS").map(|v| v != "1").unwrap_or(true) { return Router::new(); }
-    bootlog::warn("Debug endpoints (AW_DEBUG_ENDPOINTS)", "on: /debug/* and /antutu/* are reachable with the password");
+    bootlog::warn("Debug endpoints (AW_DEBUG_ENDPOINTS)", "on: /debug/* and /antutu/* are reachable with the password",
+        &say!(en: "The debug pages are on (AW_DEBUG_ENDPOINTS), switch them off when you do not need them", th: "เปิดหน้าดีบักอยู่ (AW_DEBUG_ENDPOINTS) ปิดได้ถ้าไม่ใช้", es: "Las páginas de depuración están activas (AW_DEBUG_ENDPOINTS), apágalas si no las necesitas"));
     Router::new()
         .route("/antutu/start", axum::routing::post(antutu_start))
         .route("/antutu/status", get(antutu_status))
@@ -1080,8 +1101,8 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
         });
         let opts = Opts { tier, fmt, start_ms, configure };
         match hifi::stream(&url, opts, Box::new(ChanWriter(tx2.clone()))) {
-            Ok(i) => tracing::info!("hifi done: {}->{} Hz, {} ch, {} bytes, filtered={}", i.in_rate, i.out_rate, i.channels, i.bytes_out, i.filtered),
-            Err(e) => { tracing::warn!("hifi failed: {e}"); let _ = tx2.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))); }
+            Ok(i) => tracing::info!(icon = "🎧", easy = %say!(en: "Hi-fi stream finished ({size})", th: "ส่งเสียง Hi-fi จบแล้ว ({size})", es: "Transmisión hi-fi terminada ({size})", size = aw_engine::vlog::bytes(i.bytes_out as u64)), "hifi done: {}->{} Hz, {} ch, {} bytes, filtered={}", i.in_rate, i.out_rate, i.channels, i.bytes_out, i.filtered),
+            Err(e) => { tracing::warn!(icon = "❌", easy = %say!(en: "Hi-fi stream failed: {why}", th: "ส่งเสียง Hi-fi ไม่สำเร็จ: {why}", es: "Falló la transmisión hi-fi: {why}", why = say::why(&e.to_string())), "hifi failed: {e}"); let _ = tx2.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))); }
         }
     });
     drop(tx);

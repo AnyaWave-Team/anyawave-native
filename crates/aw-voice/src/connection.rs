@@ -4,6 +4,7 @@
 //! Logging: connection milestones are `info`. With AW_LOG_VERBOSE every gateway message in both directions is logged
 //! (`debug`: opcode and name; `trace`: the JSON payload), plus handshake timings, UDP discovery, heartbeat round trips and
 //! every DAVE step with sizes. The voice token, the session id and the secret key are NEVER written to the log.
+use aw_engine::say;
 use crate::dave::DaveCtx;
 use crate::gateway::*;
 use crate::{crypto::Transport, rtp::Rtp, sender::*, udp};
@@ -118,7 +119,7 @@ pub fn connect(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<Playe
         if r.is_ok() { tracing::debug!("voice[{gid}] connection closed by the player"); }
         if let Err((code, reason)) = r {
             let hint = close_hint(code);
-            tracing::warn!("voice[{gid}] closed: code={code}{} reason={reason}", if hint.is_empty() { String::new() } else { format!(" ({hint})") });
+            tracing::warn!(icon = "👋", easy = %say!(en: "{room}: {why}", th: "{room}: {why}", es: "{room}: {why}", room = say::room(gid), why = say::voice_closed(say::lang(), code)), "voice[{gid}] closed: code={code}{} reason={reason}", if hint.is_empty() { String::new() } else { format!(" ({hint})") });
             let _ = events.send(VoiceEvent::Closed { code, reason });
         }
     });
@@ -182,7 +183,7 @@ async fn open_voice_ws(urls: &[String], guild: u64) -> Result<(WebSocketStream<M
     for u in urls {
         match open_ws(u).await {
             Ok(ws) => return Ok((ws, u.clone())),
-            Err(e) => { tracing::warn!("voice[{guild}] websocket failed: {e}"); last = e; }
+            Err(e) => { tracing::warn!(easy = %say!(en: "{room}: cannot reach the Discord voice server: {why}", th: "{room}: ต่อเซิร์ฟเวอร์เสียงของ Discord ไม่ได้: {why}", es: "{room}: no se puede conectar con el servidor de voz de Discord: {why}", room = say::room(guild), why = say::why(&e)), "voice[{guild}] websocket failed: {e}"); last = e; }
         }
     }
     Err(last)
@@ -231,7 +232,7 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
     tracing::debug!("voice[{}] endpoint {:?} gives {} websocket address(es): {}", p.guild_id, p.endpoint, urls.len(), urls.join(", "));
     let t_ws = Instant::now();
     let (ws, ws_url) = open_voice_ws(&urls, p.guild_id).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
-    tracing::info!("voice[{}] websocket connected", p.guild_id);
+    tracing::info!(easy = "", "voice[{}] websocket connected", p.guild_id);
     tracing::debug!("voice[{}] websocket to {ws_url} opened in {} ms", p.guild_id, t_ws.elapsed().as_millis());
     let (tx, mut rx) = ws.split();
     let dave = Arc::new(Mutex::new(DaveCtx::new(p.user_id, p.channel_id)));
@@ -247,7 +248,7 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
             if !resumable(code) || !conn.h.connected.load(Relaxed) || conn.resumes >= MAX_RESUMES { return Err((code, reason)); }
             conn.resumes += 1;
             let wait = Duration::from_millis(500 * (1u64 << (conn.resumes - 1).min(4)));
-            tracing::warn!("voice[{}] connection lost ({code} {reason}; {}), resume {}/{MAX_RESUMES} in {wait:?}", p.guild_id, close_hint(code), conn.resumes);
+            tracing::warn!(easy = %say!(en: "{room}: lost the voice connection, joining again ({n} of {MAX_RESUMES})", th: "{room}: เสียงหลุด กำลังต่อใหม่ (ครั้งที่ {n} จาก {MAX_RESUMES})", es: "{room}: se perdió la conexión de voz, reconectando ({n} de {MAX_RESUMES})", room = say::room(p.guild_id), n = conn.resumes), "voice[{}] connection lost ({code} {reason}; {}), resume {}/{MAX_RESUMES} in {wait:?}", p.guild_id, close_hint(code), conn.resumes);
             tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = conn.h.notify.notified() => return Ok(()) }
             let t_re = Instant::now();
             match open_ws(&ws_url).await {
@@ -292,13 +293,13 @@ impl Conn {
                 }
                 Ev::Timeout => {
                     let stage = if self.hb_ms.is_none() && self.ssrc == 0 { "no HELLO/READY received" } else if self.ssrc == 0 { "waiting for READY" } else { "waiting for SESSION_DESCRIPTION" };
-                    tracing::warn!("voice[{}] handshake timed out after {} ms: {stage}", self.p.guild_id, self.t0.elapsed().as_millis());
+                    tracing::warn!(easy = %say!(en: "{room}: Discord does not answer, the bot could not join the voice channel", th: "{room}: Discord ไม่ตอบ บอทเข้าห้องเสียงไม่สำเร็จ", es: "{room}: Discord no responde, el bot no pudo entrar al canal de voz", room = say::room(self.p.guild_id)), "voice[{}] handshake timed out after {} ms: {stage}", self.p.guild_id, self.t0.elapsed().as_millis());
                     return Err((1006, "voice handshake timed out".into()));
                 }
                 Ev::Beat => {
                     if self.hb_sent.is_some() {
                         self.missed_acks += 1;
-                        tracing::warn!("voice[{}] heartbeat not acknowledged ({} of {MAX_MISSED_ACKS} missed)", self.p.guild_id, self.missed_acks);
+                        tracing::warn!(easy = %say!(en: "{room}: Discord answers slowly", th: "{room}: Discord ตอบช้า", es: "{room}: Discord responde lento", room = say::room(self.p.guild_id)), "voice[{}] heartbeat not acknowledged ({} of {MAX_MISSED_ACKS} missed)", self.p.guild_id, self.missed_acks);
                         if self.missed_acks >= MAX_MISSED_ACKS { return Err((1006, "heartbeat not answered".into())); }
                     }
                     self.heartbeat().await?;
@@ -352,13 +353,13 @@ impl Conn {
     async fn begin_transition(&mut self, id: u16, ver: u16, via: &str) -> Result<(), Fail> {
         let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.prepare_transition(id, ver) };
         if let Err(e) = r {
-            tracing::warn!("voice[{}] dave: prepare_transition({id}, v{ver}) failed [via {via}]: {e}", self.p.guild_id);
+            tracing::warn!(easy = %say!(en: "{room}: trouble with the encryption of the sound, trying again", th: "{room}: การเข้ารหัสเสียงมีปัญหา กำลังลองใหม่", es: "{room}: problema con el cifrado del audio, reintentando", room = say::room(self.p.guild_id)), "voice[{}] dave: prepare_transition({id}, v{ver}) failed [via {via}]: {e}", self.p.guild_id);
             return self.recover(Some(id)).await;
         }
         if id == 0 {
             let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.execute_transition(0) };
             match r {
-                Ok(_) => tracing::info!("voice[{}] dave: initial transition executed (v{ver}) [via {via}]", self.p.guild_id),
+                Ok(_) => tracing::info!(easy = "", "voice[{}] dave: initial transition executed (v{ver}) [via {via}]", self.p.guild_id),
                 Err(e) => tracing::debug!("voice[{}] dave: execute_transition(0) [via {via}]: {e}", self.p.guild_id),
             }
         } else {
@@ -418,7 +419,7 @@ impl Conn {
                     s.set_nonblocking(true)?;
                     Ok((s, ip, port))
                 }).await.map_err(|e| (1011u16, e.to_string()))?.map_err(|e| (1011u16, format!("udp: {e}")))?;
-                tracing::info!("voice[{}] ready: ssrc={} mode={mode} external={my_ip}:{my_port}", self.p.guild_id, self.ssrc);
+                tracing::info!(easy = "", "voice[{}] ready: ssrc={} mode={mode} external={my_ip}:{my_port}", self.p.guild_id, self.ssrc);
                 tracing::debug!("voice[{}] UDP bound and IP discovery answered in {} ms (local {:?})", self.p.guild_id, t_udp.elapsed().as_millis(), sock.local_addr().ok());
                 self.sock = Some(sock);
                 self.send_json(select_protocol(&my_ip, my_port, mode)).await?;
@@ -431,7 +432,7 @@ impl Conn {
                 let transport = Transport::new(&mode, &key).ok_or_else(|| (1002u16, format!("unsupported mode {mode}")))?;
                 let ver = d["dave_protocol_version"].as_u64().unwrap_or(0) as u16;
 
-                tracing::info!("voice[{}] session description: mode={mode} dave_protocol_version={ver}", self.p.guild_id);
+                tracing::info!(easy = "", "voice[{}] session description: mode={mode} dave_protocol_version={ver}", self.p.guild_id);
                 self.send_json(speaking(self.ssrc)).await?;
                 let kp = { let mut g = self.dave.lock().unwrap_or_else(|e| e.into_inner()); g.init(ver) };
                 if let Some(kp) = kp.map_err(|e| (1011u16, e))? { self.send_bin(OP_MLS_KEY_PACKAGE, &kp).await?; }
@@ -451,7 +452,7 @@ impl Conn {
             OP_RESUMED => {
                 self.ready = true;
                 self.resumes = 0;
-                tracing::info!("voice[{}] session resumed", self.p.guild_id);
+                tracing::info!(icon = "✅", easy = %say!(en: "{room}: the voice connection is back", th: "{room}: เสียงกลับมาแล้ว", es: "{room}: la conexión de voz ha vuelto", room = say::room(self.p.guild_id)), "voice[{}] session resumed", self.p.guild_id);
                 tracing::debug!("voice[{}] resume answered {} ms after the websocket was first opened", self.p.guild_id, self.t0.elapsed().as_millis());
             }
             OP_CLIENTS_CONNECT => {
@@ -475,9 +476,9 @@ impl Conn {
                 let id = d["transition_id"].as_u64().unwrap_or(0) as u16;
                 let r = { let mut g = self.dave.lock().unwrap_or_else(|e| e.into_inner()); g.execute_transition(id) };
                 match r {
-                    Ok(true) => tracing::info!("voice[{}] dave: transition {id} executed", self.p.guild_id),
+                    Ok(true) => tracing::info!(easy = "", "voice[{}] dave: transition {id} executed", self.p.guild_id),
                     Ok(false) => tracing::debug!("voice[{}] dave: execute {id}: nothing pending", self.p.guild_id),
-                    Err(e) => tracing::warn!("voice[{}] dave: execute_transition({id}) failed: {e}", self.p.guild_id),
+                    Err(e) => tracing::warn!(easy = %say!(en: "{room}: trouble with the encryption of the sound, trying again", th: "{room}: การเข้ารหัสเสียงมีปัญหา กำลังลองใหม่", es: "{room}: problema con el cifrado del audio, reintentando", room = say::room(self.p.guild_id)), "voice[{}] dave: execute_transition({id}) failed: {e}", self.p.guild_id),
                 }
             }
             OP_DAVE_PREPARE_EPOCH => {
@@ -507,7 +508,7 @@ impl Conn {
                 let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.set_external_sender(pl) };
                 match r {
                     Ok(_) => tracing::debug!("voice[{}] dave: external sender accepted ({} bytes)", self.p.guild_id, pl.len()),
-                    Err(e) => tracing::warn!("voice[{}] dave external sender: {e}", self.p.guild_id),
+                    Err(e) => tracing::warn!(easy = %say!(en: "{room}: trouble with the encryption of the sound ({e})", th: "{room}: การเข้ารหัสเสียงมีปัญหา ({e})", es: "{room}: problema con el cifrado del audio ({e})", room = say::room(self.p.guild_id)), "voice[{}] dave external sender: {e}", self.p.guild_id),
                 }
             }
             OP_MLS_PROPOSALS => {
@@ -516,14 +517,14 @@ impl Conn {
                 let r = { let mut d = self.dave.lock().unwrap_or_else(|e| e.into_inner()); d.process_proposals(pl[0], &pl[1..]) };
                 match r {
                     Ok(Some(cw)) => {
-                        tracing::info!("voice[{}] dave: sending commit{}", self.p.guild_id, if cw.welcome.is_some() { "+welcome" } else { "" });
+                        tracing::info!(easy = "", "voice[{}] dave: sending commit{}", self.p.guild_id, if cw.welcome.is_some() { "+welcome" } else { "" });
                         tracing::debug!("voice[{}] dave: commit {} bytes, welcome {} bytes", self.p.guild_id, cw.commit.len(), cw.welcome.as_ref().map(|w| w.len()).unwrap_or(0));
                         let mut out = cw.commit;
                         if let Some(w) = cw.welcome { out.extend_from_slice(&w); }
                         self.send_bin(OP_MLS_COMMIT_WELCOME, &out).await?;
                     }
                     Ok(None) => tracing::debug!("voice[{}] dave: proposals processed, nothing to commit", self.p.guild_id),
-                    Err(e) => { tracing::warn!("voice[{}] dave proposals: {e}", self.p.guild_id); self.recover(None).await?; }
+                    Err(e) => { tracing::warn!(easy = %say!(en: "{room}: trouble with the encryption of the sound ({e})", th: "{room}: การเข้ารหัสเสียงมีปัญหา ({e})", es: "{room}: problema con el cifrado del audio ({e})", room = say::room(self.p.guild_id)), "voice[{}] dave proposals: {e}", self.p.guild_id); self.recover(None).await?; }
                 }
             }
             OP_MLS_ANNOUNCE_COMMIT | OP_MLS_WELCOME => {
@@ -536,12 +537,12 @@ impl Conn {
                 };
                 match r {
                     Ok(true) => {
-                        tracing::info!("voice[{}] dave: op{op} processed, preparing transition {id} (v{ver})", self.p.guild_id);
+                        tracing::info!(easy = "", "voice[{}] dave: op{op} processed, preparing transition {id} (v{ver})", self.p.guild_id);
                         let via = if op == OP_MLS_ANNOUNCE_COMMIT { "op29 announced commit" } else { "op30 welcome" };
                         self.begin_transition(id, ver, via).await?;
                     }
                     Ok(false) => tracing::debug!("voice[{}] dave: commit for transition {id} ignored", self.p.guild_id),
-                    Err(e) => { tracing::warn!("voice[{}] dave commit/welcome (op{op}, transition {id}): {e}", self.p.guild_id); self.recover(Some(id)).await?; }
+                    Err(e) => { tracing::warn!(easy = %say!(en: "{room}: trouble with the encryption of the sound, trying again", th: "{room}: การเข้ารหัสเสียงมีปัญหา กำลังลองใหม่", es: "{room}: problema con el cifrado del audio, reintentando", room = say::room(self.p.guild_id)), "voice[{}] dave commit/welcome (op{op}, transition {id}): {e}", self.p.guild_id); self.recover(Some(id)).await?; }
                 }
             }
             _ => {}
