@@ -326,13 +326,14 @@ struct TimeScale {
 // of bass notes the way an instant-attack limiter does. Output is delayed by the same 5 ms.
 struct Limiter {
     size_t n = 0, pos = 0, head = 0, count = 0; uint64_t t = 0;
+    size_t busy = 0; bool level = true;                   // samples until every gain it still needs is 1; `avg` is exactly 1
     std::vector<float> dl, dr;                            // delayed audio
     std::vector<double> avg; double sum = 0, held = 1.0;  // moving average = smooth attack
     std::vector<std::pair<uint64_t, double>> q;           // sliding-window minimum (ring)
     void init(size_t len) { n = std::max<size_t>(len, 1); dl.resize(n); dr.resize(n); avg.resize(n); q.resize(n + 2); clear(); }
     void clear() {
         std::fill(dl.begin(), dl.end(), 0.f); std::fill(dr.begin(), dr.end(), 0.f); std::fill(avg.begin(), avg.end(), 1.0);
-        sum = (double)n; held = 1.0; pos = head = count = 0; t = 0;
+        sum = (double)n; held = 1.0; pos = head = count = 0; t = 0; busy = 0; level = true;
     }
     inline void run(double& l, double& r, double ceil, double rel) {
         const double pk = std::max(std::fabs(l), std::fabs(r)), need = pk > ceil ? ceil / pk : 1.0;
@@ -342,12 +343,30 @@ struct Limiter {
         while (q[head].first + n < t) { head = (head + 1) % cap; count--; }
         const double low = q[head].second;
         held = std::min(low, 1.0 - (1.0 - held) * rel);
+        if (held < 1.0 - 1e-9) busy = n; else if (busy) busy--;
+        level = false;
         sum += held - avg[pos]; avg[pos] = held;
         const double g = std::min(1.0, sum / (double)n);
         const double ol = dl[pos], orr = dr[pos]; dl[pos] = (float)l; dr[pos] = (float)r;
         if (++pos >= n) pos = 0;
         t++;
         l = ol * g; r = orr * g;
+    }
+    // The same for a whole block at once, when there is nothing to limit: not `busy`, and no peak in `pcm` is above the
+    // ceiling once it is multiplied by `gain`. What is left is the delay.
+    void pass(float* pcm, size_t frames, double gain) {
+        if (!level) { std::fill(avg.begin(), avg.end(), 1.0); sum = (double)n; held = 1.0; level = true; }
+        t += frames;
+        head = 0; count = 1; q[0] = {t - 1, 1.0};
+        while (frames) {
+            const size_t k = std::min(frames, n - pos);
+            float *__restrict a = dl.data() + pos, *__restrict b = dr.data() + pos, *__restrict x = pcm;
+            for (size_t i = 0; i < k; i++) {
+                const float l = (float)(x[2 * i] * gain), r = (float)(x[2 * i + 1] * gain);
+                x[2 * i] = a[i]; x[2 * i + 1] = b[i]; a[i] = l; b[i] = r;
+            }
+            pcm += 2 * k; frames -= k; pos += k; if (pos >= n) pos = 0;
+        }
     }
 };
 
@@ -539,6 +558,19 @@ struct Dsp {
         }
     }
 
+    // Volume and limiter of a whole block at once, which is all there is to do in most rooms. false: something moves or is
+    // too loud, it has to be done sample by sample.
+    bool volume_only(float* pcm, uint32_t frames) {
+        if (vCur != vTarget) return false;
+        const size_t len = (size_t)frames * 2;
+        if (!limOn) { const double v = vCur; for (size_t i = 0; i < len; i++) pcm[i] = (float)clampv(pcm[i] * v, -1.0, 1.0); return true; }
+        if (lim.busy) return false;
+        float peak = 0; for (size_t i = 0; i < len; i++) peak = std::max(peak, std::fabs(pcm[i]));
+        if (!(peak * std::fabs(vCur) <= limCeil)) return false;
+        lim.pass(pcm, frames, vCur);
+        return true;
+    }
+
     void process(float* pcm, uint32_t frames) {
         DenormalGuard denormals;
         if (!active) return;
@@ -567,7 +599,7 @@ struct Dsp {
         const bool rvRun = rv.ready && (wetTarget > 0 || wetCur > 0 || dryCur != dryTarget);
 
         // stage 1: preamp + channel mix
-        for (uint32_t i = 0; i < frames; i++) {
+        if (mixOn || preCur != 1.0 || preamp != 1.0) for (uint32_t i = 0; i < frames; i++) {
             double l = pcm[2 * i], r = pcm[2 * i + 1];
             glide(preCur, preamp);
             l *= preCur; r *= preCur;
@@ -585,6 +617,7 @@ struct Dsp {
         // stage 2: EQ
         if (eqOn) equalize(pcm, frames);
         // stage 3: everything else
+        if (!(kOn || lpOn || p.dOn || vibOn || tremOn || rotOn || echoRun || rvRun || cOn) && volume_only(pcm, frames)) return;
         for (uint32_t i = 0; i < frames; i++) {
             double l = pcm[2 * i], r = pcm[2 * i + 1];
             if (kOn) { double v = kbp.run(0, 0.5 * (l + r)) * p.kLevel * p.kMono; l -= v; r -= v; }

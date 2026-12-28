@@ -138,3 +138,31 @@ fn the_block_length_of_the_frame_mode_does_not_change_the_sound() {
         assert!(off < 1e-3, "{kv:?}: up to {off} apart");
     }
 }
+
+/// Volume and limiter are done a block at a time where nothing is too loud, and sample by sample where something is
+#[test]
+fn a_volume_is_only_a_volume_and_the_way_there_is_not_heard() {
+    const LATE: usize = 240;   // the limiter looks 5 ms ahead
+    let mut c = FilterChain::new(48_000);
+    set(&mut c, &[("gain.volume", 0.5)]);
+    c.reset_state();
+    let quiet = sine(440.0, 0.6, 0, 9_600);
+    let out = run(&mut c, &quiet);
+    for i in 0..quiet.len() - LATE * 2 { assert!((out[i + LATE * 2] - quiet[i] * 0.5).abs() < 1e-6, "sample {i}"); }
+
+    // twice as loud: 0.6 becomes 1.2 and is held below the ceiling, 0.2 becomes 0.4 again soon after
+    let mut c = FilterChain::new(48_000);
+    set(&mut c, &[("gain.volume", 2.0)]);
+    c.reset_state();
+    let mut x = sine(440.0, 0.2, 0, 9_600);
+    x.extend(sine(440.0, 0.6, 9_600, 9_600));
+    x.extend(sine(440.0, 0.2, 19_200, 96_000));
+    let out = run(&mut c, &x);
+    assert!(peak(&out) < 0.9, "{}", peak(&out));
+    let same = |from: usize, to: usize, off: f32| (from * 2..to * 2).all(|i| (out[i + LATE * 2] - x[i] * 2.0).abs() < off);
+    assert!(same(0, 9_000, 1e-6), "before the loud part");
+    assert!(same(100_000, 114_000, 1e-3), "long after it");
+    // from one way to the other and back without a click: no step is larger than those of the loudest tone
+    let most = 0.9 * std::f64::consts::TAU * 440.0 / 48_000.0;
+    assert!(max_step(&left(&out)) < most * 1.1, "{} {most}", max_step(&left(&out)));
+}
