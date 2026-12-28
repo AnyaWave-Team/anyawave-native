@@ -2,7 +2,7 @@
 //!
 //!   tier        Apple Music name                  what we produce
 //!   efficient   High Efficiency (HE-AAC)          HE-AAC 64 kbps when libfdk_aac exists, otherwise AAC-LC 96 kbps (reported honestly)
-//!   high        High Quality (AAC 256 kbps)       AAC-LC 256 kbps (ADTS)
+//!   high        High Quality (AAC 256 kbps)       AAC-LC 256 kbps (ADTS); AAC sources go out unchanged
 //!   lossless    Lossless (ALAC, up to 24/48)      FLAC (default) | ALAC (fMP4) | WAV, 24-bit, rate = min(source, 48 kHz)
 //!   hires       Hi-Res Lossless (up to 24/192)    same, rate = min(source, 192 kHz)
 //!   studio      -                                 WAV (default) with all bits of the source: 32-bit integer or 32/64-bit float,
@@ -23,13 +23,14 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CodecType, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE};
 use symphonia::core::conv::ConvertibleSample;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
@@ -62,7 +63,7 @@ pub fn content_type(tier: Tier, fmt: Fmt) -> (&'static str, String) {
     let c = capabilities();
     match tier {
         Tier::Efficient => ("audio/aac", if c.fdk_aac { "HE-AAC 64 kbps".to_string() } else { "AAC-LC 96 kbps (HE-AAC encoder not available on this server)".to_string() }),
-        Tier::High => ("audio/aac", "AAC-LC 256 kbps".to_string()),
+        Tier::High => ("audio/aac", "AAC-LC up to 256 kbps".to_string()),
         Tier::Lossless | Tier::HiRes | Tier::Studio => {
             let cap = match tier { Tier::Lossless => "24-bit up to 48 kHz", Tier::HiRes => "24-bit up to 192 kHz", _ => "24-bit up to 768 kHz" };
             match fmt {
@@ -242,14 +243,95 @@ fn begin((src, ext, part): Opened, opts: &Opts) -> Result<Started, String> {
     Ok(Started { reader, first, rate, ch, codec: track.codec_params.codec, from_ms, part })
 }
 
+/// one AAC-LC frame (every player knows that kind) in its ADTS header: (bytes with the header, samples per channel, sample rate, channels)
+fn adts_frame(h: &[u8; 7]) -> Option<(usize, u64, u32, usize)> {
+    const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+    if h[0] != 0xFF || h[1] & 0xF6 != 0xF0 || h[2] >> 6 != 1 { return None; }
+    let len = (h[3] as usize & 3) << 11 | (h[4] as usize) << 3 | h[5] as usize >> 5;
+    let ch = (h[2] as usize & 1) << 2 | h[3] as usize >> 6;
+    (len > 7).then_some((len, 1024 * (h[6] as u64 % 4 + 1), *RATES.get(h[2] as usize >> 2 & 15)?, ch))
+}
+
+/// AAC that is wanted as AAC goes out as it came: nothing is lost a second time, and it takes next to no CPU time (to make
+/// AAC of it again took 15 s for a song of 3:26). Err: this source must be encoded.
+fn as_it_is((mut src, ext, part): Opened, opts: &Opts, sink: &mut dyn Write) -> Result<Result<Info, Opened>, String> {
+    const PIECE: usize = 16 * 1024;
+    if ext.as_deref() != Some("aac") || part.speed != 1.0 { return Ok(Err((src, ext, part))); }
+    // up to 7 bytes, fewer at the end
+    fn fill(src: &mut dyn Read, h: &mut [u8]) -> Result<usize, String> {
+        let mut n = 0;
+        while n < h.len() {
+            match src.read(&mut h[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("read: {e}")),
+            }
+        }
+        Ok(n)
+    }
+    let mut h = [0u8; 7];
+    let n = fill(&mut src, &mut h)?;
+    let Some((_, _, rate, channels)) = Some(&h).filter(|_| n == 7).and_then(adts_frame) else {
+        let whole = std::io::Cursor::new(h[..n].to_vec()).chain(src);
+        return Ok(Err((Box::new(ReadOnlySource::new(whole)), ext, part)));
+    };
+    let samples = |ms: u64| ms.saturating_mul(rate as u64) / 1000;
+    let from = samples(opts.start_ms.max(0) as u64 + part.skip_ms);
+    let until = from.saturating_add(samples(longest_ms(part, opts)));
+    let (mut at, mut out, mut sent, mut last) = (0u64, Vec::with_capacity(PIECE + 8192), 0u64, Instant::now());
+    loop {
+        let Some((len, long, ..)) = adts_frame(&h) else {
+            // something else between two frames: on to the next one
+            h.copy_within(1.., 0);
+            if fill(&mut src, &mut h[6..])? == 0 { break; }
+            continue;
+        };
+        if at >= until { break; }
+        let start = out.len();
+        out.extend_from_slice(&h);
+        out.resize(start + len, 0);
+        // a frame that was cut off is of no use
+        if fill(&mut src, &mut out[start + 7..])? < len - 7 { out.truncate(start); break; }
+        if at + long <= from { out.truncate(start); }
+        at += long;
+        // a radio station sends no faster than it plays
+        if out.len() >= PIECE || !out.is_empty() && last.elapsed().as_millis() >= 200 {
+            if sink.write_all(&out).is_err() { out.clear(); break; }
+            sent += out.len() as u64;
+            out.clear();
+            last = Instant::now();
+        }
+        if fill(&mut src, &mut h)? < 7 { break; }
+    }
+    if sink.write_all(&out).is_ok() { sent += out.len() as u64; }
+    Ok(Ok(Info { in_rate: rate, out_rate: rate, channels, bytes_out: sent, filtered: false, mqa: None }))
+}
+
+/// how much of the track is sent. AW_HIFI_MAX_SECS (default 3600): an endless source must not hold a slot forever
+fn longest_ms(part: Part, opts: &Opts) -> u64 {
+    let max_secs: u64 = std::env::var("AW_HIFI_MAX_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
+    part.len_ms.map_or(u64::MAX, |l| l.saturating_sub(opts.start_ms.max(0) as u64)).min(max_secs.saturating_mul(1000))
+}
+
 /// Blocking. Decodes `url` at its native rate, optionally filters, encodes with ffmpeg, writes the encoded bytes to `sink`.
 /// Returns when the source ends or the sink fails (client disconnected).
-pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info, String> {
+pub fn stream(url: &str, opts: Opts, mut sink: Box<dyn Write + Send>) -> Result<Info, String> {
     if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
     // the original takes a second or two and more traffic: not for the tier that is there to save traffic
     let started = if opts.tier == Tier::Efficient { begin(open_track(url)?, &opts)? } else {
         let (original, real) = open_original(url, opts.start_ms <= 0)?;
-        match original.and_then(|o| begin(o, &opts).ok()) { Some(s) => s, None => begin(open_found(url, &real)?, &opts)? }
+        match original.and_then(|o| begin(o, &opts).ok()) {
+            Some(s) => s,
+            None => {
+                let mut found = open_found(url, &real)?;
+                let untouched = || { let mut c = FilterChain::new(48_000); if let Some(cfg) = &opts.configure { cfg(&mut c); } c.is_identity() };
+                if opts.tier == Tier::High && untouched() {
+                    found = match as_it_is(found, &opts, &mut sink)? { Ok(info) => return Ok(info), Err(f) => f };
+                }
+                begin(found, &opts)?
+            }
+        }
     };
     let Started { mut reader, first, rate, ch, codec, from_ms, part } = started;
     let mut chain = FilterChain::new(rate);
@@ -270,7 +352,8 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     // an upload at another speed is put right by reading it at another rate
     args.extend(s(&["-ar", &((rate as f64 * part.speed).round() as u32).to_string(), "-ac", &ch_out.to_string(), "-i", "pipe:0"]));
     args.extend(plan.args.iter().cloned());
-    args.extend(s(&["-flush_packets", "1", "pipe:1"]));
+    // in pieces of 32 KB: with each AAC frame on its own, sending took as much CPU time as four times the decoding
+    args.push("pipe:1".into());
     let mut child = Command::new("ffmpeg").args(&args)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("ffmpeg: {e}"))?;
@@ -281,9 +364,8 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     // pump ffmpeg -> sink. After a sink error keep DRAINING (never block ffmpeg => no deadlock with the stdin writer).
     let dead = Arc::new(AtomicBool::new(false));
     let dead2 = dead.clone();
-    let mut sink = sink;
     let pump = std::thread::spawn(move || -> u64 {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; 32 * 1024];
         let mut total = 0u64;
         loop {
             match stdout.read(&mut buf) {
@@ -304,10 +386,7 @@ pub fn stream(url: &str, opts: Opts, sink: Box<dyn Write + Send>) -> Result<Info
     let mut pending = Some(first);
     let mut failure: Option<String> = None;
     let mut ffmpeg_died = false;
-    // AW_HIFI_MAX_SECS (default 3600): an endless source must not hold a slot forever
-    let max_secs: u64 = std::env::var("AW_HIFI_MAX_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
-    let max_ms = part.len_ms.map_or(u64::MAX, |l| l.saturating_sub(opts.start_ms.max(0) as u64)).min(max_secs.saturating_mul(1000));
-    let max_samples = (max_ms.saturating_mul(rate as u64) / 1000).saturating_mul(ch.max(1) as u64);
+    let max_samples = (longest_ms(part, &opts).saturating_mul(rate as u64) / 1000).saturating_mul(ch.max(1) as u64);
     let mut seen = 0u64;
     loop {
         let samples = match pending.take() {
@@ -504,6 +583,41 @@ mod tests {
             assert_eq!(i.in_rate, rate, "{why}");
             if rate == 96_000 { assert!(parts(&out.0.lock().unwrap()).3 == &data[..]); }
         }
+    }
+
+    #[test]
+    fn aac_is_not_made_into_aac_again() {
+        if !capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
+        let aac = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=440:r=44100:d=3", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts", "-"]).output().unwrap().stdout;
+        let frames = |b: &[u8]| { let (mut i, mut v) = (0, Vec::new()); while i + 7 <= b.len() { let n = adts_frame(b[i..i + 7].try_into().unwrap()).unwrap().0; v.push(b[i..i + n].to_vec()); i += n; } v };
+        let all = frames(&aac);
+        let play = |file: Vec<u8>, mark: &str, tier, start_ms, configure: Option<Box<dyn Fn(&mut FilterChain) + Send>>| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).as_bytes()).and_then(|_| s.write_all(&file));
+            });
+            let out = Kept::default();
+            let i = stream(&format!("http://127.0.0.1:{port}/a.aac{mark}"), Opts { tier, fmt: Fmt::Auto, start_ms, configure }, Box::new(out.clone())).unwrap();
+            let v = out.0.lock().unwrap().clone();
+            assert_eq!(i.bytes_out, v.len() as u64);
+            (i, v)
+        };
+        let (i, same) = play(aac.clone(), "", Tier::High, 0, None);
+        assert!(same == aac && (i.in_rate, i.out_rate, i.channels) == (44_100, 44_100, 2));
+        // entered at 1 s, 1 s of a longer file, and a piece of rubbish in the middle and a cut end
+        assert!(frames(&play(aac.clone(), "", Tier::High, 1000, None).1) == all[43..]);
+        assert!(frames(&play(aac.clone(), "#aw-skip=1000+1000", Tier::High, 0, None).1) == all[43..87]);
+        let mut odd = all[..50].concat(); odd.extend(b"rubbish"); odd.extend(all[50..].concat()); odd.truncate(odd.len() - 5);
+        assert!(frames(&play(odd, "", Tier::High, 0, None).1) == all[..all.len() - 1]);
+        // these need the encoder
+        let mut tagged = b"ID3\x04\0\0\0\0\0\x0a\0\0\0\0\0\0\0\0\0\0".to_vec(); tagged.extend(&aac);
+        assert!(play(tagged, "", Tier::High, 0, None).1.len() > 10_000);
+        assert!(play(aac.clone(), "#aw-skip=0*1.1", Tier::High, 0, None).1 != aac);
+        assert!(play(aac.clone(), "", Tier::Efficient, 0, None).1 != aac);
+        let (i, louder) = play(aac.clone(), "", Tier::High, 0, Some(Box::new(|c: &mut FilterChain| { c.set("gain.volume", 0.5); c.commit(); })));
+        assert!(i.filtered && louder != aac);
     }
 
     #[test]
