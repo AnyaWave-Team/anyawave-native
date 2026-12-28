@@ -53,6 +53,16 @@ impl Queue {
         if self.repeat == Repeat::Queue && next_from != Some(From_::Repeat) { self.items.push_back(old.clone()); }
         self.remember(old);
     }
+    /// The track before `current`, and whether `current` goes back to the head of the queue.
+    /// While something repeats, the track that is gone back to may have been queued again when it ended: that copy goes.
+    fn go_back(&mut self, current: Option<&Value>) -> Option<(Value, bool)> {
+        let prev = self.history.pop_back()?;
+        let again = if self.repeat == Repeat::Queue { self.items.iter().rposition(|t| *t == prev) } else { None };
+        if let Some(i) = again { self.items.remove(i); }
+        // the same track over and over is one entry, not two
+        let looped = self.repeat != Repeat::Off && again.is_none() && current == Some(&prev);
+        Some((prev, current.is_some() && !looped))
+    }
     pub fn shuffle(&mut self) {
         let v = self.items.make_contiguous();
         for i in (1..v.len()).rev() {
@@ -294,10 +304,13 @@ pub async fn action(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid, w
         "skip" if p.incoming.is_some() => Ok(()),
         "skip" => skip(p, sess),
         "previous" => {
-            let Some(prev) = p.queue.history.pop_back() else { return Err(fail(StatusCode::CONFLICT, "no previous track")) };
             let current = p.track.clone();
+            let Some((prev, keep)) = p.queue.go_back(current.as_ref()) else { return Err(fail(StatusCode::CONFLICT, "no previous track")) };
             play_now(p, sess, prev);
-            if let Some(c) = current { p.queue.history.pop_back(); p.queue.items.push_front(c); }
+            if let Some(c) = current {
+                p.queue.history.pop_back();   // it was not played to its end
+                if keep { p.queue.items.push_front(c); }
+            }
             Ok(())
         }
         _ => Err(fail(StatusCode::NOT_FOUND, "unknown queue action")),
@@ -334,6 +347,38 @@ mod tests {
         let mut b = q(&[], Repeat::Queue);
         b.retire(json!(0), Some(From_::Repeat));
         assert!(b.items.is_empty());
+    }
+    #[test]
+    fn going_back_keeps_one_copy_of_each_track() {
+        // skip and previous as the player does them: (now, queue)
+        let run = |repeat: Repeat, steps: &[&str]| {
+            let (mut a, mut now) = (q(&[1, 2, 3], repeat), json!(0));
+            for s in steps {
+                if *s == "skip" {
+                    let next = a.items.pop_front().unwrap();
+                    a.retire(std::mem::replace(&mut now, next), Some(From_::Items));
+                } else {
+                    let (prev, keep) = a.go_back(Some(&now)).unwrap();
+                    let c = std::mem::replace(&mut now, prev);
+                    if keep { a.items.push_front(c); }
+                }
+            }
+            (now, a.items)
+        };
+        let back = ["skip", "previous", "skip", "skip", "previous", "previous"];
+        for repeat in [Repeat::Off, Repeat::Queue] { assert_eq!(run(repeat, &back), (json!(0), q(&[1, 2, 3], repeat).items), "{repeat:?}"); }
+        assert_eq!(run(Repeat::Queue, &["skip", "skip", "previous"]), (json!(1), [2, 3, 0].map(|i| json!(i)).into()));
+        // one track in a circle stays one
+        for repeat in [Repeat::Queue, Repeat::Track] {
+            let mut a = q(&[], repeat);
+            a.retire(json!(0), Some(From_::Repeat));
+            assert_eq!(a.go_back(Some(&json!(0))), Some((json!(0), false)));
+        }
+        // the same song queued twice on purpose
+        let mut a = q(&[], Repeat::Off);
+        a.remember(json!(0));
+        assert_eq!(a.go_back(Some(&json!(0))), Some((json!(0), true)));
+        assert_eq!(a.go_back(None), None);
     }
     #[test]
     fn history_is_bounded_and_shuffle_keeps_tracks() {

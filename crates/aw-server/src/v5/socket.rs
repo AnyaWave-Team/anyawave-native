@@ -14,8 +14,6 @@ const SILENCE: Duration = Duration::from_secs(60);
 const MAX_INCOMING: usize = 2 * 1024 * 1024 + 4096;
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_ID: usize = 128;
-/// a client that does not take a message for this long is dropped
-const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESUME_SECS: u64 = 3600;
 
 pub(super) fn routes() -> Router<Arc<App>> {
@@ -208,8 +206,7 @@ fn views(sess: &Arc<Session>) -> Vec<(String, Value)> {
     }).collect()
 }
 
-async fn push(s: &mut WebSocket, m: Message) -> bool { matches!(tokio::time::timeout(SEND_TIMEOUT, s.send(m)).await, Ok(Ok(()))) }
-async fn send(s: &mut WebSocket, v: &Value) -> bool { push(s, Message::Text(v.to_string())).await }
+async fn send(s: &mut WebSocket, v: &Value) -> bool { v4::push(s, Message::Text(v.to_string())).await }
 
 async fn run(app: Arc<App>, uid: u64, wanted: Option<String>, auth: HeaderValue, mut s: WebSocket) {
     let (sess, mut events, resumed) = v4::attach_session(&app, uid, wanted);
@@ -247,7 +244,7 @@ async fn run(app: Arc<App>, uid: u64, wanted: Option<String>, auth: HeaderValue,
                 if !send(&mut s, &v).await { alive = false; break; }
             },
             // a client that vanished without closing answers no ping
-            _ = ping.tick() => if heard.elapsed() > SILENCE || !push(&mut s, Message::Ping(Vec::new())).await { break },
+            _ = ping.tick() => if heard.elapsed() > SILENCE || !v4::push(&mut s, Message::Ping(Vec::new())).await { break },
             _ = stats.tick() => {
                 let mut v = node_json(&app);
                 v["type"] = json!("stats");

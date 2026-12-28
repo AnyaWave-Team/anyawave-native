@@ -859,10 +859,14 @@ fn detach_session(app: Arc<App>, sess: Arc<Session>, rx: UnboundedReceiver<Strin
     });
 }
 
+/// a client that does not take a message for this long is dropped: it holds its players and all that waits for it
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+async fn push(s: &mut WebSocket, m: Message) -> bool { matches!(tokio::time::timeout(SEND_TIMEOUT, s.send(m)).await, Ok(Ok(()))) }
+
 async fn ws_loop(app: Arc<App>, uid: u64, wanted: Option<String>, mut s: WebSocket) {
     let (sess, mut erx, resumed) = attach_session(&app, uid, wanted);
     let ready = json!({"op":"ready","resumed":resumed,"sessionId":sess.id}).to_string();
-    let mut alive = s.send(Message::Text(ready)).await.is_ok();
+    let mut alive = push(&mut s, Message::Text(ready)).await;
 
     let mut pu = tokio::time::interval(Duration::from_secs(5));
     let mut st = tokio::time::interval(Duration::from_secs(60));
@@ -870,10 +874,10 @@ async fn ws_loop(app: Arc<App>, uid: u64, wanted: Option<String>, mut s: WebSock
     while alive {
         tokio::select! {
             m = s.recv() => match m { Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, _ => heard = Instant::now() },
-            e = erx.recv() => match e { Some(t) => { if s.send(Message::Text(t)).await.is_err() { break; } } None => break },
+            e = erx.recv() => match e { Some(t) => { if !push(&mut s, Message::Text(t)).await { break; } } None => break },
             _ = pu.tick() => {
                 // a client that vanished without closing answers no ping
-                if heard.elapsed() > Duration::from_secs(60) || s.send(Message::Ping(Vec::new())).await.is_err() { break; }
+                if heard.elapsed() > Duration::from_secs(60) || !push(&mut s, Message::Ping(Vec::new())).await { break; }
                 let msgs: Vec<String> = {
                     let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
                     ps.values_mut().filter(|p| p.voice.is_some()).map(|p| {
@@ -882,13 +886,13 @@ async fn ws_loop(app: Arc<App>, uid: u64, wanted: Option<String>, mut s: WebSock
                         json!({"op":"playerUpdate","guildId":p.gid.to_string(),"state":pj["state"]}).to_string()
                     }).collect()
                 };
-                for m in msgs { if s.send(Message::Text(m)).await.is_err() { alive = false; break; } }
+                for m in msgs { if !push(&mut s, Message::Text(m)).await { alive = false; break; } }
             }
             _ = st.tick() => {
                 let mut v = stats_json(&app);
                 v["op"] = json!("stats");
                 v["frameStats"] = minute_frames(&sess);
-                if s.send(Message::Text(v.to_string())).await.is_err() { break; }
+                if !push(&mut s, Message::Text(v.to_string())).await { break; }
             }
         }
     }

@@ -628,11 +628,13 @@ fn decode_token(token: &str) -> Result<Want, String> {
 }
 
 /// The track a token asks for. A music video stands for its song: that has another length, and often a cleaner title.
+/// A track that came without its length (Bandcamp's search tells none) gets it the same way: a copy at another speed can
+/// only be told by its length.
 fn wanted(token: &str) -> Result<Want, String> {
     let w = decode_token(token)?;
     let song = if w.src == youtubemusic::VIDEO { youtubemusic::song_of(&w.title, &w.author) } else { None };
     if let Some(s) = song { return Ok(Want { src: "youtubemusic".to_string(), title: s.title, author: s.author, len_ms: s.len_ms, preview: None, listed: None }); }
-    if !of_video(&w.src) { return Ok(w); }
+    if !of_video(&w.src) && w.len_ms > 0 { return Ok(w); }
     // Deezer is asked: the comparison needs its answer anyway, and YouTube Music refuses who asks for every video of a list
     Ok(match soundcheck::listed(&w.pairs(), &w.full(), w.len_ms, Some((&w.title, &w.author))) {
         Ok(Some(l)) => {
@@ -713,13 +715,13 @@ fn cut_tail_noise(s: &str) -> String {
         for n in TAILS {
             if low.ends_with(n) && t.len() > n.len() {
                 let k = t.len() - n.len();
-                if t.is_char_boundary(k) && low.as_bytes()[k - 1] == b' ' { cut = Some(k); break; }
+                if t.is_char_boundary(k) && t[..k].ends_with(|c: char| c.is_whitespace() || ":\u{ff1a})]】』」".contains(c)) { cut = Some(k); break; }
             }
         }
         match cut {
             Some(k) => {
                 t.truncate(k);
-                t = t.trim().trim_end_matches(|c: char| c == '-' || c == '\u{2013}' || c == '\u{2014}').trim().to_string();
+                t = t.trim().trim_end_matches(['-', '\u{2013}', '\u{2014}', ':', '\u{ff1a}']).trim().to_string();
             }
             None => break,
         }
@@ -776,6 +778,52 @@ fn bracket_at_end(s: &str) -> Option<(&str, &str)> {
     let (name, what) = (t[..i].trim(), t[i + open.len_utf8()..t.len() - close.len_utf8()].trim());
     (!name.is_empty() && !what.is_empty()).then_some((name, what))
 }
+
+/// Japanese titles put the song in quotes: "YOASOBI「アイドル」 Official Music Video" -> ("YOASOBI", "アイドル"). The artist is
+/// empty when nothing stands in front. What the song was made for is quoted too: "TVアニメ「Name」OP Artist「Song」".
+fn quoted_song(t: &str) -> Option<(String, String)> {
+    const WORKS: [&str; 9] = ["アニメ", "映画", "ドラマ", "劇場版", "ゲーム", "番組", "舞台", "from", "anime"];
+    let mut from = 0;
+    while let Some((i, open)) = t[from..].char_indices().find(|(_, c)| matches!(c, '「' | '『')).map(|(i, c)| (from + i, c)) {
+        let start = i + open.len_utf8();
+        let close = if open == '「' { '」' } else { '』' };
+        let end = start + t[start..].find(close)?;
+        let (before, song) = (without_noise_at_end(t[from..i].trim()), core_song(&t[start..end]));
+        from = end + close.len_utf8();
+        if norm(&song).is_empty() || is_noise(&song) || WORKS.iter().any(|w| before.to_lowercase().ends_with(w)) { continue; }
+        // "【Official】Artist"
+        let name = before.rfind('】').map_or(before, |i| &before[i + '】'.len_utf8()..]);
+        return Some((first_artist(name.trim()), song));
+    }
+    None
+}
+
+/// "米津玄師 MV" -> "米津玄師", but a name of one word stays: "Official髭男dism"
+fn without_noise_at_end(s: &str) -> &str {
+    let mut t = s;
+    while let Some((name, last)) = t.rsplit_once(char::is_whitespace) {
+        if name.trim().is_empty() || !is_noise(last) { break; }
+        t = name.trim_end();
+    }
+    t
+}
+
+/// "怪獣の花唄 / Vaundy": the side that the channel is called like is the artist. When it is called like neither, both orders
+/// are tried for Japanese and Chinese titles; elsewhere a slash joins two songs ("Brain Damage / Eclipse").
+fn slashed_song(t: &str, channel: &str) -> Vec<(String, String)> {
+    let Some((l, r)) = t.split_once(" / ").or_else(|| t.split_once('\u{ff0f}')) else { return Vec::new() };
+    let pair = |a: &str, s: &str| (first_artist(a), core_song(s.trim()));
+    let ch = unspaced_norm(channel);
+    let is_channel = |side: &str| { let n = unspaced_norm(&first_artist(side)); !n.is_empty() && !ch.is_empty() && (ch.contains(&n) || n.contains(&ch)) };
+    match (is_channel(l), is_channel(r)) {
+        (false, true) => vec![pair(r, l)],
+        (true, false) => vec![pair(l, r)],
+        _ if t.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}')) => vec![pair(r, l), pair(l, r)],
+        _ => Vec::new(),
+    }
+}
+
+fn unspaced_norm(s: &str) -> String { norm(s).replace(' ', "") }
 
 /// The names of whoever a part of a video's title names: "ส้ม มารี (Zom Marie)" is both, "Singer (cover Somebody)" is the singer.
 fn names_in(part: &str) -> Vec<String> {
@@ -835,6 +883,12 @@ fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
             pairs.push((right[0].clone(), core_song(l.trim())));
             pairs.extend(left.into_iter().skip(1).map(|a| (a, core_song(r.trim()))));
             pairs.extend(right.into_iter().skip(1).map(|a| (a, core_song(l.trim()))));
+        }
+        (true, None) => {
+            let channel = clean_artist(author);
+            pairs.extend(quoted_song(&t).map(|(a, s)| (if a.is_empty() { first_artist(&channel) } else { a }, s)));
+            if pairs.is_empty() { pairs.extend(slashed_song(&t, &channel)); }
+            pairs.push((first_artist(&channel), core_song(&t)));
         }
         _ => pairs.push((first_artist(&clean_artist(author)), core_song(&t))),
     }
@@ -1605,6 +1659,36 @@ mod tests {
     #[test]
     fn hidden_words_are_read() {
         assert_eq!(plain_letters("bye altare sl0wed n1ghtcore 8d 2011 mp3"), "bye altare slowed nightcore 8d 2011 mp3");
+    }
+
+    #[test]
+    fn japanese_titles_name_the_song_in_quotes_or_after_a_slash() {
+        let first = |t: &str, a: &str| { let p = parse_pairs("youtube", t, a); format!("{}/{}", p[0].0, p[0].1) };
+        for (title, channel, want) in [
+            ("YOASOBI「アイドル」 Official Music Video", "YOASOBI and Echoes", "YOASOBI/アイドル"),
+            ("YOASOBI「アイドル」(Idol) from 『YOASOBI ARENA TOUR 2023』", "YOASOBI and Echoes", "YOASOBI/アイドル"),
+            ("LiSA 『紅蓮華』 -MUSiC CLiP-", "LiSA Official YouTube", "LiSA/紅蓮華"),
+            ("米津玄師  MV「Lemon」", "Kenshi Yonezu 米津玄師", "米津玄師/Lemon"),
+            ("Aimer「残響散歌」MUSIC VIDEO", "Aimer Official YouTube Channel", "Aimer/残響散歌"),
+            ("Official髭男dism「Pretender」Official Video", "Official髭男dism", "Official髭男dism/Pretender"),
+            ("back number「水平線」Music Video", "back number", "back number/水平線"),
+            ("TVアニメ「推しの子」OP YOASOBI「アイドル」", "x", "OP YOASOBI/アイドル"),
+            ("「アイドル」", "YOASOBI", "YOASOBI/アイドル"),
+            ("怪獣の花唄 / Vaundy：MUSIC VIDEO", "Vaundy", "Vaundy/怪獣の花唄"),
+            ("Vaundy / 怪獣の花唄", "Vaundy", "Vaundy/怪獣の花唄"),
+        ] { assert_eq!(first(title, channel), want, "{title}"); }
+        // neither side is the channel: both orders
+        let p = parse_pairs("youtube", "怪獣の花唄 / Vaundy", "Some Label");
+        assert!(p.contains(&("Vaundy".into(), "怪獣の花唄".into())) && p.contains(&("怪獣の花唄".into(), "Vaundy".into())));
+        // as before: two songs in one, a dash, an open quote, and what is not the title of a video
+        assert_eq!(first("Brain Damage / Eclipse", "Pink Floyd"), "Pink Floyd/Brain Damage / Eclipse");
+        assert_eq!(first("YOASOBI - アイドル", "x"), "YOASOBI/アイドル");
+        assert_eq!(first("Song 「open", "A"), "A/Song 「open");
+        assert_eq!(parse_pairs("spotify", "曲「副題」", "A")[0], ("A".to_string(), "曲「副題」".to_string()));
+        // the whole title stays a guess
+        assert!(parse_pairs("youtube", "残酷な天使のテーゼ「新世紀エヴァンゲリオン」", "高橋洋子").iter().any(|(a, s)| a == "高橋洋子" && s.starts_with("残酷")));
+        assert_eq!(cut_tail_noise("Song：MUSIC VIDEO"), "Song");
+        assert_eq!(cut_tail_noise("Unofficial Audio"), "Unofficial Audio");
     }
 
     #[test]
