@@ -4,6 +4,7 @@ pub mod crossfade;
 pub mod dsp;
 pub mod framemode;
 pub mod hifi;
+mod lightenc;
 pub mod mqa;
 pub mod player;
 pub mod producer;

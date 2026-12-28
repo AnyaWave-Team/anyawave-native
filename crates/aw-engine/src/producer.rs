@@ -23,6 +23,7 @@
 use crate::say;
 use crate::cpushare;
 use crate::framemode;
+use crate::lightenc::LightEnc;
 use crate::songs;
 use crate::sources::Part;
 use crate::vlog;
@@ -59,7 +60,11 @@ const HURRIED_BITRATE: i64 = 128_000;
 ///   AW_CROSSFADE_MS    default crossfade length for new players, 0 = off (default 0). Max 12000.
 ///   AW_CROSSFADE_MODE  smart (default) | fixed   (fixed = plain equal-power fade, no silence/loudness logic)
 ///   AW_XF_HANDBACK     1 (default) = go back to Opus passthrough after a fade, 0 = keep re-encoding that track
-pub struct Config { pub bitrate: i32, pub hurried_bitrate: i32, pub complexity: i32, pub target_ahead: usize, pub burst: usize, pub adaptive: bool }
+pub struct Config {
+    pub bitrate: i32, pub hurried_bitrate: i32, pub complexity: i32, pub target_ahead: usize, pub burst: usize, pub adaptive: bool,
+    /// the light mode's own encoder instead of libopus
+    pub own: bool,
+}
 fn env_i(k: &str, d: i64) -> i64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 pub fn cfg() -> &'static Config {
     static C: OnceLock<Config> = OnceLock::new();
@@ -96,6 +101,8 @@ pub fn cfg() -> &'static Config {
         // refill when ~160 ms have drained. In the light mode ~480: every time the CPU caches have to be filled again first
         burst: if cpushare::light() && !cpushare::small() { (480 / fm.frame_ms as usize).min(ta / 2) } else { (160 / fm.frame_ms as usize).min(ta / 3) },
         adaptive: env_i("AW_ADAPTIVE", 1) != 0,
+        // below that libopus has better ways to save
+        own: cpushare::light() && fm.frame_ms == 20 && bitrate.min(hurried) >= 96_000 && std::env::var_os("AW_COMPLEXITY").is_none(),
       }
     })
 }
@@ -279,46 +286,57 @@ impl Control {
 #[derive(Default, Debug, Clone)]
 pub struct Stats { pub frames: u64, pub passthrough_frames: u64, pub codec: String, pub source_rate: u32, pub crossfades: u32, pub handoffs: u32 }
 
-// ---------------------------------------------------------------- libopus wrappers
-struct OpusEnc { e: *mut opus::OpusEncoder, stereo: bool, complexity: i32, bitrate: i32 }
+// ---------------------------------------------------------------- encoder
+/// The light mode writes its packets itself (see lightenc.rs); anything else, and whoever sets AW_COMPLEXITY, gets libopus.
+enum Opus { Lib(*mut opus::OpusEncoder), Light(Box<LightEnc>) }
+struct OpusEnc { e: Opus, stereo: bool, complexity: i32, bitrate: i32 }
 // SAFETY: libopus keeps nothing outside of the encoder it was given
 unsafe impl Send for OpusEnc {}
 impl OpusEnc {
     fn new() -> Result<Self, String> { Self::with(true) }
     /// An encoder made for mono takes a fifth less time than one for stereo that is told to write mono.
     fn with(stereo: bool) -> Result<Self, String> {
+        let (complexity, bitrate) = (cfg().complexity, cfg().bitrate);
+        if stereo && cfg().own {
+            if let Some(l) = LightEnc::new(bitrate) { return Ok(Self { e: Opus::Light(Box::new(l)), stereo, complexity, bitrate }); }
+        }
         let mut err: i32 = 0;
         let app = if framemode::lowdelay() { OPUS_APPLICATION_RESTRICTED_LOWDELAY } else { OPUS_APPLICATION_AUDIO };
         let p = unsafe { opus::opus_encoder_create(48000, if stereo { 2 } else { 1 }, app, &mut err) };
         if p.is_null() || err != 0 { return Err(format!("opus_encoder_create failed ({err})")); }
-        unsafe {
-            opus::opus_encoder_ctl(p, OPUS_SET_BITRATE, cfg().bitrate);
-            opus::opus_encoder_ctl(p, OPUS_SET_VBR, 1i32);
-            opus::opus_encoder_ctl(p, OPUS_SET_COMPLEXITY, cfg().complexity);
-            opus::opus_encoder_ctl(p, OPUS_SET_MAX_BANDWIDTH, OPUS_BANDWIDTH_FULLBAND); // keep everything up to 20 kHz
-            opus::opus_encoder_ctl(p, OPUS_SET_LSB_DEPTH, 24i32);                       // our input is float, treat as 24-bit
-            opus::opus_encoder_ctl(p, OPUS_SET_SIGNAL, OPUS_SIGNAL_MUSIC);
-        }
-        Ok(Self { e: p, stereo, complexity: cfg().complexity, bitrate: cfg().bitrate })
+        let e = Self { e: Opus::Lib(p), stereo, complexity, bitrate };
+        e.ctl(OPUS_SET_BITRATE, bitrate);
+        e.ctl(OPUS_SET_VBR, 1);
+        e.ctl(OPUS_SET_COMPLEXITY, complexity);
+        e.ctl(OPUS_SET_MAX_BANDWIDTH, OPUS_BANDWIDTH_FULLBAND); // keep everything up to 20 kHz
+        e.ctl(OPUS_SET_LSB_DEPTH, 24);                          // our input is float, treat as 24-bit
+        e.ctl(OPUS_SET_SIGNAL, OPUS_SIGNAL_MUSIC);
+        Ok(e)
     }
-    fn set_complexity(&mut self, c: i32) {
-        self.complexity = c;
-        // SAFETY: a valid encoder, and a value libopus knows
-        unsafe { opus::opus_encoder_ctl(self.e, OPUS_SET_COMPLEXITY, c); }
-    }
+    /// SAFETY of the call: a valid encoder, and only settings that take one whole number
+    fn ctl(&self, what: i32, v: i32) { if let Opus::Lib(p) = self.e { unsafe { opus::opus_encoder_ctl(p, what, v); } } }
+    fn set_complexity(&mut self, c: i32) { self.complexity = c; self.ctl(OPUS_SET_COMPLEXITY, c); }
     fn set_bitrate(&mut self, b: i32) {
         self.bitrate = b;
-        // SAFETY: as above
-        unsafe { opus::opus_encoder_ctl(self.e, OPUS_SET_BITRATE, b); }
+        self.ctl(OPUS_SET_BITRATE, b);
+        if let Opus::Light(l) = &mut self.e { l.set_bitrate(b); }
+    }
+    /// The next packets do not refer to those before them (until it is set back).
+    fn stand_alone(&mut self, on: bool) {
+        self.ctl(OPUS_SET_PREDICTION_DISABLED, on as i32);
+        if let (Opus::Light(l), true) = (&mut self.e, on) { l.stand_alone(); }
     }
     /// `pcm` holds exactly `frame` stereo frames (960 = 20 ms, 480 = 10 ms, 240 = 5 ms)
     fn encode(&mut self, pcm: &[f32], frame: usize, out: &mut [u8]) -> i32 {
         assert_eq!(pcm.len(), frame * if self.stereo { 2 } else { 1 });
-        // SAFETY: `pcm` has as many samples as the encoder reads
-        unsafe { opus::opus_encode_float(self.e, pcm.as_ptr(), frame as i32, out.as_mut_ptr(), out.len() as i32) }
+        match &mut self.e {
+            // SAFETY: `pcm` has as many samples as the encoder reads
+            Opus::Lib(p) => unsafe { opus::opus_encode_float(*p, pcm.as_ptr(), frame as i32, out.as_mut_ptr(), out.len() as i32) },
+            Opus::Light(l) => l.encode(pcm, out) as i32,
+        }
     }
 }
-impl Drop for OpusEnc { fn drop(&mut self) { unsafe { opus::opus_encoder_destroy(self.e) } } }
+impl Drop for OpusEnc { fn drop(&mut self) { if let Opus::Lib(p) = self.e { unsafe { opus::opus_encoder_destroy(p) } } } }
 
 /// Made by the first `decode`: a track that is only forwarded never needs one (150 KB).
 struct OpusDec(*mut opus::OpusDecoder);
@@ -1114,8 +1132,7 @@ impl SongEnc {
             // it has heard what came just before, and its first packet does not refer to packets the listener never got
             let last = std::mem::take(&mut self.last);
             if !last.is_empty() { self.encode(&last, &mut [0u8; MAX_PACKET]); }
-            // SAFETY: a valid encoder
-            unsafe { opus::opus_encoder_ctl(self.enc.e, OPUS_SET_PREDICTION_DISABLED, 1i32); }
+            self.enc.stand_alone(true);
         }
         if complexity != self.enc.complexity { self.enc.set_complexity(complexity); }
         if bitrate != self.enc.bitrate { self.enc.set_bitrate(bitrate); }
@@ -1129,8 +1146,7 @@ impl SongEnc {
             for (m, f) in mono.iter_mut().zip(pcm.chunks_exact(2)) { *m = (f[0] + f[1]) * 0.5; }
             self.enc.encode(&mono, FRAME_SAMPLES, out)
         };
-        // SAFETY: a valid encoder
-        if fresh { unsafe { opus::opus_encoder_ctl(self.enc.e, OPUS_SET_PREDICTION_DISABLED, 0i32); } }
+        if fresh { self.enc.stand_alone(false); }
         self.last.clear();
         self.last.extend_from_slice(pcm);
         n
