@@ -3,6 +3,7 @@
 //! Tuned for starved CPUs (e.g. a 0.1 vCPU free host):
 //!   AW_SPIN_US        busy-wait before each deadline, default 0 (spinning burns ~1.5% of a core all the time;
 //!                     on a 0.1 vCPU quota that is 15% of everything you own). Set 300 on a real VPS.
+//!   AW_SEND_MS        20, or 40 to wake up half as often (see `ticks_at_once`; the light mode does)
 //!   AW_CATCHUP_FRAMES if a stall (CPU throttling / VM pause) makes us late, send the missed frames back-to-back
 //!                     up to this many 20 ms units (default 10 = 200 ms, in 5 ms mode that is 40 ticks);
 //!                     beyond that, resync instead of bursting.
@@ -64,6 +65,17 @@ impl Window {
     }
 }
 
+/// Ticks at one go. AW_SEND_MS=40 (what the light mode does): the thread wakes up every 40 ms and sends two packets one after
+/// the other. They are the same packets as ever, every other one a little early: a listener's buffer evens that out.
+fn ticks_at_once() -> u32 {
+    if crate::framemode::is_short() { return 1; }
+    match std::env::var("AW_SEND_MS").ok().as_deref().map(str::trim) {
+        Some("40") => 2,
+        Some("20") => 1,
+        _ => if crate::cpushare::light() { 2 } else { 1 },
+    }
+}
+
 fn env_u(k: &str, d: u64) -> u64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 
 /// how often an empty shard looks at its stop flag
@@ -80,7 +92,8 @@ fn once_a_minute(text: impl FnOnce() -> String) -> String {
 pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
     let (tx, rx) = channel::<Box<dyn Tickable>>();
     let spin = Duration::from_micros(env_u("AW_SPIN_US", 0));
-    let period = tick_period();
+    let at_once = ticks_at_once();
+    let period = tick_period() * at_once;
     let period_ms = period.as_millis().max(1) as u64;
     // AW_CATCHUP_FRAMES is counted in 20 ms units; convert to ticks so the allowed burst is the same length of time
     let catchup = ((env_u("AW_CATCHUP_FRAMES", 10) * 20) / period_ms).clamp(1, 1000) as u32;
@@ -116,8 +129,8 @@ pub fn spawn_shard(name: &str, stop: Arc<AtomicBool>) -> Shard {
             let t = Instant::now();
             let late = t.saturating_duration_since(next);
             let before = players.len();
-            players.retain_mut(|p| tick_guarded(p, t));
-            ticks += 1;
+            players.retain_mut(|p| (0..at_once).all(|_| tick_guarded(p, t)));
+            ticks += at_once as u64;
             if players.len() != before { tracing::debug!("shard {nm}: {} player(s) removed (ended, closed or crashed), {} left", before - players.len(), players.len()); }
             let work = t.elapsed();
             win.add(late, work, players.len());

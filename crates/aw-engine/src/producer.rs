@@ -93,7 +93,8 @@ pub fn cfg() -> &'static Config {
         hurried_bitrate: hurried.clamp(6_000, 510_000) as i32,
         complexity: env_i("AW_COMPLEXITY", cx).clamp(0, 10) as i32,
         target_ahead: ta,
-        burst: (160 / fm.frame_ms as usize).min(ta / 3),   // refill when ~160 ms have drained
+        // refill when ~160 ms have drained. In the light mode ~480: every time the CPU caches have to be filled again first
+        burst: if cpushare::light() && !cpushare::small() { (480 / fm.frame_ms as usize).min(ta / 2) } else { (160 / fm.frame_ms as usize).min(ta / 3) },
         adaptive: env_i("AW_ADAPTIVE", 1) != 0,
       }
     })
