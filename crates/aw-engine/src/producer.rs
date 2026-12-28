@@ -176,6 +176,7 @@ pub struct Control {
     pub len_hint_ms: AtomicU64,    // owner may set the length of the FIRST track (0 = unknown)
     pub cur_len_ms: AtomicU64,     // length of the track currently being produced (0 = unknown)
     pub on_handoff: Mutex<Option<HandoffCb>>,
+    worker: OnceLock<std::thread::Thread>,   // the producer: it sleeps while the buffer is full
 }
 impl Control {
     pub fn new() -> Arc<Self> {
@@ -187,9 +188,15 @@ impl Control {
             error: Mutex::new(None),
             next: Mutex::new(None), next_id: AtomicU32::new(0), held: AtomicBool::new(false), xfade_ms: AtomicU32::new(ms), xfade_smart: AtomicBool::new(smart),
             skip_fade: AtomicBool::new(false), track_seq: AtomicU32::new(0), len_hint_ms: AtomicU64::new(0),
-            cur_len_ms: AtomicU64::new(0), on_handoff: Mutex::new(None),
+            cur_len_ms: AtomicU64::new(0), on_handoff: Mutex::new(None), worker: OnceLock::new(),
         })
     }
+    // The producer sleeps for as long as the buffer lasts: what cannot wait wakes it.
+    fn wake(&self) { if let Some(t) = self.worker.get() { t.unpark(); } }
+    pub fn stop_now(&self) { self.stop.store(true, SeqCst); self.wake(); }
+    pub fn seek_to(&self, ms: i64) { self.seek_ms.store(ms.max(0), SeqCst); self.wake(); }
+    pub fn set_paused(&self, on: bool) { self.paused.store(on, SeqCst); self.wake(); }
+
     /// queue (Some) or clear (None) the track that follows the current one
     pub fn set_next(&self, n: Option<NextTrack>) {
         let mut g = self.next_slot();
@@ -246,7 +253,12 @@ impl Control {
         true
     }
     /// crossfade into the queued track now (manual skip). Call `set_next` first; does nothing when no track waits.
-    pub fn request_skip(&self) { if self.next_slot().is_some() { self.skip_fade.store(true, SeqCst); } }
+    pub fn request_skip(&self) {
+        let g = self.next_slot();
+        if g.is_some() { self.skip_fade.store(true, SeqCst); }
+        drop(g);
+        self.wake();
+    }
     /// ms = 0 turns mixing off; `smart` = silence trimming + loudness match + adaptive length
     pub fn set_crossfade(&self, ms: u32, smart: bool) {
         self.xfade_ms.store(ms.min(crossfade::MAX_FADE_MS), Relaxed);
@@ -378,6 +390,7 @@ struct Pipe {
     healthy: u32,   // consecutive frames with a full buffer
     primed: bool,   // buffer has been full since the last start/seek
     idle: bool,     // buffer was full: refill only after `burst` frames have drained
+    fresh: usize,   // packets since the start or the last seek
     cx_log: vlog::Throttle,   // complexity changes can come in bursts: log at most one per second
 }
 
@@ -390,23 +403,30 @@ impl Pipe {
             // Once the buffer is full, wait until a few frames have drained, then refill them in one go.
             // Same buffer, same audio: but the room's decoder/encoder state stays hot in the CPU cache for
             // several frames instead of being cold for every single one (many rooms => noticeably less CPU).
-            let (free, limit) = (self.tx.slots(), framemode::ring_frames() - cfg().target_ahead);
-            let room = if !self.throttle { free > 0 } else if self.idle { free > limit + cfg().burst } else { free > limit };
+            let (free, limit, ahead) = (self.tx.slots(), framemode::ring_frames() - cfg().target_ahead, cfg().target_ahead);
+            // after a seek the buffer is full of packets that nobody will hear
+            let refilling = self.fresh < ahead;
+            // a seek or a skip is seen when this packet is out of the way
+            let seek = self.ctl.seek_ms.load(Relaxed) >= 0;
+            let room = if !self.throttle || refilling || seek { free > 0 }
+                       else if self.idle && !self.ctl.skip_fade.load(Relaxed) { free > limit + cfg().burst } else { free > limit };
             if room {
                 self.idle = false;
                 match self.tx.push(pkt) {
-                    Ok(()) => return true,
+                    Ok(()) => { self.fresh = self.fresh.saturating_add(1); return true }
                     Err(rtrb::PushError::Full(p)) => pkt = p,
                 }
             } else {
                 self.idle = true;
             }
-            // the ring holds ~1 s: waking every 2 ms per room just to find it full burns CPU. On a small host even 25
-            // times a second are too many (50 rooms): until there is room for the next burst nothing can be done
-            let nap = if self.throttle && cfg().target_ahead >= 10 {
-                if cpushare::small() { ((limit + cfg().burst + 1).saturating_sub(free) as u64 * framemode::frame_ms() as u64).clamp(20, 160) } else { 40 }
-            } else { 5 };
-            std::thread::sleep(Duration::from_millis(nap));
+            // Sleep until there is room for the next burst, nothing can be done before: looking 25 times a second only
+            // to find the buffer full took a tenth of the CPU time. `Control::wake` ends it.
+            let frame = framemode::frame_ms() as u64;
+            let nap = if !self.throttle || ahead < 10 { 5 }
+                      else if self.ctl.paused.load(Relaxed) { (ahead as u64 * frame / 2).min(400) }
+                      else if refilling { frame }
+                      else { ((limit + cfg().burst + 1).saturating_sub(free) as u64 * frame + 2).clamp(20, 200) };
+            std::thread::park_timeout(Duration::from_millis(nap));
         }
     }
 
@@ -1288,6 +1308,7 @@ pub fn run(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produce
 }
 
 fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Producer<Packet>, ctl: Arc<Control>, start_ms: i64, throttle: bool) -> Result<Stats, String> {
+    let _ = ctl.worker.set(std::thread::current());
     let hint0 = ctl.len_hint_ms.load(Relaxed);
     let hint0 = (hint0 > 0).then_some(hint0);
     // as fast as possible = a benchmark: that measures the encoder
@@ -1296,7 +1317,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
 
     let mut pipe = Pipe {
         chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fs: framemode::frame_samples(), fbuf: [0.0; FRAME_SAMPLES * 2],
-        tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, primed: false, cx_log: vlog::Throttle::new(),
+        tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, primed: false, cx_log: vlog::Throttle::new(),
     };
     pipe.stats.codec = cur.codec.clone();
     pipe.stats.source_rate = cur.source_rate;
@@ -1338,6 +1359,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     ctl.position_ms.store(s as u64, Relaxed);
                     pipe.acc.clear();
                     pipe.primed = false;
+                    pipe.fresh = 0;
                     pipe.chain.lock().unwrap_or_else(|e| e.into_inner()).reset_state();
                     pref = None; ready = None; level.reset(); quiet.reset();
                 }

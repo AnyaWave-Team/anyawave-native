@@ -548,7 +548,7 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
 }
 
 fn stop_track(p: &mut Player, sess: &Session, reason: &str) {
-    if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
+    if let Some(c) = p.ctl.take() { c.stop_now(); }
     *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
     queue::release(p);
     p.end_time = None;
@@ -673,7 +673,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     if let Some(v) = body["volume"].as_u64() { p.volume = v.min(1000) as u32; }
     if let Some(f) = body.get("filters") { if f.is_object() { p.filters = f.clone(); } }
     if body.get("volume").is_some() || body.get("filters").is_some() { refresh_chain(p); }
-    if let Some(b) = body["paused"].as_bool() { p.paused = b; if let Some(c) = &p.ctl { c.paused.store(b, Relaxed); } }
+    if let Some(b) = body["paused"].as_bool() { p.paused = b; if let Some(c) = &p.ctl { c.set_paused(b); } }
     // 2b) crossfade settings (before the track so a track in this request already uses them)
     if let Some(c) = body.get("crossfade") {
         if let Some((ms, smart)) = xfade::parse(c) { p.xfade_ms = ms; p.xfade_smart = smart; xfade::apply(p); }
@@ -728,7 +728,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     }
     // 4) seek (only if no new track was started in this request)
     if !started {
-        if let (Some(pos), Some(c)) = (body["position"].as_i64(), &p.ctl) { c.seek_ms.store(pos.max(0), Relaxed); }
+        if let (Some(pos), Some(c)) = (body["position"].as_i64(), &p.ctl) { c.seek_to(pos); }
     }
     (StatusCode::OK, Json(player_json(p)))
 }
@@ -875,7 +875,7 @@ fn attach_session(app: &App, uid: u64, wanted: Option<String>) -> (Arc<Session>,
 fn destroy_players(sess: &Session) {
     let players: Vec<Player> = sess.players.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| p).collect();
     for mut p in players {
-        if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
+        if let Some(c) = p.ctl.take() { c.stop_now(); }
         *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(v) = p.voice.take() { v.close(); }
     }
@@ -989,7 +989,7 @@ fn shutdown_all(app: &App) {
     for s in sessions {
         let players: Vec<Player> = s.players.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| p).collect();
         for mut p in players {
-            if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
+            if let Some(c) = p.ctl.take() { c.stop_now(); }
             *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if let Some(v) = p.voice.take() { v.close(); }
         }

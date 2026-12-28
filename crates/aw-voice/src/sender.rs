@@ -205,7 +205,7 @@ impl Tickable for VoiceSender {
                             stall += 1;
                             if limit > 0 && stall >= limit {
                                 // nothing arrived for too long: give up on this track and tell the producer to stop
-                                a.ctl.stop.store(true, Relaxed);
+                                a.ctl.stop_now();
                                 ended = Some((a.ctl.clone(), Some(format!("stream stalled: no audio data for {} seconds", limit * self.tick_ms / 1000))));
                             }
                         }

@@ -385,13 +385,13 @@ fn seek(p: &mut Player, position_ms: Option<u64>, by_ms: Option<i64>) -> Result<
         return Err(fail(StatusCode::CONFLICT, "this track cannot be seeked"));
     }
     let to = seek_target(c.played_ms.load(Relaxed), position_ms, by_ms).map_err(bad)?;
-    c.seek_ms.store(to, Relaxed);
+    c.seek_to(to);
     Ok(())
 }
 
 fn set_paused(p: &mut Player, on: bool) {
     p.paused = on;
-    if let Some(c) = &p.ctl { c.paused.store(on, Relaxed); }
+    if let Some(c) = &p.ctl { c.set_paused(on); }
 }
 
 async fn action(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids, body: axum::body::Bytes) -> Response {
