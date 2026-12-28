@@ -9,8 +9,8 @@
 //! seeks to a part that is not there yet plays on by itself, as if there were no song store.
 //!
 //! AW_SONG_CACHE_MB = memory for the songs (0 = off). Default: off, but on a small host (see cpushare.rs) a quarter of its
-//! memory, 128 MB at most; in the light mode 32 MB at most, for two minutes. A song of 3.5 minutes takes 3.8 MB at
-//! 144 kbit/s. Nothing is written to disk.
+//! memory, 128 MB at most; in the light mode 32 MB at most, only from the second time that somebody plays a song, and for
+//! two minutes. A song of 3.5 minutes takes 3.8 MB at 144 kbit/s. Nothing is written to disk.
 use crate::{cpushare, framemode};
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -198,7 +198,24 @@ pub enum Begin {
 }
 
 /// A song that is not in the store was opened at its start: may it be written?
-pub fn begin(key: &str, len_ms: Option<u64>, bitrate: i32) -> Begin { begin_in(&mut store(), budget(), key, len_ms, bitrate) }
+pub fn begin(key: &str, len_ms: Option<u64>, bitrate: i32) -> Begin {
+    if budget() == 0 || cpushare::light() && !cpushare::small() && !asked_again(&mut ASKED.lock().unwrap_or_else(|e| e.into_inner()), key) { return Begin::No; }
+    begin_in(&mut store(), budget(), key, len_ms, bitrate)
+}
+
+/// The light mode keeps no song in memory that is played once: it begins with the second time somebody wants it.
+static ASKED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// longer than the longest song that is kept: it may be on repeat
+const ASKED_FOR: Duration = Duration::from_secs(20 * 60);
+const ASKED_MOST: usize = 200;
+
+fn asked_again(asked: &mut Vec<(String, Instant)>, key: &str) -> bool {
+    asked.retain(|(_, at)| at.elapsed() < ASKED_FOR);
+    let old = asked.iter().position(|(k, _)| k == key).map(|i| asked.remove(i));
+    if asked.len() >= ASKED_MOST { asked.remove(0); }
+    asked.push((key.to_string(), Instant::now()));
+    old.is_some()
+}
 
 /// Songs that nobody has listened to for a while. Called once a minute, or the last ones would stay when no other song follows.
 pub fn forget_old() { if on() { forget_in(&mut store(), keep()); } }
@@ -423,6 +440,15 @@ mod tests {
         for (i, x) in all.iter().enumerate() { assert_eq!(p.get(i), &x[..], "{i}"); }
         let net: usize = all.iter().map(|x| x.len() + 4).sum();
         assert!(p.bytes() as usize <= net + net / 5 + 100_000, "{} for {net}", p.bytes());
+    }
+
+    #[test]
+    fn the_second_time_counts() {
+        let mut asked = Vec::new();
+        assert!(!asked_again(&mut asked, "x") && !asked_again(&mut asked, "y") && asked_again(&mut asked, "x") && asked_again(&mut asked, "x"));
+        for i in 0..2 * ASKED_MOST { asked_again(&mut asked, &i.to_string()); }
+        assert_eq!(asked.len(), ASKED_MOST);
+        assert!(!asked_again(&mut asked, "x"));
     }
 
     #[test]
