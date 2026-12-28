@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
 use symphonia::core::codecs::{CodecType, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE};
 use symphonia::core::conv::ConvertibleSample;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
@@ -163,6 +163,25 @@ impl Reader {
 }
 
 pub(crate) fn next_block<S: ConvertibleSample>(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn Decoder>, track_id: u32, sbuf: &mut Option<SampleBuffer<S>>) -> Result<Option<Block<S>>, String> {
+    next_decoded(format, dec, track_id, |decoded| {
+        let (rate, ch) = (decoded.spec().rate, decoded.spec().channels.count());
+        (interleaved(decoded, sbuf).to_vec(), rate, ch)
+    })
+}
+
+pub(crate) fn interleaved<'a, S: ConvertibleSample>(decoded: AudioBufferRef, sbuf: &'a mut Option<SampleBuffer<S>>) -> &'a [S] {
+    let spec = *decoded.spec();
+    let need = decoded.frames() * spec.channels.count();
+    if sbuf.as_ref().map(|b| b.capacity() < need).unwrap_or(true) {
+        *sbuf = Some(SampleBuffer::<S>::new(decoded.capacity() as u64, spec));
+    }
+    let sb = sbuf.as_mut().unwrap();
+    sb.copy_interleaved_ref(decoded);
+    sb.samples()
+}
+
+/// `take` gets the next block as the decoder has it. None: the end.
+pub(crate) fn next_decoded<R>(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn Decoder>, track_id: u32, take: impl FnOnce(AudioBufferRef) -> R) -> Result<Option<R>, String> {
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -172,17 +191,7 @@ pub(crate) fn next_block<S: ConvertibleSample>(format: &mut Box<dyn FormatReader
         };
         if packet.track_id() != track_id { continue; }
         match dec.decode(&packet) {
-            Ok(decoded) => {
-                let spec = *decoded.spec();
-                let ch = spec.channels.count();
-                let need = decoded.frames() * ch;
-                if sbuf.as_ref().map(|b| b.capacity() < need).unwrap_or(true) {
-                    *sbuf = Some(SampleBuffer::<S>::new(decoded.capacity() as u64, spec));
-                }
-                let sb = sbuf.as_mut().unwrap();
-                sb.copy_interleaved_ref(decoded);
-                return Ok(Some((sb.samples().to_vec(), spec.rate, ch)));
-            }
+            Ok(decoded) => return Ok(Some(take(decoded))),
             Err(SymError::DecodeError(_)) => continue,
             Err(e) => return Err(format!("decode: {e}")),
         }

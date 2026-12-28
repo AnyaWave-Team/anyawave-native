@@ -6,10 +6,11 @@
 //! A cover, a remix, another key or another speed does not match. Between the two lie copies that were altered.
 //!
 //! Same sound: the bits do not see missing bass or treble, so the level of a few bands is compared at the place found.
-use crate::hifi::next_block;
+use crate::hifi::{interleaved, next_decoded};
 use crate::sources::{open_mp3_at, open_url};
 use realfft::{RealFftPlanner, RealToComplex};
 use std::{f32::consts::PI, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc}, time::{Duration, Instant}};
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::{codecs::{DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS}, formats::FormatOptions, io::{MediaSource, MediaSourceStream}, meta::MetadataOptions, probe::Hint};
 
 /// everything is brought to this rate for the fingerprint
@@ -119,6 +120,25 @@ fn windowed(out: &mut [f32], a: &[f32], w: &[f32]) {
     while i < n { out[i] = a[i] * w[i]; i += 1; }
 }
 
+/// interleaved samples of any channel count as one channel (surround: the front pair)
+fn mix(x: &[f32], ch: usize, mono: &mut Vec<f32>) {
+    mono.clear();
+    if ch < 2 { mono.extend_from_slice(x) } else { mono.extend(x.chunks_exact(ch).map(|f| (f[0] + f[1]) / 2.0)) }
+}
+
+/// The same of what a decoder gives. MP3 and AAC come as one list for each channel: no detour over interleaved samples.
+fn mono_of(decoded: AudioBufferRef, sbuf: &mut Option<SampleBuffer<f32>>, mono: &mut Vec<f32>) {
+    let ch = decoded.spec().channels.count();
+    match &decoded {
+        AudioBufferRef::F32(b) if ch >= 2 => {
+            let (l, r) = (b.chan(0), b.chan(1));
+            mono.clear();
+            mono.extend(l.iter().zip(r).map(|(l, r)| (l + r) / 2.0));
+        }
+        _ => mix(interleaved(decoded, sbuf), ch, mono),
+    }
+}
+
 impl Printer {
     /// `every`: 1 for a preview, EVERY for an upload
     fn new(rate: u32, every: usize) -> Self {
@@ -148,25 +168,28 @@ impl Printer {
     }
 
     /// interleaved samples of any channel count
+    #[cfg(test)]
     fn push(&mut self, x: &[f32], ch: usize) {
+        let mut mono = Vec::new();
+        mix(x, ch, &mut mono);
+        self.push_mono(&mono);
+    }
+
+    fn push_mono(&mut self, x: &[f32]) {
         #[cfg(target_arch = "x86_64")]
         {
             #[target_feature(enable = "avx")]
-            unsafe fn fast(p: &mut Printer, x: &[f32], ch: usize) { p.push_any(x, ch) }
+            unsafe fn fast(p: &mut Printer, x: &[f32]) { p.push_any(x) }
             // SAFETY: the instructions are there
-            if std::arch::is_x86_feature_detected!("avx") { return unsafe { fast(self, x, ch) }; }
+            if std::arch::is_x86_feature_detected!("avx") { return unsafe { fast(self, x) }; }
         }
-        self.push_any(x, ch)
+        self.push_any(x)
     }
 
     #[inline(always)]
-    fn push_any(&mut self, x: &[f32], ch: usize) {
-        let ch = ch.max(1);
-        let used = ch.min(2);                             // surround: the front pair
-        let mono = x.chunks_exact(ch).map(|f| f[..used].iter().sum::<f32>() / used as f32);
-        let from = self.src.len();
-        self.src.extend(mono);
-        self.meter_in.extend_from_slice(&self.src[from..]);
+    fn push_any(&mut self, x: &[f32]) {
+        self.src.extend_from_slice(x);
+        self.meter_in.extend_from_slice(x);
         self.meter();
         // rate change
         while self.pos as usize + TAPS < self.src.len() {
@@ -245,14 +268,14 @@ fn listen_at((src, ext): Source, every: usize, speeds: &[f64], max_s: f64, deadl
     let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or("no audio track")?.clone();
     if track.codec_params.codec == CODEC_TYPE_OPUS { return Err("Opus sources are not compared".into()); }
     let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| format!("decoder: {e}"))?;
-    let mut sbuf = None;
+    let (mut sbuf, mut mono) = (None, Vec::new());
     let mut p: Option<(Vec<Printer>, u32)> = None;
     let mut asked = 0.0;
-    while let Some((x, rate, ch)) = next_block(&mut format, &mut dec, track.id, &mut sbuf)? {
+    while let Some(rate) = next_decoded(&mut format, &mut dec, track.id, |d| { let rate = d.spec().rate; mono_of(d, &mut sbuf, &mut mono); rate })? {
         if Instant::now() > deadline { return Err("comparing took too long".into()); }
         let (pr, r) = p.get_or_insert_with(|| (speeds.iter().map(|s| Printer::new((rate as f64 * s).round() as u32, every)).collect(), rate));
         if *r != rate { return Err("the sample rate changes".into()); }
-        for p in pr.iter_mut() { p.push(&x, ch); }
+        for p in pr.iter_mut() { p.push_mono(&mono); }
         crate::cpushare::pace();
         let s = pr[0].out.seconds();
         if s >= max_s { break; }
@@ -504,6 +527,24 @@ mod tests {
         assert!(m.distance < 0.05 && (m.at_s - 20.0 / 0.9).abs() < 0.1 && m.bass_db.abs() < 1.0 && m.treble_db.abs() < 1.0, "{m:?}");
         assert!(at(0.9 * 1.00125).distance < 0.15, "half a step of the search beside it");
         assert!(at(1.0).distance > 0.25 && at(0.95).distance > 0.25);
+    }
+
+    #[test]
+    fn both_ways_to_one_channel_give_the_same_bits() {
+        use symphonia::core::audio::{AsAudioBufferRef, AudioBuffer, Channels, Signal, SignalSpec};
+        let mut seed = 7u32;
+        let mut noise = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed as i32) as f32 / 1.5e9 };
+        for (ch, used) in [(Channels::FRONT_LEFT, 1), (Channels::FRONT_LEFT | Channels::FRONT_RIGHT, 2), (Channels::FRONT_LEFT | Channels::FRONT_RIGHT | Channels::FRONT_CENTRE, 2)] {
+            let mut b = AudioBuffer::<f32>::new(1152, SignalSpec::new(44_100, ch));
+            b.render_reserved(Some(1111));
+            for c in 0..ch.count() { for v in b.chan_mut(c) { *v = noise(); } }
+            let (mut sbuf, mut a, mut z) = (None, Vec::new(), Vec::new());
+            mono_of(b.as_audio_buffer_ref(), &mut sbuf, &mut a);
+            mix(interleaved(b.as_audio_buffer_ref(), &mut sbuf), ch.count(), &mut z);
+            // as it was before there were two ways
+            let old: Vec<f32> = interleaved(b.as_audio_buffer_ref(), &mut sbuf).chunks_exact(ch.count()).map(|f| f[..used].iter().sum::<f32>() / used as f32).collect();
+            assert!(a.len() == 1111 && a == z && a == old, "{} channels", ch.count());
+        }
     }
 
     #[test]
