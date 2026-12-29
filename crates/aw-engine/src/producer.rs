@@ -23,7 +23,7 @@
 use crate::say;
 use crate::cpushare;
 use crate::framemode;
-use crate::lightenc::LightEnc;
+use crate::lightenc::{self, LightEnc};
 use crate::songs;
 use crate::sources::Part;
 use crate::vlog;
@@ -101,8 +101,7 @@ pub fn cfg() -> &'static Config {
         // refill when ~160 ms have drained. In the light mode ~480: every time the CPU caches have to be filled again first
         burst: if cpushare::light() && !cpushare::small() { (480 / fm.frame_ms as usize).min(ta / 2) } else { (160 / fm.frame_ms as usize).min(ta / 3) },
         adaptive: env_i("AW_ADAPTIVE", 1) != 0,
-        // below that libopus has better ways to save
-        own: cpushare::light() && fm.frame_ms == 20 && bitrate.min(hurried) >= 96_000 && std::env::var_os("AW_COMPLEXITY").is_none(),
+        own: cpushare::light() && fm.frame_ms == 20 && [bitrate, hurried].iter().all(|b| lightenc::RATES.contains(b)) && std::env::var_os("AW_COMPLEXITY").is_none(),
       }
     })
 }

@@ -32,8 +32,11 @@ const VALUES: usize = 800;
 const FILLED: usize = BANDS - 1;
 /// bits are counted in eighths: shift by this
 const EIGHTH: i32 = 3;
-/// bytes in a packet; the format allows no more
-const MOST: usize = 1275;
+/// Bit/s this encoder is made for. Below, libopus has better ways to save. Above 332 kbit/s the listener reads the bits of
+/// the bands differently than they were written here, and hears noise.
+pub const RATES: std::ops::RangeInclusive<i64> = 96_000..=320_000;
+/// bytes in a packet
+const MOST: usize = *RATES.end() as usize / 400;
 
 // ---------------------------------------------------------------- tables of the format (RFC 6716 section 4.3)
 const LOG_N: [i32; BANDS] = [0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 21, 21, 24, 29, 34, 36];
@@ -338,8 +341,9 @@ pub struct LightEnc {
 struct Band<'a, 'b> { ec: &'a mut Coder<'b>, leans: &'static [i16; 129 * 129], i: usize, left: i32, mag: &'a mut [f32; 184], twice: &'a mut [f32; 184], pulses: &'a mut [i32; 184] }
 
 impl LightEnc {
-    /// None on a processor that cannot do it: libopus is as fast there
+    /// None on a processor that cannot do it (libopus is as fast there), and for more bits than `RATES`
     pub fn new(bitrate: i32) -> Option<Self> {
+        if bitrate as i64 > *RATES.end() { return None; }
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("lzcnt") {
             let z = Complex::new(0.0, 0.0);
@@ -1110,7 +1114,8 @@ mod tests {
             ("no numbers", song.iter().enumerate().map(|(i, v)| match i { 20_000 => f32::NAN, 40_001 => f32::INFINITY, _ => *v }).collect()),
             ("song", song),
         ];
-        for rate in [48_000, 96_000, 128_000, 144_000, 192_000, 320_000, 510_000] {
+        for rate in [330_000, 384_000, 510_000] { assert!(LightEnc::new(rate).is_none(), "{rate}"); }
+        for rate in [48_000, 96_000, 128_000, 144_000, 192_000, 256_000, 320_000] {
             for (what, pcm) in &kinds {
                 let Some(mut e) = LightEnc::new(rate) else { return };
                 let (mut ear, mut out) = (Ear::new(), [0u8; 1500]);
