@@ -71,16 +71,23 @@ const AUDIUS_HOST: &str = "api.audius.co";
 
 /// which part of the file is the track: how much to leave out, how long it is when more follows, and how fast to play it
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Part { pub skip_ms: u64, pub len_ms: Option<u64>, pub speed: f64 }
+pub struct Part {
+    pub skip_ms: u64,
+    pub len_ms: Option<u64>,
+    pub speed: f64,
+    /// how long the whole file is, when its playlist says so. What the player was told can be wrong: of a song that needs a
+    /// subscription there are only 30 s.
+    pub file_ms: Option<u64>,
+}
 
-impl Default for Part { fn default() -> Self { Self { skip_ms: 0, len_ms: None, speed: 1.0 } } }
+impl Default for Part { fn default() -> Self { Self { skip_ms: 0, len_ms: None, speed: 1.0, file_ms: None } } }
 
 /// the address without its mark, and what the mark says
 pub fn split_part(u: &str) -> (&str, Part) {
     let read = |v: &str| -> Option<Part> {
         let (v, speed) = match v.split_once('*') { Some((v, s)) => (v, s.parse().ok().filter(|s| (0.5..=2.0).contains(s))?), None => (v, 1.0) };
         let (skip, len) = v.split_once('+').map_or((v, None), |(s, l)| (s, Some(l)));
-        Some(Part { skip_ms: skip.parse().ok()?, len_ms: match len { Some(l) => Some(l.parse().ok()?), None => None }, speed })
+        Some(Part { skip_ms: skip.parse().ok()?, len_ms: match len { Some(l) => Some(l.parse().ok()?), None => None }, speed, file_ms: None })
     };
     u.rsplit_once(SKIP_MARK).and_then(|(base, v)| Some((base, read(v)?))).unwrap_or((u, Part::default()))
 }
@@ -154,16 +161,18 @@ pub fn open_found(u: &str, real: &str) -> Result<Opened, String> { open_resolved
 
 fn open_resolved(u: &str) -> Result<Opened, String> {
     let (u, part) = split_part(u);
-    open_plain(u).map(|(src, ext)| (src, ext, part))
+    open_plain(u).map(|(src, ext, file_ms)| (src, ext, Part { file_ms, ..part }))
 }
 
-fn open_plain(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
+/// the bytes, their format and, if known, how long they play
+type Plain = (Box<dyn MediaSource>, Option<String>, Option<u64>);
+
+fn open_plain(u: &str) -> Result<Plain, String> {
     if let Some(base) = u.strip_suffix(LIVE_MARK) {
-        return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base)));
+        return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base), None));
     }
-    // Audius answers in 1 to 2 s or, now and then, not at all: ask again soon (the reader resumes where it stopped)
-    let audius = soundcloud::host_of(u).is_some_and(|h| h == AUDIUS_HOST);
-    let agent = soundcloud::agent_waiting(if audius { 6 } else { 20 });
+    // a server answers in 1 to 2 s or, now and then, not at all: ask again soon (the reader resumes where it stopped)
+    let agent = soundcloud::patient(0);
     if soundcloud::is_soundcloud(u) {
         // the address may be known from a moment ago (the upload was compared with the song, now it is played)
         if let Some(s) = soundcloud::recent_stream(u) {
@@ -171,7 +180,7 @@ fn open_plain(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), String>
         }
         open_stream(agent.clone(), soundcloud::stream_for_permalink(&agent, u)?)
     } else {
-        Ok((Box::new(http::HttpSource::open(agent, u)?), ext_of_url(u)))
+        Ok((Box::new(http::HttpSource::open(agent, u)?), ext_of_url(u), None))
     }
 }
 
@@ -180,11 +189,15 @@ pub fn open_mp3_at(u: &str, pos: u64, size: u64) -> Result<Box<dyn MediaSource>,
     Ok(Box::new(http::HttpSource::open_at(soundcloud::agent_waiting(6), u, pos, size)?))
 }
 
-fn open_stream(agent: ureq::Agent, s: Stream) -> Result<(Box<dyn MediaSource>, Option<String>), String> {
+fn open_stream(agent: ureq::Agent, s: Stream) -> Result<Plain, String> {
     Ok(match s {
-        Stream::Progressive(url) => (Box::new(http::HttpSource::open(agent, &url)?), Some("mp3".into())),
+        Stream::Progressive(url) => (Box::new(http::HttpSource::open(agent, &url)?), Some("mp3".into()), None),
         // ext is "mp3" for MP3-over-HLS and "aac" for AAC-over-HLS (hls.rs turns the fMP4 fragments into ADTS)
-        Stream::Hls { url, ext } => (Box::new(ReadOnlySource::new(hls::HlsReader::open(agent, &url)?)), Some(ext.into())),
+        Stream::Hls { url, ext } => {
+            let hls = hls::HlsReader::open(agent, &url)?;
+            let len_ms = hls.len_ms;
+            (Box::new(ReadOnlySource::new(hls)), Some(ext.into()), len_ms)
+        }
     })
 }
 
@@ -198,7 +211,7 @@ mod tests {
         assert_eq!(split_part("https://a.b/c?d=e#aw-skip=41000"), ("https://a.b/c?d=e", Part { skip_ms: 41_000, ..Part::default() }));
         assert_eq!(split_part("https://a.b/c#aw-skip=0+247000"), ("https://a.b/c", Part { len_ms: Some(247_000), ..Part::default() }));
         assert_eq!(split_part("https://a.b/c#aw-skip=0*1.1107"), ("https://a.b/c", Part { speed: 1.1107, ..Part::default() }));
-        assert_eq!(split_part("https://a.b/c#aw-skip=5+70*0.9"), ("https://a.b/c", Part { skip_ms: 5, len_ms: Some(70), speed: 0.9 }));
+        assert_eq!(split_part("https://a.b/c#aw-skip=5+70*0.9"), ("https://a.b/c", Part { skip_ms: 5, len_ms: Some(70), speed: 0.9, file_ms: None }));
         for u in ["https://a.b/c", "https://a.b/c#aw-skip=", "https://a.b/c#aw-skip=-5", "https://a.b/c#aw-skip=5+", "https://a.b/c#aw-skip=5*", "https://a.b/c#aw-skip=5*0", "https://a.b/c#aw-skip=5*NaN", "https://a.b/c#aw-live"] { assert_eq!(split_part(u), (u, Part::default())); }
     }
 

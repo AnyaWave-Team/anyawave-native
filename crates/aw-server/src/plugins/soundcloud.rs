@@ -5,13 +5,7 @@ use serde_json::{json, Value};
 
 pub struct SoundCloud;
 
-fn sc_track(t: &sc::ScTrack) -> Value {
-    let title = if t.preview_only { format!("{} (30 s preview)", t.title) } else { t.title.clone() };
-    let info = json!({"identifier": t.id.to_string(), "isSeekable": true, "author": t.author, "length": t.duration_ms,
-        "isStream": false, "position": 0, "title": title,
-        "uri": t.permalink, "artworkUrl": t.artwork, "isrc": null, "sourceName": "soundcloud"});
-    crate::make_track(info, json!({}))
-}
+pub(super) fn sc_track(t: &sc::ScTrack) -> Value { crate::make_track(crate::sc_info(t), json!({})) }
 
 impl Plugin for SoundCloud {
     fn name(&self) -> &'static str { "soundcloud" }

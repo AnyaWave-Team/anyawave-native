@@ -406,9 +406,10 @@ fn make_track(info: Value, user_data: Value) -> Value {
     json!({"encoded": codec::encode(&info), "info": shown, "pluginInfo": plugin_info, "userData": user_data})
 }
 
+/// a SoundCloud track as clients see it
 fn sc_info(t: &aw_engine::sources::soundcloud::ScTrack) -> Value {
     let title = if t.preview_only { format!("{} (30 s preview)", t.title) } else { t.title.clone() };
-    json!({"identifier": t.id.to_string(), "isSeekable": true, "author": t.author, "length": t.duration_ms,
+    json!({"identifier": t.id.to_string(), "isSeekable": true, "author": t.author, "length": t.plays_ms,
            "isStream": false, "position": 0, "title": title,
            "uri": t.permalink, "artworkUrl": t.artwork, "isrc": null, "sourceName": "soundcloud"})
 }

@@ -3,7 +3,8 @@
 //!
 //! Robustness: a background thread reads the body ahead of the decoder (256 KB to 1 MB), so a short network hiccup
 //! no longer drains the audio buffer (= stutter). If the connection breaks or the server cuts the body short, the
-//! thread reconnects with `Range: bytes=<position>-` (up to 4 tries with a growing pause) and carries on.
+//! thread reconnects with `Range: bytes=<position>-` (up to 4 tries with a growing pause) and carries on. The same when
+//! nothing comes any more for 5 s: that is less than what is kept in front of the decoder, so nobody hears it.
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -146,7 +147,7 @@ impl Ahead {
 }
 
 /// Start the download thread at byte `pos`. `first` = an already open response body for that position.
-fn spawn_ahead(agent: ureq::Agent, url: String, len: Option<u64>, seekable: bool, mut pos: u64, first: Option<Body>) -> io::Result<Ahead> {
+fn spawn_ahead(url: String, len: Option<u64>, seekable: bool, mut pos: u64, first: Option<Body>) -> io::Result<Ahead> {
     let (tx, ahead) = ahead_ring(ahead_size(len, pos));
     std::thread::Builder::new().name("aw-http".into()).stack_size(512 * 1024).spawn(move || {
         let mut rd: Option<Body> = first;
@@ -156,7 +157,7 @@ fn spawn_ahead(agent: ureq::Agent, url: String, len: Option<u64>, seekable: bool
             if tx.stopped() { return; }
             if len.map(|l| pos >= l).unwrap_or(false) { return; }      // every byte delivered
             if rd.is_none() {
-                match fetch(&agent, &url, pos) {
+                match fetch(&soundcloud::patient(fails.saturating_sub(1)), &url, pos) {
                     Ok(r) => rd = Some(r),
                     Err(e) => {
                         if !wait_retry(&mut fails, &tx) { tx.fail(e); return; }
@@ -196,6 +197,7 @@ fn spawn_ahead(agent: ureq::Agent, url: String, len: Option<u64>, seekable: bool
 /// first request, with up to 2 retries for network errors, HTTP 429 and 5xx
 fn first_request(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Response, String> {
     let mut fails = 0usize;
+    let mut agent = agent.clone();
     loop {
         match agent.get(url).set("Range", &format!("bytes={pos}-")).call() {
             Ok(r) => return Ok(r),
@@ -207,6 +209,7 @@ fn first_request(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Respo
                 if !retry || fails >= 2 { return Err(format!("http: {e}")); }
                 std::thread::sleep(Duration::from_millis(WAITS_MS[fails]));
                 fails += 1;
+                agent = soundcloud::patient(fails);
             }
         }
     }
@@ -253,7 +256,6 @@ fn open_soonest(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Respon
 }
 
 pub struct HttpSource {
-    agent: ureq::Agent,
     url: String,
     len: Option<u64>,
     seekable: bool,
@@ -283,9 +285,9 @@ impl HttpSource {
         learn_way(url, &resp);
         let total = total_of(&resp).filter(|_| resp.status() == 206).ok_or("http: range not honoured")?;
         if total.abs_diff(size) > size / 50 || pos >= total { return Err(format!("http: {total} bytes instead of {size}")); }
-        let ahead = spawn_ahead(agent.clone(), url.to_string(), Some(total), true, pos, Some(resp.into_reader()))
+        let ahead = spawn_ahead(url.to_string(), Some(total), true, pos, Some(resp.into_reader()))
             .map_err(|e| format!("http: cannot start the download thread: {e}"))?;
-        Ok(Self { agent, url: url.to_string(), len: Some(total), seekable: true, pos, skip: pos, ahead: Some(ahead) })
+        Ok(Self { url: url.to_string(), len: Some(total), seekable: true, pos, skip: pos, ahead: Some(ahead) })
     }
 
     pub fn open(agent: ureq::Agent, url: &str) -> Result<Self, String> {
@@ -302,9 +304,9 @@ impl HttpSource {
         body.by_ref().take(10).read_to_end(&mut head).map_err(|e| format!("http: {e}"))?;
         let skip = if empty_id3(&head) { head.len() as u64 } else { 0 };
         let body: Body = if skip > 0 { body } else { Box::new(io::Cursor::new(head).chain(body)) };
-        let ahead = spawn_ahead(agent.clone(), url.to_string(), len, seekable, skip, Some(body))
+        let ahead = spawn_ahead(url.to_string(), len, seekable, skip, Some(body))
             .map_err(|e| format!("http: cannot start the download thread: {e}"))?;
-        Ok(Self { agent, url: url.to_string(), len, seekable, pos: skip, skip, ahead: Some(ahead) })
+        Ok(Self { url: url.to_string(), len, seekable, pos: skip, skip, ahead: Some(ahead) })
     }
 }
 
@@ -313,7 +315,7 @@ impl Read for HttpSource {
         if self.ahead.is_none() {
             if !self.seekable && self.pos > self.skip { return Ok(0); }
             if let Some(l) = self.len { if self.pos >= l { return Ok(0); } }
-            self.ahead = Some(spawn_ahead(self.agent.clone(), self.url.clone(), self.len, self.seekable, self.pos, None)?);
+            self.ahead = Some(spawn_ahead(self.url.clone(), self.len, self.seekable, self.pos, None)?);
         }
         if self.pos >= max_bytes() { return Err(io::Error::other("source is larger than AW_MAX_SOURCE_MB")); }
         let n = match self.ahead.as_mut() { Some(a) => a.read(buf)?, None => 0 };
@@ -348,11 +350,13 @@ impl MediaSource for HttpSource {
 const LIVE_UA: &str = "AnyaWave/1.0";
 const LIVE_WAITS_MS: [u64; 6] = [300, 800, 1500, 3000, 6000, 10000];
 const MAX_ICY_REDIRECTS: usize = 3;
+/// a station sends all the time: without a byte for so long the connection is dead
+const LIVE_SILENT: Duration = Duration::from_secs(8);
 
 fn live_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
+        .timeout_read(LIVE_SILENT)
         .user_agent(LIVE_UA)
         .redirects(5)
         .resolver(super::net::resolve)
@@ -394,7 +398,7 @@ fn open_icy(url: &str) -> Result<Body, String> {
         let addr = super::net::resolve(&format!("{host}:{port}")).map_err(|e| format!("icy: cannot resolve {host} ({e})"))?
             .into_iter().next().ok_or_else(|| format!("icy: no address for {host}"))?;
         let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("icy: connect failed ({e})"))?;
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(20)));
+        let _ = sock.set_read_timeout(Some(LIVE_SILENT));
         let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
         let req = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: {LIVE_UA}\r\nAccept: */*\r\nIcy-MetaData: 0\r\nConnection: close\r\n\r\n");
         sock.write_all(req.as_bytes()).map_err(|e| format!("icy: request failed ({e})"))?;
@@ -634,6 +638,69 @@ mod live_tests {
         let ((usual, _), (short, _)) = (answering(b"usual usual", "404 Not Found", 0), answering(b"short short", "404 Not Found", 0));
         shortcut::hint(&usual, &short);
         assert!(HttpSource::open(soundcloud::agent(), &usual).err().unwrap().contains("404"));
+    }
+
+    /// answers with the file from where it is asked for. `n`: the how many-th request is sent only that much of it, then nothing
+    /// more, and the connection stays open
+    fn stalling(file: Vec<u8>, stall: impl Fn(usize) -> Option<usize> + Send + 'static) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x.mp3", l.local_addr().unwrap().port());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            while let Ok((mut s, _)) = l.accept() {
+                let n = count.fetch_add(1, Relaxed);
+                let mut b = [0u8; 4096];
+                let k = s.read(&mut b).unwrap_or(0);
+                let req = String::from_utf8_lossy(&b[..k]).to_ascii_lowercase();
+                let from = req.split("bytes=").nth(1).and_then(|r| r.split('-').next()?.parse::<usize>().ok()).unwrap_or(0);
+                let whole = [format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len() - 1, file.len(), file.len() - from).as_bytes(), &file[from..]].concat();
+                match stall(n) {
+                    Some(some) => { let _ = s.write_all(&whole[..some.min(whole.len())]); open.push(s); }
+                    None => { let _ = s.write_all(&whole); }
+                }
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn a_connection_that_falls_silent_is_replaced_soon() {
+        let file: Vec<u8> = (0..60_000u32).map(|i| (i / 11) as u8).collect();
+        // in the middle of the file
+        let (url, asked) = stalling(file.clone(), |n| (n == 0).then_some(30_000));
+        let t = std::time::Instant::now();
+        let mut got = Vec::new();
+        HttpSource::open(soundcloud::patient(0), &url).unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == file && asked.load(Relaxed) == 2);
+        assert!((4_500..9_000).contains(&t.elapsed().as_millis()), "it was 20 s: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_is_asked_again_soon() {
+        let file = vec![5u8; 20_000];
+        let (url, asked) = stalling(file.clone(), |n| (n == 0).then_some(0));
+        let t = std::time::Instant::now();
+        let mut got = Vec::new();
+        HttpSource::open(soundcloud::patient(0), &url).unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == file && asked.load(Relaxed) == 2 && t.elapsed().as_secs() < 9, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_search_that_hangs_is_asked_a_second_time_beside_it() {
+        let (url, asked) = stalling(b"{\"a\":1}".to_vec(), |n| (n == 0).then_some(0));
+        let t = std::time::Instant::now();
+        assert_eq!(soundcloud::ask(&soundcloud::agent(), &url).unwrap().unwrap(), "{\"a\":1}");
+        assert!((1_400..3_500).contains(&t.elapsed().as_millis()) && asked.load(Relaxed) == 2, "{:?}", t.elapsed());
+        // an answer in time: one request
+        let (url, asked) = stalling(b"ok".to_vec(), |_| None);
+        assert_eq!(soundcloud::ask(&soundcloud::agent(), &url).unwrap().unwrap(), "ok");
+        assert_eq!(asked.load(Relaxed), 1);
+        // a clear no is an answer too
+        let (url, asked) = answering(b"no", "404 Not Found", 0);
+        assert!(matches!(soundcloud::ask(&soundcloud::agent(), &url), Err(ureq::Error::Status(404, _))));
+        assert_eq!(asked.load(Relaxed), 1);
     }
 
     #[test]

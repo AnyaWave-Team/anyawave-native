@@ -32,6 +32,11 @@ pub fn agent_waiting(read_s: u64) -> ureq::Agent {
     agent
 }
 
+/// For audio: how long a silent server is waited for, by how often that was in vain. A server that sends a song never
+/// pauses for seconds, but a connection can die without a word: with 20 s the room was silent for as long.
+const PATIENCE_S: [u64; 3] = [5, 10, 20];
+pub(super) fn patient(tries: usize) -> ureq::Agent { agent_waiting(PATIENCE_S[tries.min(PATIENCE_S.len() - 1)]) }
+
 /// An agent of its own, for requests that must not meet a connection the server has just closed: ureq repeats a GET
 /// then, but not a POST.
 pub fn new_agent(read_s: u64) -> ureq::Agent {
@@ -101,7 +106,41 @@ pub fn body_text(r: ureq::Response) -> Result<String, String> {
 }
 
 fn get_text(a: &ureq::Agent, url: &str) -> Result<String, String> {
-    a.get(url).call().map_err(|e| format!("GET {url}: {e}")).and_then(body_text)
+    match ask(a, url) {
+        Ok(text) => text,
+        Err(e) => Err(format!("GET {url}: {e}")),
+    }
+}
+
+/// SoundCloud answers within half a second. When it has not after this time, the same is asked again beside it.
+const ASK_AGAIN: Duration = Duration::from_millis(1500);
+
+/// The text of an answer. Now and then one never comes, or only after many seconds, while the next request is answered at
+/// once: the first good answer of two is taken.
+#[allow(clippy::result_large_err)]   // the error of ureq is that large
+pub(super) fn ask(a: &ureq::Agent, url: &str) -> Result<Result<String, String>, ureq::Error> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (tx, rx) = channel();
+    let send = |agent: ureq::Agent| {
+        let (url, tx) = (url.to_string(), tx.clone());
+        std::thread::Builder::new().name("aw-ask".into()).stack_size(512 * 1024).spawn(move || { let _ = tx.send(agent.get(&url).call().map(body_text)); }).is_ok()
+    };
+    // no thread to be had: without a second try
+    if !send(a.clone()) { return a.get(url).call().map(body_text); }
+    let good = |r: &Result<Result<String, String>, ureq::Error>| matches!(r, Ok(Ok(_)) | Err(ureq::Error::Status(..)));
+    let first = rx.recv_timeout(ASK_AGAIN);
+    // it answered, or the connection broke: that is worth a second try too
+    if let Ok(r) = first { if good(&r) { return r; } }
+    else if matches!(first, Err(RecvTimeoutError::Timeout)) { tracing::debug!("soundcloud: no answer from {} after {} ms, asking again", endpoint_label(url), ASK_AGAIN.as_millis()); }
+    // on a connection of its own
+    let again = send(patient(0));
+    drop(tx);
+    let mut last = None;
+    while let Ok(r) = rx.recv() {
+        if good(&r) { return r; }
+        last = Some(r);
+    }
+    match last { Some(r) if again => r, _ => a.get(url).call().map(body_text) }
 }
 
 /// finds `client_id` followed by a quote/colon/equals and an alphanumeric token (tolerates `client_id:"x"`, `client_id: "x"`, `client_id="x"`)
@@ -197,10 +236,8 @@ fn api_with(a: &ureq::Agent, base: &str, parse: impl Fn(&str) -> Result<Value, S
     for attempt in 0..2 {
         let cid = client_id(a, attempt == 1)?;
         let sep = if base.contains('?') { '&' } else { '?' };
-        match a.get(&format!("{base}{sep}client_id={cid}")).call() {
-            Ok(r) => {
-                return parse(&body_text(r)?);
-            }
+        match ask(a, &format!("{base}{sep}client_id={cid}")) {
+            Ok(text) => return parse(&text?),
             Err(ureq::Error::Status(c, _)) if (c == 401 || c == 403) && attempt == 0 => continue,
             Err(ureq::Error::Status(404, _)) => return Err(format!("soundcloud: not found (404 from {label})")),
             Err(ureq::Error::Status(c, _)) => return Err(format!("soundcloud: HTTP {c} from {label}")),
@@ -215,7 +252,10 @@ pub struct ScTrack {
     pub id: u64,
     pub title: String,
     pub author: String,
+    /// of the whole song, also when there is only a preview of it: that tells which song it is
     pub duration_ms: u64,
+    /// what can be heard: 30 s of a preview
+    pub plays_ms: u64,
     pub permalink: String,
     pub artwork: Option<String>,
     pub preview_only: bool,
@@ -252,18 +292,25 @@ fn door(permalink: &str) -> Option<Door> {
     DOORS.lock().ok()?.as_ref()?.get(permalink).filter(|(_, at)| at.elapsed() < DOOR_KEEP).map(|(d, _)| d.clone())
 }
 
+/// what SoundCloud lets everybody hear of a song that needs a subscription
+const PREVIEW_MS: u64 = 30_000;
+
 fn parse_track(v: &Value) -> Option<ScTrack> {
     let id = v["id"].as_u64()?;
     let title = v["title"].as_str()?.to_string();
     if v["policy"] == "BLOCK" { return None; }
+    let preview_only = v["policy"] == "SNIP";
+    let (whole, plays) = (v["full_duration"].as_u64().filter(|d| *d > 0), v["duration"].as_u64().filter(|d| *d > 0));
+    let duration_ms = whole.or(plays).unwrap_or(0);
     Some(ScTrack {
         id,
         title,
         author: v["user"]["username"].as_str().unwrap_or("Unknown").to_string(),
-        duration_ms: v["full_duration"].as_u64().or_else(|| v["duration"].as_u64()).unwrap_or(0),
+        duration_ms,
+        plays_ms: if preview_only { plays.filter(|d| *d < duration_ms).unwrap_or(PREVIEW_MS) } else { duration_ms },
         permalink: v["permalink_url"].as_str()?.to_string(),
         artwork: v["artwork_url"].as_str().map(|s| s.replace("-large.", "-t500x500.")),
-        preview_only: v["policy"] == "SNIP",
+        preview_only,
         low: is_low(v),
         door: door_of(v),
     })
@@ -471,6 +518,15 @@ mod tests {
         json!({"preset": preset, "format": {"protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\""}, "url": "https://example.invalid/x"})
     }
     fn track(parts: Vec<Value>) -> Value { json!({"media": {"transcodings": parts}}) }
+
+    #[test]
+    fn a_preview_is_as_long_as_what_is_heard_of_it() {
+        let t = |policy: &str, duration: u64| parse_track(&json!({"id": 1, "title": "Song", "policy": policy, "duration": duration, "full_duration": 266_800, "permalink_url": "https://soundcloud.com/a/b"})).unwrap();
+        let p = t("SNIP", 30_000);
+        assert_eq!((p.preview_only, p.plays_ms, p.duration_ms), (true, 30_000, 266_800));
+        assert_eq!(t("SNIP", 266_800).plays_ms, 30_000, "the whole song is not what is heard");
+        assert_eq!((t("ALLOW", 266_800).plays_ms, t("ALLOW", 266_800).preview_only), (266_800, false));
+    }
 
     #[test]
     fn mpegurl_is_not_an_mp3_stream() {

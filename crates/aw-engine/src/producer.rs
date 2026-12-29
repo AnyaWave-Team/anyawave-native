@@ -126,7 +126,8 @@ const OPUS_SIGNAL_MUSIC: i32 = 3002;
 // crossfade timing (ms)
 const PREFETCH_LEAD_MS: u64 = 15_000;   // open + analyse the next track this long before the fade window
 const WARM_MS: u64 = 2_000;             // warm the Opus decoder / measure level this long before the fade
-const LEAD_SCAN_MS: usize = 4_500;      // decode this much of the next track up front
+const LEAD_SCAN_MS: usize = 4_500;      // decode this much of the next track up front, at most
+const LEVEL_MS: usize = 2_000;          // its level is that of its first sound, for so long
 const MAX_TRIM_MS: usize = 3_000;       // never trim more than this of leading silence
 const SILENCE_WINDOW_MS: u64 = 15_000;  // trailing-silence trigger only inside the last N ms of a known-length track
 const SILENCE_CUT_MS: u64 = 400;        // this much continuous silence at the end => start the next track now
@@ -881,7 +882,7 @@ impl Track {
     fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, (String, bool)> {
         let t_open = Instant::now();
         let label = Track::shown(input);
-        let (src, hint, Part { skip_ms, len_ms: end_ms, speed }) = open(input).map_err(|e| (e, false))?;
+        let (src, hint, Part { skip_ms, len_ms: end_ms, speed, file_ms }) = open(input).map_err(|e| (e, false))?;
         let head = Arc::new(Mutex::new(Head::new()));
         let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone(), label: label.clone(), slow: vlog::Throttle::new() });
         let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -917,6 +918,8 @@ impl Track {
             (Some(n), Some(sr)) if n > 0 && sr > 0 => Some(((n * 1000 / sr as u64).saturating_sub(skip_ms) as f64 / speed) as u64),
             _ => None,
         };
+        // its playlist knows better than whoever queued the song
+        let len_ms = len_ms.or_else(|| file_ms.map(|ms| (ms.saturating_sub(skip_ms) as f64 / speed) as u64));
         // a part cannot be longer than the file
         let len_ms = match (len_ms, end_ms) { (Some(l), Some(e)) => Some(l.min(e)), (None, Some(e)) => Some(e), (l, None) => l.or(len_hint) };
         let mut t = Track {
@@ -1106,7 +1109,9 @@ impl Track {
         let want = LEAD_SCAN_MS * 48;
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut pre = Vec::new();
-        while pre.len() / 2 < want && !self.eof {
+        // somebody may be waiting for it (a skip): no more than what is looked at below
+        let enough = |pre: &[f32]| pre.len() / 2 >= LEVEL_MS * 48 && pre.len() / 2 >= leading_silence_frames(pre, crossfade::SILENCE_DB, MAX_TRIM_MS * 48) + LEVEL_MS * 48;
+        while pre.len() / 2 < want && !enough(&pre) && !self.eof {
             if std::time::Instant::now() > until { return Err("next track is loading too slowly".into()); }
             match self.next(Mode::Decode)? {
                 Item::Pcm(v) => pre.extend_from_slice(&v),
@@ -1123,7 +1128,7 @@ impl Track {
             self.pre.drain(..skip * 2);
             apply_fade_in(&mut self.pre, 96);   // 2 ms, hides the cut
         }
-        let n = self.pre.len().min(2 * 48_000 * 2);
+        let n = self.pre.len().min(LEVEL_MS * 48 * 2);
         self.rms_in_db = rms_db(&self.pre[..n]);
         Ok(())
     }
@@ -1292,6 +1297,7 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
     let (mut o_eof, mut i_eof) = (false, false);
     let mut done = 0usize;
     let mut switched = false;
+    let mut ceiling = crossfade::Ceiling::default();
     let take = |q: &mut VecDeque<f32>, buf: &mut [f32]| { for s in buf.iter_mut() { *s = q.pop_front().unwrap_or(0.0); } };
 
     while done < total {
@@ -1304,13 +1310,13 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
         take(&mut qo, &mut bo[..n * 2]);
         take(&mut qi, &mut bi[..n * 2]);
         mix_block(&bo[..n * 2], &bi[..n * 2], &mut bm[..n * 2], done, total, pl.in_gain);
-        if !pipe.feed(&bm[..n * 2]) { return Ok(FadeEnd::Stopped); }
+        if !pipe.feed(&ceiling.pass(&bm[..n * 2])) { return Ok(FadeEnd::Stopped); }
         done += n;
 
         // halfway: from here on the listener hears mostly the new track -> switch position / events
         if !switched && done * 2 >= total {
             switched = true;
-            let ahead_ms = (qi.len() / 2) as u64 * 1000 / 48_000;
+            let ahead_ms = (qi.len() / 2 + ceiling.held_frames()) as u64 * 1000 / 48_000;
             ctl.position_ms.store(inc.pos_ms().saturating_sub(ahead_ms), Relaxed);
             ctl.cur_len_ms.store(inc.len_ms.unwrap_or(0), Relaxed);
             pipe.pos_frac = 0.0;
@@ -1321,6 +1327,7 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
         // the incoming track is shorter than the fade: nothing left to fade into
         if i_eof && qi.is_empty() { tracing::debug!("crossfade: the new track ended before the fade did ({done}/{total} frames)"); break; }
     }
+    if !pipe.feed(&ceiling.end()) { return Ok(FadeEnd::Stopped); }
     if !qi.is_empty() {
         let rest: Vec<f32> = qi.drain(..).collect();
         if !pipe.feed(&rest) { return Ok(FadeEnd::Stopped); }
@@ -1538,9 +1545,21 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                 tracing::debug!("end of {} at {} ms ({} frames decoded), next queued={}, next ready={}", cur.label, cur.pos_ms(), cur.frames, cached_next.is_some(), ready.is_some());
                 let loaded = loop {
                     let Some(nt) = cached_next.clone() else { break 'play };
-                    let loaded = match ready.take() {
-                        Some(t) => Ok(t),
-                        None => Track::open_shared(&nt.input, nt.start_ms, nt.len_ms, pipe.volume()).and_then(|mut t| {
+                    let loaded = match (ready.take(), pref.take()) {
+                        (Some(t), _) => Ok(t),
+                        // it is being loaded already: that is done sooner than to begin again
+                        (None, Some(rx)) => {
+                            let current = || !ctl.stop.load(Relaxed) && ctl.next_id.load(SeqCst) == cached_id;
+                            loop {
+                                match rx.recv_timeout(Duration::from_millis(50)) {
+                                    Ok(r) => break r,
+                                    Err(mpsc::RecvTimeoutError::Timeout) if current() => {}
+                                    Err(mpsc::RecvTimeoutError::Timeout) => break Err("not wanted any more".into()),
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break Err("next-track loader stopped".into()),
+                                }
+                            }
+                        }
+                        (None, None) => Track::open_shared(&nt.input, nt.start_ms, nt.len_ms, pipe.volume()).and_then(|mut t| {
                             if analyse && nt.start_ms == 0 { t.prepare_lead()?; }
                             Ok(t)
                         }),
@@ -1651,6 +1670,49 @@ mod skip_tests {
         assert_eq!(second_heard(&mut t), 6);
         let mut t = Track::open(&Input::Url(url), 0, None).unwrap();
         assert_eq!((second_heard(&mut t), t.len_ms), (0, Some(12_000)));
+    }
+
+    /// the same file, but every answer takes `wait`; and how often it was asked for
+    fn slowly(url: &str, wait: Duration) -> (String, Arc<AtomicU32>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, to, asked) = (l.local_addr().unwrap().port(), url["http://".len()..].split('/').next().unwrap().to_string(), Arc::new(AtomicU32::new(0)));
+        let count = asked.clone();
+        std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {
+            count.fetch_add(1, SeqCst);
+            let to = to.clone();
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                let k = s.read(&mut b).unwrap_or(0);
+                std::thread::sleep(wait);
+                let mut from = std::net::TcpStream::connect(to).unwrap();
+                from.write_all(&b[..k]).unwrap();
+                let _ = std::io::copy(&mut from, &mut s);
+            });
+        });
+        (format!("http://127.0.0.1:{port}/x.wav"), asked)
+    }
+
+    /// A short song ends while the next one is still being loaded: that load is waited for, it is not begun again.
+    #[test]
+    fn a_song_that_is_being_loaded_is_not_loaded_a_second_time() {
+        let (next, asked) = slowly(&serve(6), Duration::from_millis(2_500));
+        let (ctl, seen) = (Control::new(), Arc::new(Mutex::new(Vec::new())));
+        let s = seen.clone();
+        ctl.set_on_handoff(Some(Arc::new(move |h| s.lock().unwrap().push(format!("{h:?}")))));
+        ctl.set_crossfade(0, true);
+        ctl.set_next(Some(NextTrack { input: Input::Url(next), start_ms: 0, len_ms: Some(6_000) }));
+        let (tx, mut rx) = packet_ring();
+        let t = Instant::now();
+        spawn(Input::Url(serve(2)), Arc::new(Mutex::new(crate::dsp::FilterChain::new(48_000))), tx, ctl.clone(), 0);
+        // one room listens
+        while ctl.track_seq.load(SeqCst) == 0 {
+            let _ = rx.pop();
+            assert!(t.elapsed() < Duration::from_secs(12), "{:?}", seen.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(19));
+        }
+        ctl.stop_now();
+        assert_eq!((asked.load(SeqCst), seen.lock().unwrap().clone()), (1, vec!["Natural".to_string()]));
+        assert!(t.elapsed() < Duration::from_millis(4_000), "it would be 5 s: {:?}", t.elapsed());
     }
 
     #[test]

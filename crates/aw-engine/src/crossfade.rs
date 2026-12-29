@@ -7,6 +7,7 @@
 //!    triggers the transition early
 //!  * boundary loudness match: the incoming track is nudged (max +-6 dB, eased back to 0 dB by the end of the
 //!    fade) toward the level of the outgoing track, so a quiet song after a loud one does not jump
+//!  * two loud songs together do not go over full scale (`Ceiling`)
 //!  * fade length adapts: never more than 40 % of the shorter track, short when the user skips manually
 //!    (<= 2.5 s) or when the outgoing track is already silent (<= 0.8 s)
 //!
@@ -63,6 +64,51 @@ pub fn mix_block(out: &[f32], inn: &[f32], dst: &mut [f32], f0: usize, total: us
         let gi = qsin(t, tab) * trim;
         dst[2 * i] = out[2 * i] * go + inn[2 * i] * gi;
         dst[2 * i + 1] = out[2 * i + 1] * go + inn[2 * i + 1] * gi;
+    }
+}
+
+// ---------------------------------------------------------------- peaks of the mix
+/// Two loud songs together reach 1.4 times full scale in the middle of a fade, which would be cut off where it is played.
+/// The mix is turned down in time for such a peak and back up after it. It looks one block (20 ms) ahead, so the level
+/// never jumps and no peak gets through.
+pub struct Ceiling { held: Vec<f32>, gain: f32 }
+/// a little below full scale: Opus gives back peaks that are somewhat higher than what went in
+const CEILING: f32 = 0.96;
+/// how much louder it may get again within one block (13 dB a second)
+const RECOVER: f32 = 1.03;
+
+impl Default for Ceiling { fn default() -> Self { Self { held: Vec::new(), gain: 1.0 } } }
+
+impl Ceiling {
+    fn allowed(pcm: &[f32]) -> f32 {
+        let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
+        if peak > CEILING { CEILING / peak } else { 1.0 }
+    }
+    /// Frames that were put in and have not come out yet
+    pub fn held_frames(&self) -> usize { self.held.len() / 2 }
+    /// Takes a block and gives the one before it (nothing the first time).
+    pub fn pass(&mut self, next: &[f32]) -> Vec<f32> {
+        let mut out = std::mem::replace(&mut self.held, next.to_vec());
+        let to = Self::allowed(&out).min(Self::allowed(next)).min(self.gain * RECOVER);
+        self.ramp(&mut out, to);
+        out
+    }
+    /// The last block. What follows it is not turned down any more.
+    pub fn end(&mut self) -> Vec<f32> {
+        let mut out = std::mem::take(&mut self.held);
+        self.ramp(&mut out, 1.0);
+        out
+    }
+    fn ramp(&mut self, pcm: &mut [f32], to: f32) {
+        if pcm.is_empty() { return; }
+        let from = std::mem::replace(&mut self.gain, to);
+        if from == 1.0 && to == 1.0 { return; }
+        let step = (to - from) / (pcm.len() / 2).max(1) as f32;
+        for (i, f) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let g = from + step * (i + 1) as f32;
+            f[0] *= g;
+            f[1] *= g;
+        }
     }
 }
 
@@ -198,6 +244,38 @@ mod tests {
             worst = worst.max((p - 0.25).abs());
         }
         assert!(worst < 0.05, "power drift {worst}");
+    }
+
+    #[test]
+    fn two_loud_songs_stay_below_full_scale_without_jumps() {
+        const N: usize = 960;
+        let fade = |a: f32, b: f32, blocks: usize| {
+            let (mut c, mut raw, mut out) = (Ceiling::default(), Vec::new(), Vec::new());
+            for k in 0..blocks {
+                let s = |hz: f32, amp: f32| (0..N * 2).map(|i| ((k * N + i / 2) as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * amp).collect::<Vec<f32>>();
+                let mut m = vec![0f32; N * 2];
+                mix_block(&s(100.0, a), &s(150.0, b), &mut m, k * N, blocks * N, 1.0);
+                out.extend(c.pass(&m));
+                raw.extend(m);
+            }
+            assert_eq!(c.held_frames(), N);
+            out.extend(c.end());
+            (raw, out)
+        };
+        let peak = |x: &[f32]| x.iter().fold(0f32, |m, s| m.max(s.abs()));
+        for blocks in [15, 125, 300] {
+            let (raw, out) = fade(1.0, 1.0, blocks);
+            assert_eq!(raw.len(), out.len());
+            assert!(peak(&raw) > 1.2 && peak(&out) <= 1.0, "{} -> {}", peak(&raw), peak(&out));
+            // away from both ends the ceiling holds
+            assert!(peak(&out[N * 2..out.len() - N * 2]) <= CEILING + 1e-4, "{}", peak(&out[N * 2..out.len() - N * 2]));
+            // the level moves by less than 0.5 % of full scale from one sample to the next more than the songs themselves do
+            let jump = |x: &[f32]| (2..x.len()).map(|i| (x[i] - x[i - 2]).abs()).fold(0f32, f32::max);
+            assert!(jump(&out) <= jump(&raw) + 0.005, "{} {}", jump(&out), jump(&raw));
+        }
+        // nothing to do: to the last bit the same
+        let (raw, out) = fade(0.5, 0.5, 50);
+        assert!(raw == out);
     }
 
     #[test]

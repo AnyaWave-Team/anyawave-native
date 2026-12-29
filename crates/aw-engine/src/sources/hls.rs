@@ -5,7 +5,7 @@
 //! Robustness: a background thread downloads the next segments (3 ahead) while the current one is being decoded,
 //! so waiting for the network never starves the audio buffer. Every request is retried up to 3 times with a
 //! growing pause, and a segment whose download breaks half-way is downloaded again.
-use super::fmp4;
+use super::{fmp4, soundcloud};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -27,6 +27,8 @@ pub struct HlsReader {
     cur: io::Cursor<Vec<u8>>,
     done: bool,
     stop: Arc<AtomicBool>,
+    /// how long the stream is, as its playlist says
+    pub len_ms: Option<u64>,
 }
 
 impl Drop for HlsReader {
@@ -53,6 +55,7 @@ fn short(u: &str) -> &str { u.split('?').next().unwrap_or(u) }
 #[allow(clippy::result_large_err)]   // the error of ureq is that large
 fn call_with_retry(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, ureq::Error> {
     let mut attempt = 0usize;
+    let mut agent = agent.clone();
     loop {
         match agent.get(url).call() {
             Ok(r) => return Ok(r),
@@ -64,6 +67,7 @@ fn call_with_retry(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, ure
                 if !retry || attempt >= WAITS_MS.len() { return Err(e); }
                 std::thread::sleep(Duration::from_millis(WAITS_MS[attempt]));
                 attempt += 1;
+                agent = soundcloud::patient(attempt);
             }
         }
     }
@@ -96,6 +100,14 @@ fn fetch_segment(agent: &ureq::Agent, url: &str, asc: Option<[u8; 2]>) -> io::Re
     }
 }
 
+/// The length of all segments together (`#EXTINF:9.98,`). None: it goes on, or some segment does not say.
+fn length_of(text: &str, segments: usize) -> Option<u64> {
+    if !text.contains("#EXT-X-ENDLIST") { return None; }
+    let each: Vec<f64> = text.lines().filter_map(|l| l.trim().strip_prefix("#EXTINF:")?.split(',').next()?.trim().parse().ok()).filter(|s| (0.0..36_000.0).contains(s)).collect();
+    let ms = (each.iter().sum::<f64>() * 1000.0) as u64;
+    (each.len() == segments && ms > 0).then_some(ms)
+}
+
 impl HlsReader {
     pub fn open(agent: ureq::Agent, playlist_url: &str) -> Result<Self, String> {
         let mut url = playlist_url.to_string();
@@ -125,6 +137,7 @@ impl HlsReader {
         }
         let segs: Vec<String> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| join(&url, l)).collect();
         if segs.is_empty() { return Err("hls: no segments".into()); }
+        let len_ms = length_of(&text, segs.len());
 
         // download thread: stays up to AHEAD_SEGMENTS segments in front of the decoder
         let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(AHEAD_SEGMENTS);
@@ -140,7 +153,7 @@ impl HlsReader {
             // tx dropped here => the reader sees the end of the stream
         }).map_err(|e| format!("hls: cannot start the download thread: {e}"))?;
 
-        Ok(Self { rx: Mutex::new(rx), cur: io::Cursor::new(Vec::new()), done: false, stop })
+        Ok(Self { rx: Mutex::new(rx), cur: io::Cursor::new(Vec::new()), done: false, stop, len_ms })
     }
 }
 
@@ -156,5 +169,19 @@ impl Read for HlsReader {
                 Err(_) => { self.done = true; return Ok(0); }      // all segments delivered
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_playlist_says_how_long_it_is() {
+        let t = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:9.9845,\na.m4s\n#EXTINF:9.9845,title\nb.m4s\n#EXTINF:9.0155,\nc.m4s\n#EXT-X-ENDLIST\n";
+        assert_eq!(length_of(t, 3), Some(28_984));
+        assert_eq!(length_of(t, 4), None, "a segment without its length");
+        assert_eq!(length_of(&t.replace("#EXT-X-ENDLIST\n", ""), 3), None, "it goes on");
+        assert_eq!(length_of("#EXTM3U\n#EXT-X-ENDLIST\n", 0), None);
     }
 }
