@@ -134,6 +134,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_QUALITY` | 192 kbps (เครื่องเล็ก 144) | คุณภาพเสียงที่ส่งเข้า Discord: `eco` = 64, `high` = 320, `max` = 510 kbps (สูงสุดที่ Opus ทำได้ ราว 230 MB ต่อชั่วโมงต่อห้อง) ยิ่งสูงยิ่งใช้เน็ตมาก: 192 ใช้ราว 86 MB ต่อชั่วโมงต่อห้อง, 128 ใช้ 58 MB |
 | `AW_BITRATE` | ไม่ตั้ง | กำหนดบิตเรตเอง (bit/s) แทนค่าของ `AW_QUALITY` เช่น `128000` = เท่ารุ่นก่อน |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
+| `AW_HIFI_URL_KEY` | ปิด | `on` = ให้ `/hifi/stream` รับรหัสผ่านใน URL (`?key=`) แบบเดิม ไม่แนะนำ เพราะ URL ค้างอยู่ในล็อก ใช้ลิงก์จาก `/hifi/link` แทน ([docs/api.md](docs/api.md)) |
 | `AW_MAX_PLAYERS` | `0` (ไม่จำกัด) | จำนวน player สูงสุด |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | ปลั๊กอินที่โหลด (SoundCloud เปิดเสมอ) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | จำนวนเพลงสูงสุดต่อ YouTube playlist (ไม่เกิน 1000) |
@@ -293,6 +294,7 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `AW_QUALITY` | 192 kbit/s (144 on a small host) | Quality of the audio sent to Discord: `eco` = 64, `high` = 320, `max` = 510 kbit/s (the most Opus can do, about 230 MB per hour and room). More takes more traffic: 192 is about 86 MB per hour and room, 128 is 58 MB |
 | `AW_BITRATE` | unset | Bitrate in bit/s, instead of the one of `AW_QUALITY`. `128000` = as before |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
+| `AW_HIFI_URL_KEY` | off | `on` = `/hifi/stream` takes the password in the URL (`?key=`) as before. Not advised, URLs end up in logs: use a link from `/hifi/link` ([docs/api.md](docs/api.md)) |
 | `AW_MAX_PLAYERS` | `0` (no limit) | Maximum number of players |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins to load (SoundCloud is always on) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | Most tracks taken from one YouTube playlist (up to 1000) |
@@ -439,6 +441,7 @@ AW_PASSWORD='tu-contraseña' PORT=2333 ./target/release/aw-server
 | `AW_QUALITY` | 192 kbit/s (144 en un servidor pequeño) | Calidad del audio enviado a Discord: `eco` = 64, `high` = 320, `max` = 510 kbit/s (lo máximo de Opus, unos 230 MB por hora y sala). Más calidad usa más tráfico: 192 son unos 86 MB por hora y sala, 128 son 58 MB |
 | `AW_BITRATE` | sin definir | Bitrate en bit/s, en lugar del de `AW_QUALITY`. `128000` = como antes |
 | `AW_HIFI_MAX` | `2` | Máximo de streams hi-fi simultáneos |
+| `AW_HIFI_URL_KEY` | apagado | `on` = `/hifi/stream` acepta la contraseña en la URL (`?key=`) como antes. No se recomienda, las URL quedan en los registros: usa un enlace de `/hifi/link` ([docs/api.md](docs/api.md)) |
 | `AW_MAX_PLAYERS` | `0` (sin límite) | Máximo de players |
 | `AW_PLUGINS` | `youtube,youtubemusic,spotify,applemusic,deezer,tidal,audius,bandcamp,qqmusic,joox,amazonmusic,radio,mixcloud` | Plugins que se cargan (SoundCloud siempre activo) |
 | `AW_YOUTUBE_MAX_TRACKS` | `200` | Máximo de pistas por playlist de YouTube (hasta 1000) |

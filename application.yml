@@ -32,6 +32,9 @@ anyawave:
 
   # Max number of hi-fi streams at once. '' = default.
   hifi_max: ''                 # -> AW_HIFI_MAX
+  # 'on' = /hifi/stream takes the password in the URL (?key=) too, as it did before. '' = off: URLs end up in logs.
+  # Links without the password come from /hifi/link (docs/api.md)
+  hifi_url_key: ''             # -> AW_HIFI_URL_KEY
 
   # Plugins to load, comma separated. '' = all of them (list: README, AW_PLUGINS)
   # SoundCloud is always on.  Example: 'youtube,spotify'

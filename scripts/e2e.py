@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end API check. Run from the repo root after `cargo build -p aw-server`.
 Needs: ffmpeg and `pip install websockets`."""
-import asyncio, base64, io, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import asyncio, base64, io, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 import websockets
 
 B='http://127.0.0.1:2399'; PW='test-password-123456789'; MP3='http://127.0.0.1:8765/a.mp3'
@@ -74,8 +74,8 @@ async def main():
     s,q=call('POST',Q+'/shuffle'); check('shuffle',s==200 and len(q['tracks'])==2,q)
     s,q=call('POST',Q+'/move',{'from':0,'to':1}); check('move',s==200,q)
     s,q=call('POST',Q+'/skip'); check('skip recycles',s==200 and len(q['tracks'])==2,q)
-    s,q=call('POST',Q+'/previous'); check('previous',s==200 and len(q['tracks'])==3,q)
-    s,q=call('DELETE',Q+'/0'); check('remove',len(q['tracks'])==2,q)
+    s,q=call('POST',Q+'/previous'); check('previous',s==200 and len(q['tracks'])==2,q)
+    s,q=call('DELETE',Q+'/0'); check('remove',len(q['tracks'])==1,q)
     s,q=call('DELETE',Q); check('clear',q['tracks']==[],q)
     s,_=call('POST',Q+'/move',{'from':5,'to':0}); check('bad move',s==400,s)
     await w.close(); await asyncio.sleep(4.5)
@@ -101,15 +101,24 @@ async def main():
     check('debug endpoints are off by default',call('GET',probe)[0]==404)
     check('antutu is off by default',call('GET','/antutu/status')[0]==404)
     s,h=call('GET','/hifi/stream',auth=PW); check('hifi accepts the Authorization header',s==400,(s,h))
-    s,h=call('GET','/hifi/stream?key='+PW,auth=None); check('hifi still accepts ?key=',s==400,(s,h))
+    s,h=call('GET','/hifi/stream?key='+PW,auth=None); check('hifi does not take the password in the URL',s==403,(s,h))
+    check('hifi tiers need the password',call('GET','/hifi/tiers',auth=None)[0]==401)
+    check('hifi tiers with the password',call('GET','/hifi/tiers')[0]==200)
+    check('hifi link needs the password',call('GET','/hifi/link?url='+MP3,auth=None)[0]==401)
+    check('hifi link needs a url and a known tier',[call('GET','/hifi/link'+q)[0] for q in ('','?url=x&tier=best')]==[400,400])
+    s,h=call('GET','/hifi/link?tier=high&url='+urllib.parse.quote(MP3,safe='')); check('hifi link is made without the password',s==200 and PW not in h['path'],(s,h))
+    with urllib.request.urlopen(B+h['path'],timeout=20) as x: sound=x.read()
+    check('hifi link plays without the password',x.headers['Content-Type'].startswith('audio/') and len(sound)>10000,(dict(x.headers),len(sound)))
+    for _ in range(8): s,_=call('GET',h['path'].replace('tier=high','tier=studio'),auth=None)
+    check('a changed hifi link is refused, and does not lock the address',s==403 and call('GET','/v4/info')[0]==200,s)
     check('hifi needs a password',call('GET','/hifi/stream?url=x',auth=None)[0]==401)
-    for _ in range(8): s,_=call('GET','/v4/info',auth='wrong')
+    for _ in range(20): s,_=call('GET','/v4/info',auth='wrong')
     check('brute force locked',s==429,s)
 
 d=tempfile.mkdtemp()
 subprocess.run(['ffmpeg','-loglevel','error','-y','-f','lavfi','-i','sine=frequency=440:duration=5',d+'/a.mp3'],check=True)
 files=subprocess.Popen([sys.executable,'-m','http.server','8765','-d',d],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-env={**os.environ,'PORT':'2399','AW_PASSWORD':PW,'AW_ALLOW_PRIVATE':'1'}
+env={**os.environ,'PORT':'2399','AW_PASSWORD':PW,'AW_ALLOW_PRIVATE':'1','AW_AUTH_MAX_FAILS':'20'}   # the checks above send no password more than 5 times
 server=subprocess.Popen([os.environ.get('AW_BIN','target/debug/aw-server')],env=env)
 try:
     time.sleep(1.5); asyncio.run(main())

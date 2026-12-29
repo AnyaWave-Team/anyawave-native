@@ -37,7 +37,7 @@ fn limit() -> &'static Limit {
 /// true on a host with less than half a core
 pub fn small() -> bool { limit().cores.is_some_and(|c| c < SMALL) }
 
-fn is_on(v: &str) -> bool { matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes") }
+pub fn is_on(v: &str) -> bool { matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes") }
 
 /// the light mode (AW_LIGHT=on)
 pub fn light() -> bool {

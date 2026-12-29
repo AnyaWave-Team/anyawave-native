@@ -3,9 +3,15 @@
 Lavalink v4 style REST + WebSocket, plus AnyaWave extras (marked **extra**).
 
 ## Login
-Send the server password in the `Authorization` header. Only `/version`, `/health` and `/hifi/tiers` need none.
-`/hifi/stream` and `/debug/*` also accept `?key=<password>` for players that can only open a URL. A URL can end up
-in proxy logs and browser history, so use the header whenever you can.
+Send the server password in the `Authorization` header. Only `/version` and `/health` need none.
+
+For players that can only open a URL (a browser, VLC), `GET /hifi/link` makes a link to `/hifi/stream` that works without
+the password: `{"path": "/hifi/stream?...&until=...&sig=...", "expiresAt": <ms>}`. Put the address of the server in front of
+`path`. It plays that one song with those settings, for an hour (`ttl=<seconds>`, at most 86400). A restart of the server
+ends all links. A link that does not work any more answers `403`.
+
+The password in the URL (`?key=<password>`) is not accepted: URLs end up in proxy logs and browser histories.
+`AW_HIFI_URL_KEY=on` allows it again for `/hifi/stream`, for a client that cannot be changed.
 
 Too many wrong passwords from one address: `429` with `Retry-After`.
 
@@ -28,7 +34,7 @@ Every 4xx / 5xx answer (except answers passed through from remote plugins):
 | `GET /v4/filters` **extra** | every filter the server understands |
 | `GET /v4/routeplanner/status`, `POST /v4/routeplanner/free/...` | there is no route planner |
 | `/v4/plugins/{name}/...` | forwarded to a remote plugin |
-| `GET /hifi/tiers`, `GET /hifi/stream?url=&tier=&format=&t=&filters=` **extra** | audio over HTTP (needs ffmpeg). `tier`: `efficient`, `high`, `lossless` (default), `hires`, `studio` (all bits of the source, up to 768 kHz). With `high`, a source that is AAC already (most of SoundCloud) is sent as it is, without `filters`; with `AW_LIGHT=on` so are MP3 (then `Content-Type` is `audio/mpeg`) and the AAC in an MP4 file. A song from the Internet Archive plays from its FLAC or WAV original if there is one that comes fast enough (not with `efficient`, not with `t`) |
+| `GET /hifi/tiers`, `GET /hifi/link?url=&tier=&format=&t=&filters=&ttl=`, `GET /hifi/stream?url=&tier=&format=&t=&filters=` **extra** | audio over HTTP (needs ffmpeg). `tier`: `efficient`, `high`, `lossless` (default), `hires`, `studio` (all bits of the source, up to 768 kHz). With `high`, a source that is AAC already (most of SoundCloud) is sent as it is, without `filters`; with `AW_LIGHT=on` so are MP3 (then `Content-Type` is `audio/mpeg`) and the AAC in an MP4 file. A song from the Internet Archive plays from its FLAC or WAV original if there is one that comes fast enough (not with `efficient`, not with `t`) |
 
 ## Player update (`PATCH .../players/{guildId}`)
 `track {encoded | identifier, userData}`, `position`, `endTime`, `volume` (0 to 1000), `paused`, `filters`,

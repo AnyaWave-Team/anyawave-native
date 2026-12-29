@@ -51,6 +51,7 @@ if [ -f "$CONFIG" ]; then
       anyawave.password_hash) set_default AW_PASSWORD_HASH "$val" ;;
       anyawave.pepper)        set_default AW_PEPPER "$val" ;;
       anyawave.hifi_max)      set_default AW_HIFI_MAX "$val" ;;
+      anyawave.hifi_url_key)  set_default AW_HIFI_URL_KEY "$val" ;;
       anyawave.plugins)       set_default AW_PLUGINS "$val" ;;
       anyawave.log_lang)      set_default AW_LOG_LANG "$val" ;;
       anyawave.log_format)    set_default AW_LOG_FORMAT "$val" ;;

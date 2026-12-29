@@ -7,7 +7,7 @@
 //!   GET    /v4/loadtracks?identifier=                          POST /v4/loadtracks ["id",...] (AnyaWave extra)
 //!   GET    /v4/decodetrack?encodedTrack=                       POST /v4/decodetracks ["enc",...]
 //!   GET    /v4/routeplanner/status   POST /v4/routeplanner/free/{address,all}
-//!   GET    /v4/info  /v4/stats  /version      GET /debug/probe?url=&secs=&key=
+//!   GET    /v4/info  /v4/stats  /version      GET /debug/probe?url=&secs=
 use aw_engine::say;
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Path, Query, State},
@@ -46,6 +46,7 @@ mod bootlog;
 mod codec;
 mod eventlog;
 mod filters;
+mod hifilink;
 mod logging;
 mod plugins;
 mod xfade;
@@ -116,6 +117,8 @@ struct App {
     auth: auth::Auth,
     hifi_max: usize,                            // AW_HIFI_MAX (default 2): concurrent /hifi/stream encodes
     hifi_slots: Arc<tokio::sync::Semaphore>,
+    hifi_links: hifilink::Links,
+    hifi_url_key: bool,                         // AW_HIFI_URL_KEY: /hifi/stream takes the password as ?key= too
     max_players: usize,                         // AW_MAX_PLAYERS (0 = no limit)
     shards: Shards,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -241,6 +244,11 @@ async fn serve(core: Option<String>) {
             _ => { bootlog::warn("Hi-fi stream limit (AW_HIFI_MAX)", &format!("invalid value '{v}', using default: 2 at once"), &bootlog::bad_value("AW_HIFI_MAX", &v)); 2 }
         },
     };
+    let hifi_url_key = std::env::var("AW_HIFI_URL_KEY").is_ok_and(|v| aw_engine::cpushare::is_on(&v));
+    if hifi_url_key {
+        bootlog::warn("Password in hi-fi links (AW_HIFI_URL_KEY)", "on: /hifi/stream takes ?key=<password>, which proxies and browsers write down; /hifi/link makes links without it",
+            &say!(en: "Hi-fi links may carry the password (AW_HIFI_URL_KEY), others can read it in logs", th: "ลิงก์ hi-fi ใส่รหัสผ่านได้ (AW_HIFI_URL_KEY) คนอื่นอาจเห็นรหัสในล็อก", es: "Los enlaces hi-fi pueden llevar la contraseña (AW_HIFI_URL_KEY), otros pueden leerla en los registros"));
+    }
     let max_players: usize = match std::env::var("AW_MAX_PLAYERS") {
         Err(_) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", "not set, no limit"); 0 }
         Ok(v) => match v.trim().parse::<usize>() {
@@ -277,6 +285,8 @@ async fn serve(core: Option<String>) {
         auth,
         hifi_max,
         hifi_slots: Arc::new(tokio::sync::Semaphore::new(hifi_max)),
+        hifi_links: hifilink::Links::new(),
+        hifi_url_key,
         max_players,
         shards, sessions: Mutex::new(HashMap::new()), started: Instant::now(),
     });
@@ -303,7 +313,8 @@ async fn serve(core: Option<String>) {
         .route("/v4/sessions/:sid/players/:gid", get(get_player).patch(update_player).delete(delete_player))
         .route("/v4/sessions/:sid/players/:gid/queue", get(queue::get).post(queue::add).patch(queue::patch).delete(queue::clear))
         .route("/v4/sessions/:sid/players/:gid/queue/:item", axum::routing::delete(queue_remove).post(queue::action))
-        .route("/hifi/tiers", get(hifi_tiers))
+        .route("/hifi/tiers", get(hifi_tiers).route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
+        .route("/hifi/link", get(hifi_link).route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
         .route("/hifi/stream", get(hifi_stream))
         .merge(v5::router(app.clone()))
         .merge(diagnostics())
@@ -1039,19 +1050,8 @@ async fn antutu_report(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode
     }
 }
 
-fn bad_key() -> (StatusCode, Json<Value>) {
-    (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized: send the password in the Authorization header (or &key=<password>)"})))
-}
-
-/// For endpoints that are also opened by plain audio players: the Authorization header (preferred, stays out of
-/// proxy logs) or, when there is no header, `?key=`.
-fn key_ok(app: &App, h: &HeaderMap, q: &HashMap<String, String>) -> bool {
-    if h.contains_key("authorization") { return authed(app, h); }
-    app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or(""))
-}
-
 async fn debug_probe(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
-    if !key_ok(&app, &h, &q) { return bad_key(); }
+    if !authed(&app, &h) { return unauthorized(); }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error":"missing &url="}))) };
     let secs: u64 = q.get("secs").and_then(|s| s.parse().ok()).unwrap_or(10).clamp(1, 60);
     (StatusCode::OK, Json(tokio::task::spawn_blocking(move || probe(url, secs)).await.unwrap_or_else(|e| json!({"error": e.to_string()}))))
@@ -1098,15 +1098,46 @@ async fn hifi_tiers() -> Json<Value> {
     Json(tokio::task::spawn_blocking(hifi::describe).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
 }
 
-/// GET /hifi/stream?key=<password>&url=<audio url>&tier=efficient|high|lossless|hires
+fn tier_of(q: &HashMap<String, String>) -> Option<Tier> {
+    Some(match q.get("tier").map(|s| s.as_str()).unwrap_or("lossless") {
+        "efficient" => Tier::Efficient, "high" => Tier::High, "lossless" => Tier::Lossless, "hires" => Tier::HiRes, "studio" => Tier::Studio,
+        _ => return None,
+    })
+}
+const BAD_TIER: (StatusCode, &str) = (StatusCode::BAD_REQUEST, "tier must be efficient|high|lossless|hires|studio");
+
+/// GET /hifi/link?url=<audio url> [&tier=] [&format=] [&t=] [&filters=] [&ttl=<seconds>]   -> {"path", "expiresAt"}
+/// `path` opens without the password (see hifilink.rs)
+async fn hifi_link(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !q.contains_key("url") { return (StatusCode::BAD_REQUEST, "missing &url=").into_response(); }
+    if tier_of(&q).is_none() { return BAD_TIER.into_response(); }
+    let (path, until) = app.hifi_links.make(&q, now_ms() / 1000);
+    Json(json!({"path": path, "expiresAt": until * 1000})).into_response()
+}
+
+/// Who may open /hifi/stream: the Authorization header, or a link from /hifi/link. A link that does not work answers 403,
+/// not 401: nobody guesses a password with it, so it must not count for the wrong-password lock.
+fn may_stream(app: &App, h: &HeaderMap, q: &HashMap<String, String>) -> Result<(), (StatusCode, &'static str)> {
+    const HOW: &str = "send the password in the Authorization header, or open a link from /hifi/link";
+    let ok = if h.contains_key("authorization") { authed(app, h) }
+        else if q.contains_key("sig") {
+            if app.hifi_links.good(q, now_ms() / 1000) { return Ok(()); }
+            return Err((StatusCode::FORBIDDEN, "this link has run out, was changed, or is from before a restart: get a new one from /hifi/link"));
+        }
+        else if let Some(key) = q.get("key") {
+            if !app.hifi_url_key { return Err((StatusCode::FORBIDDEN, "the password is not accepted in the URL (?key=): use the Authorization header or a link from /hifi/link")); }
+            app.auth.check(key)
+        }
+        else { false };
+    if ok { Ok(()) } else { Err((StatusCode::UNAUTHORIZED, HOW)) }
+}
+
+/// GET /hifi/stream?url=<audio url>&tier=efficient|high|lossless|hires|studio
 ///                 [&format=flac|alac|wav] [&t=<start seconds>] [&filters=<url-encoded filters JSON>]
 async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if !key_ok(&app, &h, &q) { return bad_key().into_response(); }
+    if let Err(no) = may_stream(&app, &h, &q) { return no.into_response(); }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, "missing &url=").into_response() };
-    let tier = match q.get("tier").map(|s| s.as_str()).unwrap_or("lossless") {
-        "efficient" => Tier::Efficient, "high" => Tier::High, "lossless" => Tier::Lossless, "hires" => Tier::HiRes, "studio" => Tier::Studio,
-        _ => return (StatusCode::BAD_REQUEST, "tier must be efficient|high|lossless|hires|studio").into_response(),
-    };
+    let Some(tier) = tier_of(&q) else { return BAD_TIER.into_response() };
     let fmt = match q.get("format").map(|s| s.as_str()) {
         Some("alac") => Fmt::Alac, Some("wav") => Fmt::Wav, None if tier == Tier::Studio => Fmt::Wav, _ => Fmt::Flac,
     };
@@ -1161,9 +1192,9 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
 }
 
 // ------------------------------------------------------------------ SoundCloud diagnostics
-/// GET /debug/sc?key=<password>&url=<soundcloud link>  -> which step works / fails
+/// GET /debug/sc?url=<soundcloud link>  -> which step works / fails
 async fn debug_sc(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
-    if !key_ok(&app, &h, &q) { return bad_key(); }
+    if !authed(&app, &h) { return unauthorized(); }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing &url="}))) };
     (StatusCode::OK, Json(tokio::task::spawn_blocking(move || aw_engine::sources::soundcloud::diagnose(&url)).await
         .unwrap_or_else(|e| json!({"error": e.to_string()}))))
