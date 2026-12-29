@@ -59,6 +59,10 @@ audio:
   # Light mode: 'on' = as little CPU as possible at 192 kbit/s, whatever the quality below says. '' = normal mode.
   # Above 15.6 kHz it keeps only the loudness of the sound, not its detail (AW_COMPLEXITY=0 keeps both, for more CPU)
   light: ''                    # -> AW_LIGHT
+  # Max mode: 'on' = the best sound there is, whatever CPU time, memory and traffic it takes. '' = normal mode.
+  # 510 kbit/s whatever the quality below says, lossless originals when there are some, no peak is cut off, whole songs in
+  # memory. Not together with light, and not on a host with less than half a core
+  max: ''                      # -> AW_MAX
   # Opus quality: '' = 192 kbit/s (144 on a small host) | eco = 64 | high = 320 | max = 510. More kbit/s = more network traffic:
   # 192 takes about 86 MB per hour and room, eco 29. When the CPU is too busy the quality goes down for a while by itself
   quality: ''                  # -> AW_QUALITY

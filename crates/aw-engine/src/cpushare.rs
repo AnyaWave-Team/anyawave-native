@@ -14,6 +14,9 @@
 //! AW_LIGHT=on is for a host of any size that has better things to do: it takes over what saves work and costs little
 //! (`thrifty`), and nothing is slowed down.
 //!
+//! AW_MAX=on is the other way round: the best sound there is, whatever CPU time, memory and traffic it takes. Not on a
+//! small host, and not together with AW_LIGHT=on.
+//!
 //! AW_CPU_LIMIT = cores this process may use, for example 0.1 (default: read from the container's limit; 0 = no limit)
 use std::{cell::Cell, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
@@ -45,6 +48,14 @@ pub fn light() -> bool {
     static L: OnceLock<bool> = OnceLock::new();
     *L.get_or_init(|| std::env::var("AW_LIGHT").is_ok_and(|v| is_on(&v)))
 }
+
+/// the max mode (AW_MAX=on): sound before everything else
+pub fn max() -> bool {
+    static M: OnceLock<bool> = OnceLock::new();
+    *M.get_or_init(|| max_wanted() && !light() && !small())
+}
+/// it is asked for, which is not enough: see `max`
+pub fn max_wanted() -> bool { std::env::var("AW_MAX").is_ok_and(|v| is_on(&v)) }
 
 /// work that only might be of use is left out
 pub fn thrifty() -> bool { small() || light() }

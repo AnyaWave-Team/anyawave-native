@@ -128,6 +128,10 @@ fn plan(tier: Tier, fmt: Fmt, in_rate: u32, codec: CodecType) -> Result<Plan, St
     }
 }
 
+/// `Tier::High` sends an MP3 source as MP3: that saves the work, and nothing is lost by encoding it again. Normally it does
+/// not, a player may count on AAC.
+pub fn mp3_as_it_is() -> bool { crate::cpushare::light() || crate::cpushare::max() }
+
 /// sets the filters of a stream
 pub type Configure = Box<dyn Fn(&mut FilterChain) + Send>;
 
@@ -451,8 +455,8 @@ pub fn stream(url: &str, mut opts: Opts, mut sink: Box<dyn Write + Send>) -> Res
     if !capabilities().ffmpeg { return Err("ffmpeg is not installed on this server".into()); }
     // the original takes a second or two and more traffic: not for the tier that is there to save traffic
     let started = if opts.tier == Tier::Efficient { begin(probe(open_track(url)?, &opts)?, &opts)? } else {
-        // to make AAC of an original is work, and who takes MP3 can do without
-        let (original, real) = open_original(url, opts.start_ms <= 0 && !(opts.tier == Tier::High && opts.told.is_some()))?;
+        // to make AAC of an original is work, and who takes MP3 can do without. The max mode does not mind the work
+        let (original, real) = open_original(url, opts.start_ms <= 0 && !(opts.tier == Tier::High && opts.told.is_some() && !crate::cpushare::max()))?;
         match original.and_then(|o| probe(o, &opts).and_then(|p| begin(p, &opts)).ok()) {
             Some(s) => s,
             None => {
@@ -605,7 +609,7 @@ pub fn describe() -> Value {
       "tiers": [
         {"id":"efficient","appleName":"High Efficiency (HE-AAC)","output": l(Tier::Efficient, Fmt::Auto),"container":"ADTS (audio/aac)"},
         {"id":"high","appleName":"High Quality (AAC 256 kbps)","output": l(Tier::High, Fmt::Auto),
-         "container": if crate::cpushare::light() { "ADTS (audio/aac), or MP3 (audio/mpeg) when the source is MP3: see Content-Type" } else { "ADTS (audio/aac)" }},
+         "container": if mp3_as_it_is() { "ADTS (audio/aac), or MP3 (audio/mpeg) when the source is MP3: see Content-Type" } else { "ADTS (audio/aac)" }},
         {"id":"lossless","appleName":"Lossless (ALAC up to 24-bit/48 kHz)","output": l(Tier::Lossless, Fmt::Auto),"formats":["flac","alac","wav"],"bitPerfect":"yes when no filter is active and the source is lossless"},
         {"id":"hires","appleName":"Hi-Res Lossless (ALAC up to 24-bit/192 kHz)","output": l(Tier::HiRes, Fmt::Auto),"formats":["flac","alac","wav"],"bitPerfect":"yes when no filter is active and the source is lossless"},
         {"id":"studio","appleName":null,"output": l(Tier::Studio, Fmt::Auto),"formats":["wav","flac","alac"],"bitPerfect":"yes when no filter is active and the source is lossless (flac and alac: up to 24-bit)"}

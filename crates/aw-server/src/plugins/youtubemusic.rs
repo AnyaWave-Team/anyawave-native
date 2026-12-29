@@ -349,7 +349,7 @@ pub fn song_of(title: &str, author: &str) -> Option<Song> {
 
 fn find_song(found: &[Item], title: &str, author: &str) -> Option<Song> {
     let cands: Vec<Cand> = found.iter().map(|i| Cand {
-        title: i.meta.title.clone(), author: i.meta.author.clone(), duration_ms: i.meta.length_ms, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0, low: false
+        title: i.meta.title.clone(), author: i.meta.author.clone(), duration_ms: i.meta.length_ms, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0, low: 0
     }).collect();
     let c = resolve::same_song(&cands, title, author)?;
     Some(Song { title: c.title.clone(), author: c.author.clone(), len_ms: c.duration_ms })
@@ -368,7 +368,7 @@ pub fn audio_of(title: &str, author: &str, pairs: &[(String, String)], full: &st
 
 fn find_audio(found: &[Item], pairs: &[(String, String)], full: &str, len_ms: u64) -> Option<String> {
     let cands: Vec<Cand> = found.iter().filter(|i| i.meta.length_ms.abs_diff(len_ms) <= SAME_LENGTH_MS).map(|i| Cand {
-        title: i.meta.title.clone(), author: i.meta.author.clone(), duration_ms: i.meta.length_ms, preview_only: false, url: i.meta.identifier.clone(), doubtful: false, speed: 1.0, bytes: 0, low: false
+        title: i.meta.title.clone(), author: i.meta.author.clone(), duration_ms: i.meta.length_ms, preview_only: false, url: i.meta.identifier.clone(), doubtful: false, speed: 1.0, bytes: 0, low: 0
     }).collect();
     resolve::surely(&cands, pairs, full, len_ms).map(|c| c.url.clone())
 }

@@ -116,7 +116,7 @@ impl Reference {
 
 fn cand(title: &serde_json::Value, author: &serde_json::Value, duration_ms: u64, url: &serde_json::Value) -> Option<Cand> {
     let url = url.as_str().filter(|u| u.starts_with("https://"))?.to_string();
-    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0, low: false })
+    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0, low: 0 })
 }
 
 /// iTunes only finds a song in the shops that sell it
@@ -285,7 +285,7 @@ pub struct Found {
     /// the uploader had changed its speed: one that is as it was recorded is better
     pub respeeded: bool,
     /// see `Cand::low`
-    pub low: bool,
+    pub low: u8,
 }
 
 /// lower is better: closeness first, then balance, then a length like the wanted one
@@ -327,6 +327,12 @@ impl Reference {
     }
 }
 
+/// How low the quality of an upload is, now that it was heard (see `Cand::low`). The max mode goes by what is in the sound: a
+/// file with 320 kbit/s that was made from one with 128 has nothing above 16 kHz either.
+fn grade(m: &Match, c: &Cand) -> u8 {
+    match m.top_khz { 0 => c.low, 19.. => 0, 17.. => 1, 15.. => 2, _ => 3 }
+}
+
 /// Listens to an upload that seems to be the song at another speed.
 fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
     let best = if cpushare::light() && soundprint::long_enough(&r.print) {
@@ -339,7 +345,7 @@ fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) 
     let copy = true_copy(&m);
     if !copy && !(m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB) { return Ok(None); }
     // an upload at the right speed is better
-    Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true, low: c.low }))
+    Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true, low: grade(&m, c) }))
 }
 
 /// the preview is brought to the speed of the upload. The best match, and how fast the upload has to be played
@@ -367,7 +373,7 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off), light: cpushare::light() })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
     if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(None); }
-    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: c.low });
+    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: grade(&m, c) });
     let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, seekable) } else { None };
     Ok(match lead {
         // an album in one piece, the song in a loop, the end of a music video
@@ -386,7 +392,7 @@ mod tests {
 
     #[test]
     fn only_an_undamaged_copy_of_the_recording_is_a_true_copy() {
-        let m = |distance, bass_db, presence_db, treble_db| Match { distance, at_s: 48.0, bass_db, presence_db, treble_db };
+        let m = |distance, bass_db, presence_db, treble_db| Match { distance, at_s: 48.0, bass_db, presence_db, treble_db, top_khz: 0 };
         // measured: "Perfect", "แสงสุดท้าย"
         assert!(true_copy(&m(0.045, 0.0, 0.1, -0.3)) && true_copy(&m(0.158, -0.2, 0.8, 1.5)));
         // measured: "Baby" without its bass, the voice of "アイドル" alone, instrumentals and covers
@@ -396,7 +402,7 @@ mod tests {
 
     #[test]
     fn a_music_video_plays_from_where_the_song_begins() {
-        let at = |at_s| Match { distance: 0.05, at_s, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0 };
+        let at = |at_s| Match { distance: 0.05, at_s, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz: 0 };
         // measured: "Starboy", "Dance Monkey" (more is added at its end)
         assert_eq!(lead_ms(&at(89.32), 43_000, true, true), Some(40_820));
         assert_eq!(lead_ms(&at(63.2), 27_000, true, true), Some(14_700));
@@ -415,13 +421,13 @@ mod tests {
         assert!(length_may_do(43_000, true) && !length_may_do(43_000, false), "a music video, with and without a Deezer preview");
         assert!(!length_may_do(-30_001, true) && !length_may_do(-30_001, false));
         // nothing that is left out could have been a true copy
-        let m = Match { distance: 0.01, at_s: 48.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0 };
+        let m = Match { distance: 0.01, at_s: 48.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz: 0 };
         for l in (-90_000..90_000).step_by(500) { for d in [true, false] { assert!(length_may_do(l, d) || lead_ms(&m, l, d, true).is_none(), "{l}"); } }
     }
 
     #[test]
     fn the_first_place_to_listen_is_known_when_the_size_is() {
-        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes, low: false };
+        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes, low: 0 };
         let (sc, au, ia) = ("https://soundcloud.com/a/b", format!("{AUDIUS_API}/tracks/x/stream"), format!("{}x/y.mp3", archive::FILES));
         let n = near(&c(&ia, 200_000, 4_000_000), true, 1_000).unwrap();
         assert_eq!((n.from_s, n.byte, n.size), (36.0, 720_000, 4_000_000));
@@ -430,6 +436,13 @@ mod tests {
         assert!(near(&c(&ia, 200_000, 4_000_000), false, 0).is_none(), "Apple's previews begin anywhere");
         assert!(near(&c(&ia, 200_000, 4_000_000), true, 40_000).is_none(), "the place itself is wanted");
         assert!(near(&c(&ia, 60_000, 1_000_000), true, 0).is_none());
+    }
+
+    #[test]
+    fn what_was_heard_counts_more_than_what_the_file_says() {
+        let c = Cand { title: String::new(), author: String::new(), duration_ms: 0, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0, low: 1 };
+        let m = |top_khz| Match { distance: 0.01, at_s: 48.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz };
+        assert_eq!([0, 20, 19, 18, 17, 16, 15, 14].map(|k| grade(&m(k), &c)), [1, 0, 0, 1, 1, 2, 2, 3]);
     }
 
     #[test]

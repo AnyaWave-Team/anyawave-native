@@ -5,6 +5,7 @@
 //!
 //! AW_ARCHIVE=off turns it off.
 use super::{resolve::{names_version, norm, Cand}, util};
+use aw_engine::cpushare;
 use aw_engine::sources::{shortcut, slimjson, soundcloud as sc};
 use serde_json::Value;
 use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
@@ -115,6 +116,13 @@ pub fn original(url: &str) -> Option<(String, u64)> {
     found
 }
 
+/// How low the quality of a file is, for the max mode (see `Cand::low`)
+fn grade(f: &Value, duration_ms: u64) -> u8 {
+    if text(&f["original"]).rsplit_once('.').is_some_and(|(_, e)| ["flac", "wav"].iter().any(|l| e.eq_ignore_ascii_case(l))) { return 0; }
+    let kbps = f["size"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 8 / duration_ms.max(1);
+    if kbps >= 240 { 0 } else if kbps >= 150 { 1 } else { 2 }
+}
+
 /// The MP3 and M4A files of an item. For other formats the archive makes an MP3, and FLAC takes too long to read.
 fn files(id: &str, v: &Value) -> Vec<Cand> {
     let meta = &v["metadata"];
@@ -135,7 +143,10 @@ fn files(id: &str, v: &Value) -> Vec<Cand> {
         let path = path_of(name);
         let url = format!("{FILES}{}/{path}", sc::enc(id));
         if let Some((host, dir)) = at { shortcut::hint(&url, &format!("https://{host}{dir}/{path}")); }
-        Some(Cand { title, author, duration_ms: length_ms(&f["length"])?, preview_only: false, url, doubtful: false, speed: 1.0, bytes, low: false })
+        let duration_ms = length_ms(&f["length"])?;
+        // the usual modes take what comes first
+        let low = if cpushare::max() { grade(f, duration_ms) } else { 0 };
+        Some(Cand { title, author, duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes, low })
     }).collect()
 }
 
@@ -150,7 +161,7 @@ pub fn search(artist: &str, song: &str, ask: Ask, more: &(dyn Fn(&[Cand]) -> boo
     std::thread::scope(|s| for _ in 0..AT_ONCE.min(ids.len()) {
         s.spawn(|| loop {
             let Some(id) = next.lock().unwrap_or_else(|p| p.into_inner()).next() else { return };
-            const KEEP: [&str; 17] = ["d1", "server", "dir", "is_dark", "metadata", "access-restricted-item", "title", "creator", "artist", "files", "name", "format", "length", "private", "source", "error", "size"];
+            const KEEP: [&str; 18] = ["d1", "server", "dir", "is_dark", "metadata", "access-restricted-item", "title", "creator", "artist", "files", "name", "format", "length", "private", "source", "original", "error", "size"];
             match util::get(&a, &format!("https://archive.org/metadata/{}", sc::enc(id)), &[]).and_then(|t| slimjson::parse(&t, &KEEP)) {
                 Ok(v) => {
                     let mut g = files_of.lock().unwrap_or_else(|p| p.into_inner());

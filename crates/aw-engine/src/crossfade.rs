@@ -71,15 +71,30 @@ pub fn mix_block(out: &[f32], inn: &[f32], dst: &mut [f32], f0: usize, total: us
 /// Two loud songs together reach 1.4 times full scale in the middle of a fade, which would be cut off where it is played.
 /// The mix is turned down in time for such a peak and back up after it. It looks one block (20 ms) ahead, so the level
 /// never jumps and no peak gets through.
-pub struct Ceiling { held: Vec<f32>, gain: f32 }
+pub struct Ceiling { held: Vec<f32>, gain: f32, recover: f32 }
 /// a little below full scale: Opus gives back peaks that are somewhat higher than what went in
 const CEILING: f32 = 0.96;
 /// how much louder it may get again within one block (13 dB a second)
 const RECOVER: f32 = 1.03;
+/// The same for a whole song (a tenth of a dB a second): after its first loud place it plays on at one level, instead of
+/// going down and up with every beat.
+const RECOVER_SONG: f32 = 1.000_23;
 
-impl Default for Ceiling { fn default() -> Self { Self { held: Vec::new(), gain: 1.0 } } }
+impl Default for Ceiling { fn default() -> Self { Self { held: Vec::new(), gain: 1.0, recover: RECOVER } } }
 
 impl Ceiling {
+    /// For all that a room plays (the max mode). Many songs go over full scale once they are decoded, and a voice client cuts
+    /// that off: of eight songs four, one of them in every other packet, 28 dB below the music at worst.
+    pub fn of_songs() -> Self { Self { recover: RECOVER_SONG, ..Self::default() } }
+    /// The last block, when what follows does not come through here. The level stays.
+    pub fn let_go(&mut self) -> Vec<f32> {
+        let mut out = std::mem::take(&mut self.held);
+        let to = Self::allowed(&out).min(self.gain);
+        self.ramp(&mut out, to);
+        out
+    }
+    /// what is held is not wanted any more (a seek)
+    pub fn clear(&mut self) { self.held.clear(); }
     fn allowed(pcm: &[f32]) -> f32 {
         let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
         if peak > CEILING { CEILING / peak } else { 1.0 }
@@ -89,7 +104,7 @@ impl Ceiling {
     /// Takes a block and gives the one before it (nothing the first time).
     pub fn pass(&mut self, next: &[f32]) -> Vec<f32> {
         let mut out = std::mem::replace(&mut self.held, next.to_vec());
-        let to = Self::allowed(&out).min(Self::allowed(next)).min(self.gain * RECOVER);
+        let to = Self::allowed(&out).min(Self::allowed(next)).min((self.gain * self.recover).min(1.0));
         self.ramp(&mut out, to);
         out
     }

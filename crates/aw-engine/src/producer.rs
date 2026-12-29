@@ -24,6 +24,7 @@ use crate::say;
 use crate::cpushare;
 use crate::framemode;
 use crate::lightenc::{self, LightEnc};
+use crate::resample::Care;
 use crate::songs;
 use crate::sources::Part;
 use crate::vlog;
@@ -50,6 +51,8 @@ pub const FRAME_SAMPLES: usize = 960; // per channel, 20 ms @ 48 kHz
 pub const RING_FRAMES: usize = framemode::RING_20; // capacity in 20 ms mode (about 1.3 s); the short modes have more slots (same duration). Actual fill target = AW_BUFFER_MS
 /// What a host that cannot keep up writes, whatever the preset
 const HURRIED_BITRATE: i64 = 128_000;
+/// the same in the max mode: complexity 0 takes little time at any bitrate
+const HURRIED_BITRATE_MAX: i64 = 320_000;
 
 /// Runtime tuning (env vars) so one binary fits both a 0.1-vCPU free host and a big VPS.
 ///   AW_FRAME_MS   20 (default, basic), 10 (low-latency) or 5 (ultra-low-latency): length of every Opus packet sent to Discord
@@ -77,6 +80,7 @@ pub fn cfg() -> &'static Config {
       //   192 kbit/s, complexity 0:  3.8 %,              0.49 %               128 kbit/s, complexity 0: 22 %, 0.40 %
       let (br, cx) = match std::env::var("AW_QUALITY").unwrap_or_default().as_str() {
           // one switch for all of it, whatever AW_QUALITY says
+          _ if cpushare::max() => (510_000, 10),
           _ if cpushare::light() => (if cpushare::small() { 144_000 } else { 192_000 }, 0),
           "eco" => (64_000, 1),
           "high" => (320_000, 1),
@@ -90,7 +94,7 @@ pub fn cfg() -> &'static Config {
       let boosted = |b: i64| b * (100 + framemode::boost_pct() as i64) / 100;   // short frames: pay back the extra side info
       let (bitrate, hurried) = match std::env::var("AW_BITRATE").ok().and_then(|v| v.parse::<i64>().ok()) {
           Some(b) => (b, b),                                              // explicit: used exactly as given
-          None => (boosted(br), boosted(br.min(HURRIED_BITRATE))),
+          None => (boosted(br), boosted(br.min(if cpushare::max() { HURRIED_BITRATE_MAX } else { HURRIED_BITRATE }))),
       };
       let ta = ((env_i("AW_BUFFER_MS", 1000) / fm.frame_ms as i64).clamp(5, (framemode::ring_frames() - 2) as i64)) as usize;
       Config {
@@ -131,6 +135,7 @@ const LEVEL_MS: usize = 2_000;          // its level is that of its first sound,
 const MAX_TRIM_MS: usize = 3_000;       // never trim more than this of leading silence
 const SILENCE_WINDOW_MS: u64 = 15_000;  // trailing-silence trigger only inside the last N ms of a known-length track
 const SILENCE_CUT_MS: u64 = 400;        // this much continuous silence at the end => start the next track now
+const BROKE_OFF_MS: u64 = 1_000;        // an original that ends this much too early was cut off
 const PART_FADE_MS: u64 = 1_200;        // a track that ends before its file does gets quieter in this time
 
 #[derive(Clone)]
@@ -360,7 +365,7 @@ impl Drop for OpusDec { fn drop(&mut self) { if !self.0.is_null() { unsafe { opu
 enum Resamp { Usual(crate::resample::To48), Other(Box<AnyRate>) }
 impl Resamp {
     fn new(rate: u32) -> Result<Self, String> {
-        Ok(if rate == 44_100 { Resamp::Usual(crate::resample::To48::with(cfg().own)) } else { Resamp::Other(Box::new(AnyRate::new(rate)?)) })
+        Ok(if rate == 44_100 { Resamp::Usual(crate::resample::To48::with(if cfg().own { Care::Light } else if cpushare::max() { Care::Max } else { Care::Usual })) } else { Resamp::Other(Box::new(AnyRate::new(rate)?)) })
     }
     fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process(left, right), Resamp::Other(r) => r.process(left, right) } }
     fn process_mono(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process_mono(left, right), Resamp::Other(r) => r.process(left, right) } }
@@ -404,6 +409,7 @@ struct Pipe {
     acc: Vec<f32>,                 // pending interleaved stereo 48 kHz
     fs: usize,                     // encoder frame in samples per channel: 960 (20 ms), 480 (10 ms) or 240 (5 ms)
     fbuf: [f32; FRAME_SAMPLES * 2],   // big enough for every frame size; only the first fs*2 values are used
+    peaks: Option<crossfade::Ceiling>, // the max mode: no peak is cut off where it is played. Holds one packet back
     tx: Producer<Packet>,
     ctl: Arc<Control>,
     throttle: bool,
@@ -553,19 +559,36 @@ impl Pipe {
                 c.process(&mut self.fbuf[..n]);
             }
         } else if let Some(p) = pcm { self.fbuf[..n].copy_from_slice(p); }
+        if let Some(p) = &mut self.peaks {
+            let before = p.pass(plain.unwrap_or(&self.fbuf[..n]));
+            return before.is_empty() || self.write(Some(&before));
+        }
+        self.write(plain)
+    }
+
+    /// One packet from `pcm`, or from what is in `fbuf`, as it is. false => stop requested
+    fn write(&mut self, pcm: Option<&[f32]>) -> bool {
         self.let_others_go_first();
         self.adapt();
         let mut out = [0u8; MAX_PACKET];
-        let len = self.enc.encode(plain.unwrap_or(&self.fbuf[..n]), self.fs, &mut out);
+        let len = self.enc.encode(pcm.unwrap_or(&self.fbuf[..self.fs * 2]), self.fs, &mut out);
         len <= 0 || self.emit(out[..len as usize].into(), false, self.fs)
     }
 
+    /// The packet that is held back goes out: what follows is not encoded, or nothing follows. false => stop requested
+    fn let_go(&mut self) -> bool {
+        let last = self.peaks.as_mut().map(|p| p.let_go()).unwrap_or_default();
+        last.is_empty() || self.write(Some(&last))
+    }
+
     fn flush_tail(&mut self) {
-        if self.acc.is_empty() { return; }
-        let n = self.fs * 2;
-        self.acc.resize(n, 0.0);
-        let tail = std::mem::take(&mut self.acc);
-        self.feed(&tail);
+        if !self.acc.is_empty() {
+            let n = self.fs * 2;
+            self.acc.resize(n, 0.0);
+            let tail = std::mem::take(&mut self.acc);
+            if !self.feed(&tail) { return; }
+        }
+        self.let_go();
     }
 }
 
@@ -573,7 +596,11 @@ fn ext_of(s: &str) -> Option<String> {
     std::path::Path::new(s).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
 }
 
-fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint, Part), String> {
+/// what was opened; true: it is the lossless original of what was asked for
+type Source = (Box<dyn MediaSource>, Hint, Part, bool);
+
+/// `best`: the original will do, if there is one. It can only be played from its start.
+fn open(input: &Input, best: bool) -> Result<Source, String> {
     let t0 = Instant::now();
     let mut hint = Hint::new();
     let (shown, ext) = match input {
@@ -581,16 +608,21 @@ fn open(input: &Input) -> Result<(Box<dyn MediaSource>, Hint, Part), String> {
         Input::File(p) => (p.display().to_string(), p.to_str().and_then(ext_of)),
     };
     tracing::debug!("open: opening {shown}");
+    let mut original = false;
     let res: Result<crate::sources::Opened, String> = match input {
+        Input::Url(u) if best => crate::sources::open_original(u, true).and_then(|(o, real)| match o {
+            Some(o) => { original = true; Ok(o) }
+            None => crate::sources::open_found(u, &real),
+        }),
         Input::Url(u) => crate::sources::open_track(u),
         Input::File(p) => std::fs::File::open(p).map(|f| (Box::new(f) as Box<dyn MediaSource>, ext.clone(), Part::default())).map_err(|e| format!("file: {e}")),
     };
     match res {
         Ok((src, ext, part)) => {
-            tracing::debug!("open: source ready in {} ms (format hint {:?}, seekable={}, size {})", t0.elapsed().as_millis(), ext, src.is_seekable(),
-                src.byte_len().map(vlog::bytes).unwrap_or_else(|| "unknown".into()));
+            tracing::debug!("open: source ready in {} ms (format hint {:?}, seekable={}, size {}{})", t0.elapsed().as_millis(), ext, src.is_seekable(),
+                src.byte_len().map(vlog::bytes).unwrap_or_else(|| "unknown".into()), if original { ", the lossless original" } else { "" });
             if let Some(e) = ext { hint.with_extension(&e); }
-            Ok((src, hint, part))
+            Ok((src, hint, part, original))
         }
         Err(e) => { tracing::debug!("open: {shown} failed after {} ms: {e}", t0.elapsed().as_millis()); Err(e) }
     }
@@ -802,7 +834,9 @@ struct Track {
     inelig_logged: bool,  // 'opus packet not eligible for passthrough' is logged once per track
     mono: bool,           // both sides may be the same: what is encoded is mono (a writer that has no time for more)
     gain: f32,            // the volume is in the packets already (a song written for rooms with this volume)
-    alone: Option<Input>, // the track is a song of the store (see songs.rs); this is what to open without it
+    /// The track is a song of the store (see songs.rs) or the lossless original of what was asked for: this is what to open
+    /// for a place that cannot be reached in it.
+    alone: Option<Input>,
 }
 
 /// `v`: stereo, its first frame is number `from` of the track, which is over at frame `end`
@@ -820,12 +854,13 @@ impl Track {
     /// link answered half-way) or nothing at all is tried once more; web pages / JSON / unsupported containers are not
     /// (they would be the same again) and fail at once with a message that says what the source really sent.
     fn open(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, String> {
-        match Track::open_once(input, start_ms, len_hint) {
+        // the second time without the original: it may be what is broken
+        match Track::open_once(input, start_ms, len_hint, cpushare::max() && start_ms <= 0) {
             Ok(t) => Ok(t),
             Err((e, true)) => {
                 tracing::warn!(easy = "", "track open failed ({e}); trying once more");
                 std::thread::sleep(Duration::from_millis(400));
-                Track::open_once(input, start_ms, len_hint).map_err(|(e2, _)| {
+                Track::open_once(input, start_ms, len_hint, false).map_err(|(e2, _)| {
                     tracing::warn!(easy = "", "track open failed again for {}: {e2}", Track::shown(input));
                     e2
                 })
@@ -879,10 +914,10 @@ impl Track {
     fn shown(input: &Input) -> String { match input { Input::Url(u) => vlog::url(u), Input::File(p) => p.display().to_string() } }
 
     /// Err((message, worth_retrying))
-    fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>) -> Result<Track, (String, bool)> {
+    fn open_once(input: &Input, start_ms: i64, len_hint: Option<u64>, best: bool) -> Result<Track, (String, bool)> {
         let t_open = Instant::now();
         let label = Track::shown(input);
-        let (src, hint, Part { skip_ms, len_ms: end_ms, speed, file_ms }) = open(input).map_err(|e| (e, false))?;
+        let (src, hint, Part { skip_ms, len_ms: end_ms, speed, file_ms }, original) = open(input, best).map_err(|e| (e, false))?;
         let head = Arc::new(Mutex::new(Head::new()));
         let src: Box<dyn MediaSource> = Box::new(SniffSource { inner: src, head: head.clone(), label: label.clone(), slow: vlog::Throttle::new() });
         let mss = MediaSourceStream::new(src, MediaSourceStreamOptions::default());
@@ -892,7 +927,7 @@ impl Track {
             .map_err(|e| {
                 let r = probe_failure(&e, &head);
                 tracing::debug!("probe of {label} failed after {} ms: {}", t_probe.elapsed().as_millis(), r.0);
-                r
+                (r.0, r.1 || original)
             })?;
         let format = probed.format;
         tracing::debug!("probe of {label} ok in {} ms: {} stream(s) in the container", t_probe.elapsed().as_millis(), format.tracks().len());
@@ -929,7 +964,7 @@ impl Track {
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
             len_ms, skip_ms, end_ms, speed, start_ms: start_ms.max(0) as u64, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false,
-            label: label.clone(), decode_errors: 0, inelig_logged: false, mono: false, gain: 1.0, alone: None,
+            label: label.clone(), decode_errors: 0, inelig_logged: false, mono: false, gain: 1.0, alone: original.then(|| input.clone()),
         };
         tracing::debug!("track ready: {label}: codec={} source_rate={} Hz length={:?} ms, opened in {} ms", codec_name(track.codec_params.codec), t.source_rate, t.len_ms, t_open.elapsed().as_millis());
         if start_ms > 0 || skip_ms > 0 {
@@ -954,10 +989,10 @@ impl Track {
 
     fn seek(&mut self, ms: i64) -> Result<(), String> {
         if let Err(e) = self.seek_to(ms) {
-            // that part of the song is not encoded yet: from here on this room plays by itself
+            // that part of the song is not encoded yet, or an original cannot go back: from here on this room plays by itself
             let Some(input) = self.alone.take() else { return Err(e) };
             let force_decode = self.force_decode;
-            tracing::debug!("track {}: {ms} ms is not in the song store yet, opening the source", self.label);
+            tracing::debug!("track {}: {ms} ms cannot be reached in the song store or the original, opening the source", self.label);
             match Track::open(&input, ms, self.len_ms) {
                 Ok(t) => { *self = Track { force_decode, ..t }; return Ok(()) }
                 Err(e) => { self.alone = Some(input); return Err(e) }
@@ -971,6 +1006,22 @@ impl Track {
         if let Some(r) = self.resamp.as_mut() { r.reset(); }
         if let Some(d) = self.sym_dec.as_mut() { d.reset(); }
         Ok(())
+    }
+
+    /// A lossless original that broke off: the usual file goes on from there. false: it is none, it is over, or that cannot
+    /// be opened either.
+    fn goes_on_without_original(&mut self) -> bool {
+        let (Some(input), None) = (&self.alone, &self.opus_dec) else { return false };
+        // everything that was decoded has been taken by now
+        let at = self.start_ms + self.frames * 1000 / 48_000;
+        if self.len_ms.is_none_or(|l| at + BROKE_OFF_MS > l) { return false; }
+        tracing::debug!("track {}: the original broke off at {at} ms of {:?}, opening the usual file", self.label, self.len_ms);
+        let Ok(t) = Track::open(input, at.max(1) as i64, self.len_ms) else { return false };
+        // it could only be played from the start again
+        if t.start_ms == 0 { return false; }
+        // the count goes on: a lead-in may be decoded just now
+        *self = Track { force_decode: self.force_decode, rms_in_db: self.rms_in_db, start_ms: self.start_ms, frames: self.frames, ..t };
+        true
     }
 
     /// position in the source in ms (decoded frames minus lead-in that has not been delivered yet)
@@ -1004,9 +1055,13 @@ impl Track {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
-                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Item::Eof),
+                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => { if self.goes_on_without_original() { continue; } return Ok(Item::Eof) }
                 Err(SymError::ResetRequired) => return Ok(Item::Eof),
-                Err(e) => { tracing::debug!("track {}: demux error at {} ms ({} frames): {e}", self.label, self.pos_ms(), self.frames); return Err(format!("demux: {e}")) }
+                Err(e) => {
+                    tracing::debug!("track {}: demux error at {} ms ({} frames): {e}", self.label, self.pos_ms(), self.frames);
+                    if self.goes_on_without_original() { continue; }
+                    return Err(format!("demux: {e}"));
+                }
             };
             if packet.track_id() != self.track_id { continue; }
 
@@ -1369,7 +1424,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
 
     let mut pipe = Pipe {
         chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fs: framemode::frame_samples(), fbuf: [0.0; FRAME_SAMPLES * 2],
-        tx, ctl: ctl.clone(), throttle, stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, primed: false, cx_log: vlog::Throttle::new(),
+        tx, ctl: ctl.clone(), throttle, peaks: cpushare::max().then(crossfade::Ceiling::of_songs), stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, primed: false, cx_log: vlog::Throttle::new(),
     };
     pipe.stats.codec = cur.codec.clone();
     pipe.stats.source_rate = cur.source_rate;
@@ -1410,6 +1465,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     ctl.epoch.fetch_add(1, SeqCst);
                     ctl.position_ms.store(s as u64, Relaxed);
                     pipe.acc.clear();
+                    if let Some(p) = &mut pipe.peaks { p.clear(); }
                     pipe.primed = false;
                     pipe.fresh = 0;
                     pipe.chain.lock().unwrap_or_else(|e| e.into_inner()).reset_state();
@@ -1515,6 +1571,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         // ---- normal playback of the current track
         let mode = if cur.force_decode || !framemode::allow_passthrough() || !(pipe.acc.is_empty() && pipe.volume().is_some_and(|v| v as f32 == cur.gain)) { Mode::Decode }
                    else if warm { Mode::Warm } else { Mode::Pass };
+        if cur.opus_dec.is_some() && mode != Mode::Decode && !pipe.let_go() { break; }
         if cur.opus_dec.is_some() && last_mode != Some(mode) {
             last_mode = Some(mode);
             let why = match mode {

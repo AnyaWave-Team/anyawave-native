@@ -43,6 +43,8 @@ fn budget() -> u64 {
     *B.get_or_init(|| {
         // the packets are 20 ms long
         if framemode::is_short() { return 0; }
+        // the max mode looks after the peaks of each room
+        if cpushare::max() { return 0; }
         match std::env::var("AW_SONG_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             Some(mb) => mb.min(1 << 20) << 20,
             None if cpushare::small() => cpushare::memory_limit().map_or(96 << 20, |b| (b / 4).min(128 << 20)),

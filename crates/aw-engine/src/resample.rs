@@ -5,6 +5,7 @@
 //! 32 values per sample are enough for that: flat to 20 kHz, and whatever would fold back below 20 kHz is 90 dB down.
 //! The light mode's encoder writes only the loudness of what is above 15.6 kHz: there 16 values do, flat to 16.5 kHz, and
 //! what would fold back below 15.6 kHz is 80 dB down.
+//! The max mode has CPU time for 96 values: flat to 20 kHz, and nothing at all folds back, wherever it lands (120 dB down).
 //! Other rates go through rubato (see producer.rs).
 use std::f64::consts::PI;
 use std::sync::OnceLock;
@@ -13,11 +14,15 @@ const UP: usize = 160;
 const DOWN: usize = 147;
 const TAPS: usize = 32;
 const FEW: usize = 16;
+const MANY: usize = 96;
 /// -6 dB here, in Hz: in the middle between 20 kHz and 28.1 kHz, from where images fold back to below 20 kHz
 const CUT: f64 = 24_050.0;
-/// Kaiser window: 90 dB, and 80 dB
+/// the same with 96 values: in the middle between 20 kHz and 24.1 kHz, where the images begin
+const CUT_MANY: f64 = 22_050.0;
+/// Kaiser window: 90 dB, 80 dB and 120 dB
 const BETA: f64 = 8.9;
 const BETA_FEW: f64 = 7.9;
+const BETA_MANY: f64 = 12.3;
 
 type Table<const T: usize> = [[f32; T]; UP];
 
@@ -27,14 +32,14 @@ fn bessel0(x: f64) -> f64 {
     sum
 }
 
-fn table<const T: usize>(beta: f64) -> Box<Table<T>> {
+fn table<const T: usize>(cut: f64, beta: f64) -> Box<Table<T>> {
     let mut t = Box::new([[0f32; T]; UP]);
     let half = T as f64 / 2.0;
     for (phase, row) in t.iter_mut().enumerate() {
         let f: Vec<f64> = (0..T).map(|i| {
             // distance to the output sample, in input samples; it lies between the values half-1 and half
             let x = i as f64 - (half - 1.0) - phase as f64 / UP as f64;
-            let w = 2.0 * CUT / 44_100.0;
+            let w = 2.0 * cut / 44_100.0;
             let sinc = if x == 0.0 { w } else { (PI * w * x).sin() / (PI * x) };
             sinc * bessel0(beta * (1.0 - (x / half).powi(2)).max(0.0).sqrt()) / bessel0(beta)
         }).collect();
@@ -44,25 +49,34 @@ fn table<const T: usize>(beta: f64) -> Box<Table<T>> {
     }
     t
 }
-fn usual() -> &'static Table<TAPS> { static T: OnceLock<Box<Table<TAPS>>> = OnceLock::new(); T.get_or_init(|| table(BETA)) }
-fn light() -> &'static Table<FEW> { static T: OnceLock<Box<Table<FEW>>> = OnceLock::new(); T.get_or_init(|| table(BETA_FEW)) }
+fn usual() -> &'static Table<TAPS> { static T: OnceLock<Box<Table<TAPS>>> = OnceLock::new(); T.get_or_init(|| table(CUT, BETA)) }
+fn light() -> &'static Table<FEW> { static T: OnceLock<Box<Table<FEW>>> = OnceLock::new(); T.get_or_init(|| table(CUT, BETA_FEW)) }
+fn fine() -> &'static Table<MANY> { static T: OnceLock<Box<Table<MANY>>> = OnceLock::new(); T.get_or_init(|| table(CUT_MANY, BETA_MANY)) }
 
-pub struct To48 { left: Vec<f32>, right: Vec<f32>, phase: usize, light: bool }
+/// how much work a conversion may be
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Care {
+    /// only what is below 15.6 kHz has to be right
+    Light,
+    Usual,
+    Max,
+}
+
+pub struct To48 { left: Vec<f32>, right: Vec<f32>, phase: usize, care: Care }
 
 impl Default for To48 { fn default() -> Self { Self::new() } }
 
 impl To48 {
-    pub fn new() -> Self { Self::with(false) }
-    /// `light`: only what is below 15.6 kHz has to be right
-    pub fn with(light: bool) -> Self { let mut s = Self { left: Vec::new(), right: Vec::new(), phase: 0, light }; s.reset(); s }
-    fn taps(&self) -> usize { if self.light { FEW } else { TAPS } }
+    pub fn new() -> Self { Self::with(Care::Usual) }
+    pub fn with(care: Care) -> Self { let mut s = Self { left: Vec::new(), right: Vec::new(), phase: 0, care }; s.reset(); s }
+    fn taps(&self) -> usize { match self.care { Care::Light => FEW, Care::Usual => TAPS, Care::Max => MANY } }
     pub fn reset(&mut self) {
         // silence before the first value, so that the first sample out is the first one in
         let n = self.taps() / 2 - 1;
         for c in [&mut self.left, &mut self.right] { c.clear(); c.resize(n, 0.0); }
         self.phase = 0;
     }
-    /// interleaved stereo; the last 16 samples in (8 in the light mode) come out with the next call
+    /// interleaved stereo; the last 16 samples in (8 in the light mode, 48 in the max mode) come out with the next call
     pub fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> {
         self.left.extend_from_slice(left);
         self.right.extend_from_slice(right);
@@ -83,7 +97,11 @@ impl To48 {
         let mut out = vec![0f32; frames * 2];
         let (l, r) = (&self.left[..n], &self.right[..n]);
         let r = if mono { None } else { Some(r) };
-        if self.light { convert(light(), l, r, self.phase, &mut out) } else { convert(usual(), l, r, self.phase, &mut out) }
+        match self.care {
+            Care::Light => convert(light(), l, r, self.phase, &mut out),
+            Care::Usual => convert(usual(), l, r, self.phase, &mut out),
+            Care::Max => convert(fine(), l, r, self.phase, &mut out),
+        }
         let end = self.phase + frames * DOWN;
         self.phase = end % UP;
         self.left.drain(..end / UP);
@@ -130,10 +148,17 @@ unsafe fn convert_avx<const T: usize>(t: &Table<T>, l: &[f32], r: Option<&[f32]>
         if T == FEW { return _mm256_add_ps(a, b); }
         let a = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(16)), _mm256_loadu_ps(c.add(16)), a);
         let b = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(24)), _mm256_loadu_ps(c.add(24)), b);
+        if T == TAPS { return _mm256_add_ps(a, b); }
+        let (mut a, mut b, mut i) = (a, b, TAPS);
+        while i < T {
+            a = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(i)), _mm256_loadu_ps(c.add(i)), a);
+            b = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(i + 8)), _mm256_loadu_ps(c.add(i + 8)), b);
+            i += 16;
+        }
         _mm256_add_ps(a, b)
     }
     let last = |frames: usize| (phase + frames.max(1) * DOWN - DOWN) / UP + T;
-    const { assert!(T == TAPS || T == FEW) };
+    const { assert!(T == FEW || (T >= TAPS && T.is_multiple_of(16))) };
     assert!(phase < UP && l.len() >= last(out.len() / 2) && r.is_none_or(|r| r.len() >= last(out.len() / 2)) || out.is_empty());
     let mut at = 0;
     // two frames at a time: four sums are added up together
@@ -204,24 +229,44 @@ mod tests {
     fn the_light_one_is_right_where_the_light_encoder_listens() {
         for hz in [40.0, 1000.0, 7000.0, 12_000.0, 15_600.0] {
             let x = tone(hz, 44_100);
-            let (at, _) = level(&left(&To48::with(true).process(&x, &x))[4_800..4_800 + 38_400], hz);
+            let (at, _) = level(&left(&To48::with(Care::Light).process(&x, &x))[4_800..4_800 + 38_400], hz);
             assert!(at.abs() < 0.05, "{hz} Hz comes out at {at:.3} dB");
         }
         // only above that is the loudness of a whole band all that counts
         let x = tone(19_000.0, 44_100);
-        let (at, _) = level(&left(&To48::with(true).process(&x, &x))[4_800..4_800 + 38_400], 19_000.0);
+        let (at, _) = level(&left(&To48::with(Care::Light).process(&x, &x))[4_800..4_800 + 38_400], 19_000.0);
         assert!(at.abs() < 1.5, "19 kHz comes out at {at:.3} dB");
         for (hz, fold) in [(11_700.0, 15_600.0), (10_000.0, 13_900.0), (1_000.0, 4_900.0)] {
             let x = tone(hz, 44_100);
-            let (at, _) = level(&left(&To48::with(true).process(&x, &x))[4_800..4_800 + 38_400], fold);
+            let (at, _) = level(&left(&To48::with(Care::Light).process(&x, &x))[4_800..4_800 + 38_400], fold);
             assert!(at < -78.0, "{hz} Hz: {at:.1} dB at {fold} Hz");
         }
         // no delay here either, and the same length to a few samples
         let mut click = vec![0f32; 2000];
         click[441] = 1.0;
-        let y = left(&To48::with(true).process(&click, &click));
+        let y = left(&To48::with(Care::Light).process(&click, &click));
         assert_eq!(y.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0, 480);
         assert!(y.len().abs_diff(2000 * 160 / 147) <= 10);
+    }
+
+    #[test]
+    fn the_max_one_leaves_nothing_behind() {
+        for hz in [40.0, 1000.0, 7000.0, 12_000.0, 16_000.0, 19_000.0, 20_000.0] {
+            let x = tone(hz, 44_100);
+            let (at, rest) = level(&left(&To48::with(Care::Max).process(&x, &x))[4_800..4_800 + 38_400], hz);
+            assert!(at.abs() < 0.01, "{hz} Hz comes out at {at:.4} dB");
+            assert!(rest < -110.0, "{hz} Hz: {rest:.1} dB of something else");
+        }
+        let mut click = vec![0f32; 2000];
+        click[441] = 1.0;
+        let y = left(&To48::with(Care::Max).process(&click, &click));
+        assert_eq!(y.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0, 480, "no delay here either");
+        // both ways to compute it
+        let (a, b) = (tone(997.0, 9_000), tone(15_000.0, 9_000));
+        let (mut x, mut y) = (vec![0f32; 9_601 * 2], vec![0f32; 9_601 * 2]);
+        convert(fine(), &a, Some(&b), 13, &mut x);
+        convert_plain(fine(), &a, Some(&b), 13, &mut y);
+        for (x, y) in x.iter().zip(&y) { assert!((x - y).abs() < 1e-6); }
     }
 
     #[test]

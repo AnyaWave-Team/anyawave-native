@@ -77,6 +77,7 @@ if [ -f "$CONFIG" ]; then
       sources.apple_private_key_file) set_default AW_APPLE_PRIVATE_KEY_FILE "$val" ;;
       sources.apple_max_tracks)      set_default AW_APPLE_MAX_TRACKS "$val" ;;
       audio.light)              set_default AW_LIGHT "$val" ;;
+      audio.max)                set_default AW_MAX "$val" ;;
       audio.quality)            set_default AW_QUALITY "$val" ;;
       audio.bitrate)            set_default AW_BITRATE "$val" ;;
       audio.frame_ms)           set_default AW_FRAME_MS "$val" ;;

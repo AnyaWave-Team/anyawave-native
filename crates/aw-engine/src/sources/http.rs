@@ -12,11 +12,14 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
 use super::{shortcut, soundcloud, AUDIUS_HOST};
+use crate::cpushare;
 
 /// most bytes taken from the connection at once (a TLS record is never longer)
 const CHUNK: usize = 16 * 1024;
 const AHEAD_MIN: usize = 256 * 1024;
 const AHEAD_MAX: usize = 1024 * 1024;
+/// the max mode takes a song into memory as fast as it comes, so much of it at most: a FLAC of ten minutes or more
+const WHOLE_MAX: u64 = 96 << 20;
 const WAITS_MS: [u64; 4] = [150, 400, 1000, 2000];
 
 type Body = Box<dyn Read + Send + Sync>;
@@ -119,9 +122,10 @@ fn ahead_ring(size: usize) -> (Feed, Ahead) {
 fn refill_at(size: usize) -> usize { size - (size / 4).max(1) }
 
 /// How much is downloaded in front of the decoder: 1/16 of the file (about 15 s of a 4 minute song, whatever its
-/// bitrate) within limits, and never more than is left of it.
-fn ahead_size(len: Option<u64>, pos: u64) -> usize {
+/// bitrate) within limits, and never more than is left of it. `whole`: all of it.
+fn ahead_size(len: Option<u64>, pos: u64, whole: bool) -> usize {
     match len {
+        Some(l) if whole => l.saturating_sub(pos).min(WHOLE_MAX) as usize,
         Some(l) => (l / 16).clamp(AHEAD_MIN as u64, AHEAD_MAX as u64).min(l.saturating_sub(pos)) as usize,
         None => AHEAD_MIN,
     }
@@ -148,7 +152,7 @@ impl Ahead {
 
 /// Start the download thread at byte `pos`. `first` = an already open response body for that position.
 fn spawn_ahead(url: String, len: Option<u64>, seekable: bool, mut pos: u64, first: Option<Body>) -> io::Result<Ahead> {
-    let (tx, ahead) = ahead_ring(ahead_size(len, pos));
+    let (tx, ahead) = ahead_ring(ahead_size(len, pos, cpushare::max() && !cpushare::is_background()));
     std::thread::Builder::new().name("aw-http".into()).stack_size(512 * 1024).spawn(move || {
         let mut rd: Option<Body> = first;
         let mut fails = 0usize;
@@ -457,7 +461,7 @@ fn wait_live(fails: &mut usize, tx: &Feed) -> bool {
 }
 
 fn spawn_live(agent: ureq::Agent, url: String, first: Body) -> io::Result<Ahead> {
-    let (tx, ahead) = ahead_ring(ahead_size(None, 0));
+    let (tx, ahead) = ahead_ring(ahead_size(None, 0, false));
     std::thread::Builder::new().name("aw-live".into()).stack_size(512 * 1024).spawn(move || {
         let mut rd: Option<Body> = Some(first);
         let mut fails = 0usize;      // failures in a row: reset as soon as audio arrives again
@@ -818,10 +822,13 @@ mod ahead_tests {
 
     #[test]
     fn the_download_stays_about_15_seconds_ahead() {
-        assert_eq!(ahead_size(Some(3_840_000), 0), AHEAD_MIN);        // 4 min at 128 kbps
-        assert_eq!(ahead_size(Some(9_600_000), 0), 600_000);          // 4 min at 320 kbps
-        assert_eq!(ahead_size(Some(40_000_000), 0), AHEAD_MAX);       // FLAC
-        assert_eq!(ahead_size(Some(3_840_000), 3_839_000), 1000);     // the end of a file
-        assert_eq!(ahead_size(None, 0), AHEAD_MIN);
+        assert_eq!(ahead_size(Some(3_840_000), 0, false), AHEAD_MIN);        // 4 min at 128 kbps
+        assert_eq!(ahead_size(Some(9_600_000), 0, false), 600_000);          // 4 min at 320 kbps
+        assert_eq!(ahead_size(Some(40_000_000), 0, false), AHEAD_MAX);       // FLAC
+        assert_eq!(ahead_size(Some(3_840_000), 3_839_000, false), 1000);     // the end of a file
+        assert_eq!(ahead_size(None, 0, false), AHEAD_MIN);
+        // the max mode takes all of it, but no endless stream
+        assert_eq!((ahead_size(Some(40_000_000), 0, true), ahead_size(Some(40_000_000), 30_000_000, true)), (40_000_000, 10_000_000));
+        assert_eq!((ahead_size(Some(1 << 40), 0, true) as u64, ahead_size(None, 0, true)), (WHOLE_MAX, AHEAD_MIN));
     }
 }

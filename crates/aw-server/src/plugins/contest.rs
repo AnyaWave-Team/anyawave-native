@@ -5,7 +5,9 @@
 //!
 //! No thread is waited for: one that hangs on a silent server ends on its own, and what it finds then is not used.
 use super::{archive, resolve::Cand, soundcheck::{Found, Reference}};
+use aw_engine::cpushare;
 use std::{
+    cmp::Ordering::{Equal, Greater, Less},
     collections::{HashSet, VecDeque},
     sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -61,6 +63,8 @@ struct Inner {
     near: Option<Found>,
     /// there is a clear copy, but of low quality: so many others are still listened to
     spare: Option<usize>,
+    /// how low it is: only what is better than that is still of use
+    bar: u8,
     /// links of uploads that were heard and are not the song
     refused: HashSet<String>,
     /// answer of the search by name
@@ -73,14 +77,16 @@ struct Inner {
 
 /// how many others are heard when the clear copy is one of low quality
 const SPARE: usize = 5;
+/// the same in the max mode
+const SPARE_MAX: usize = 10;
 /// A copy of low quality has to be closer to the song than another one by this much (see `soundcheck::cost`)
 const LOW_COST: f32 = 0.04;
 
 fn better(f: &Found, old: &Found) -> bool {
-    match (f.low, old.low) {
-        (false, true) => f.clear || f.cost < old.cost + LOW_COST,
-        (true, false) => !old.clear && f.cost + LOW_COST < old.cost,
-        _ => f.cost < old.cost,
+    match f.low.cmp(&old.low) {
+        Less => f.clear || f.cost < old.cost + LOW_COST,
+        Greater => !old.clear && f.cost + LOW_COST < old.cost,
+        Equal => f.cost < old.cost,
     }
 }
 
@@ -145,13 +151,13 @@ impl Contest {
     }
 
     /// Waits until the extra source is needed: a player waits, nothing was found by name, or all the rest was heard. false:
-    /// it is not, there is a copy at the right speed.
+    /// it is not, there is a copy at the right speed. (The max mode asks for a better one too.)
     pub fn needs_more(&self) -> bool {
         let mut s = self.lock();
         loop {
             if s.ended { return false; }
             let all = s.rules.is_some() && s.searching[0] == 0 && s.hearing[0] == 0 && s.waiting(0) == 0;
-            if all || s.hurried || matches!(s.named, Some(Err(_))) { return s.copy.as_ref().is_none_or(|c| c.respeeded); }
+            if all || s.hurried || matches!(s.named, Some(Err(_))) { return s.copy.as_ref().is_none_or(|c| c.respeeded || (c.low > 0 && cpushare::max())); }
             s = self.changed.wait(s).unwrap_or_else(|p| p.into_inner());
         }
     }
@@ -165,7 +171,7 @@ impl Contest {
     /// Uploads that may be the song, the likeliest first. Those already known are left out.
     fn offer(self: &Arc<Self>, cands: &[Cand]) {
         let mut s = self.lock();
-        for c in cands { if !(c.low && s.spare.is_some()) && s.seen.insert((c.url.clone(), c.speed.to_bits())) { if c.speed != 1.0 { s.last.push_back(c.clone()) } else { s.queue[kind(c)].push_back(c.clone()) } } }
+        for c in cands { if !(s.spare.is_some() && c.low >= s.bar) && s.seen.insert((c.url.clone(), c.speed.to_bits())) { if c.speed != 1.0 { s.last.push_back(c.clone()) } else { s.queue[kind(c)].push_back(c.clone()) } } }
         self.listen(&mut s);
     }
 
@@ -214,10 +220,11 @@ impl Contest {
         s.hearing[k] -= 1;
         match r {
             Ok(Some(f)) => {
-                s.ended |= f.clear && !f.low;
-                if f.clear && f.low && s.spare.is_none() {
-                    s.spare = Some(SPARE);
-                    for q in &mut s.queue { q.retain(|c| !c.low); }
+                s.ended |= f.clear && f.low == 0;
+                if f.clear && f.low > 0 && (s.spare.is_none() || f.low < s.bar) {
+                    s.spare.get_or_insert(if cpushare::max() { SPARE_MAX } else { SPARE });
+                    s.bar = f.low;
+                    for q in &mut s.queue { q.retain(|c| c.low < f.low); }
                 }
                 let place = if f.copy { &mut s.copy } else { &mut s.near };
                 if place.as_ref().is_none_or(|old| better(&f, old)) { *place = Some(f); }
@@ -309,7 +316,7 @@ mod tests {
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
-    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes: 0, low: false } }
+    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes: 0, low: 0 } }
 
     /// "copy 100 0.05": after 100 ms a copy at this distance; also "near", "other" and "error"
     fn ear(_: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
@@ -347,11 +354,28 @@ mod tests {
     }
 
     #[test]
+    fn the_better_the_copy_the_less_is_still_heard() {
+        // the max mode: 2 = 96 kbit/s, 1 = what most uploads have, 0 = as good as it gets
+        let run = |urls: &[(&str, u8)]| {
+            let c = Contest::new(ear, 1, MS(3_000));
+            let search = c.search();
+            search.offer(&urls.iter().map(|(u, low)| Cand { low: *low, ..cand(u) }).collect::<Vec<_>>());
+            search.done();
+            c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+            c.outcome()
+        };
+        let o = run(&[("copy 1 0.01", 2), ("copy 1 0.02", 2), ("copy 1 0.03", 1), ("copy 1 0.04", 1), ("copy 1 0.05", 0), ("copy 1 0.001", 0)]);
+        assert_eq!((o.copy.unwrap().url.as_str(), o.heard), ("copy 1 0.05", 3), "one of each, and the best ends it");
+        let o = run(&[("copy 1 0.03", 1), ("copy 1 0.01", 2), ("other 1", 0)]);
+        assert_eq!((o.copy.unwrap().url.as_str(), o.heard), ("copy 1 0.03", 2), "nothing better came");
+    }
+
+    #[test]
     fn a_copy_of_low_quality_is_taken_only_when_there_is_no_better_one() {
         let run = |low: &[&str], urls: &[&str]| {
             let c = Contest::new(ear, 1, MS(1500));
             let search = c.search();
-            search.offer(&urls.iter().map(|u| Cand { low: low.contains(u), ..cand(u) }).collect::<Vec<_>>());
+            search.offer(&urls.iter().map(|u| Cand { low: low.contains(u) as u8, ..cand(u) }).collect::<Vec<_>>());
             search.done();
             c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
             let o = c.outcome();
@@ -368,7 +392,7 @@ mod tests {
         let c = Contest::new(ear, 1, MS(1500));
         c.set_named(Ok("by name".into()));
         let search = c.search();
-        search.offer(&[Cand { low: true, ..cand(l) }, cand("copy 900 0.01")]);
+        search.offer(&[Cand { low: 1, ..cand(l) }, cand("copy 900 0.01")]);
         search.done();
         c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
         let t = Instant::now();

@@ -40,12 +40,23 @@ pub struct Print {
     bands: Vec<[f32; 4]>,
     /// seconds per entry of `bands`
     meter_s: f64,
+    /// energy per Hz of 1 to 10 kHz, then of each kHz from 14 to 20, all of the audio together. Only in the max mode
+    air: [f64; 7],
 }
+
+/// this far below the usual level (dB) there is nothing worth having
+const NO_AIR_DB: f64 = -55.0;
 
 impl Print {
     /// how many prints long the audio is
     fn len(&self) -> usize { self.bits.len() * self.every }
     pub fn seconds(&self) -> f64 { self.len() as f64 * HOP as f64 / RATE }
+    /// How high the sound goes, in kHz: 14 (or less) to 20. That tells what an upload has been through, whatever its bitrate
+    /// says: MP3 with 128 kbit/s ends at 16 kHz, and it does so for ever, also as a FLAC. 0: not measured.
+    pub fn top_khz(&self) -> u8 {
+        if self.air[0] <= 0.0 { return 0; }
+        14 + self.air[1..].iter().take_while(|e| 10.0 * (*e / self.air[0]).max(1e-12).log10() >= NO_AIR_DB).count() as u8
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +69,8 @@ pub struct Match {
     pub bass_db: f32,
     pub presence_db: f32,
     pub treble_db: f32,
+    /// how high the upload goes, see `Print::top_khz`
+    pub top_khz: u8,
 }
 
 struct Printer {
@@ -78,6 +91,14 @@ struct Printer {
     meter_fft: Arc<dyn RealToComplex<f32>>,
     meter_window: Vec<f32>,
     meter_edges: [(usize, usize); 4],
+    /// the bands of `Print::air`; empty: not wanted. One above what the sample rate can hold is empty too
+    air_edges: Vec<(usize, usize)>,
+}
+
+fn air_edges(rate: u32) -> Vec<(usize, usize)> {
+    let bin = |hz: usize| hz * METER / rate as usize;
+    // a quarter of each band is left out: what is just below a limit reaches a few bins over it
+    std::iter::once((1_000, 10_000)).chain((14..20).map(|k| (k * 1000 + 250, k * 1000 + 1000))).map(|(a, b)| if b * 2 <= rate as usize { (bin(a), bin(b)) } else { (0, 0) }).collect()
 }
 
 fn hann(n: usize) -> Vec<f32> { (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()).collect() }
@@ -165,6 +186,7 @@ impl Printer {
             edges: (0..=33).map(|i| (300.0 * (2000f32 / 300.0).powf(i as f32 / 33.0) * WIN as f32 / RATE as f32) as usize).collect(),
             prev: [0.0; 33], nr: 0, meter_in: Vec::new(), meter_fft: planner.plan_fft_forward(METER), meter_window: hann(METER),
             meter_edges: BANDS.map(|(a, b)| (bin(a), bin(b))),
+            air_edges: if crate::cpushare::max() { air_edges(rate) } else { Vec::new() },
         }
     }
 
@@ -215,6 +237,7 @@ impl Printer {
             windowed(&mut b, &self.meter_in[at..at + METER], &self.meter_window);
             if self.meter_fft.process(&mut b, &mut spec).is_ok() {
                 self.out.bands.push(self.meter_edges.map(|(a, z)| energy(&spec, a, z)));
+                for (sum, (a, z)) in self.out.air.iter_mut().zip(&self.air_edges) { if z > a { *sum += energy(&spec, *a, *z) as f64 / (z - a) as f64; } }
             }
             at += METER;
         }
@@ -353,7 +376,7 @@ fn matched(r: &Print, prints: usize, c: &Print, distance: f32, at: usize) -> Mat
     let (at_s, len_s) = (at as f64 * HOP as f64 / RATE, prints as f64 * HOP as f64 / RATE);
     let (a, b) = (band_levels(r, 0.0, len_s), band_levels(c, at_s, len_s));
     let db = |i: usize| (10.0 * ((b[i] / b[1]) / (a[i] / a[1])).log10()).clamp(-99.0, 99.0);
-    Match { distance, at_s: at_s as f32, bass_db: db(0), presence_db: db(2), treble_db: db(3) }
+    Match { distance, at_s: at_s as f32, bass_db: db(0), presence_db: db(2), treble_db: db(3), top_khz: c.top_khz() }
 }
 
 /// prints of the start of the preview (8 s) that must show up by `give_up_s`, and how well
@@ -539,7 +562,7 @@ fn taste_at(r: &Print, (src, ext): Source, speeds: &[f64], lim: &Limits) -> Resu
     // a piece lies in the preview if that begins at most `step` before it
     let step = ref_s - TASTE_S - 1.0;
     let latest = (lim.max_s - ref_s - 2.0).min(lim.give_up_s - 10.0);
-    let mut best = (Match { distance: 0.5, at_s: 0.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0 }, usual);
+    let mut best = (Match { distance: 0.5, at_s: 0.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz: 0 }, usual);
     let mut at = step;
     while at - step <= latest && tape.go_to(at * usual, lim)? {
         let Some((t, pieces)) = tape.listen(&mut dec, &some, TASTE_S - WIN as f64 / RATE, lim, |_| true)? else { break };
@@ -643,6 +666,30 @@ mod tests {
         let c = print(upload, rate, EVERY);
         let (d, at) = slide(&Combs::new(&preview.bits), &c, 0).unwrap();
         matched(preview, preview.bits.len(), &c, d, at)
+    }
+
+    #[test]
+    fn how_high_an_upload_goes_is_measured() {
+        // noise, a little of it above a limit
+        let print = |rate: u32, limit_khz: usize| {
+            let mut p = Printer::new(rate, 1);
+            p.air_edges = air_edges(rate);
+            let mut seed = 1u32;
+            let mut plan = realfft::RealFftPlanner::<f32>::new();
+            let (to, back) = (plan.plan_fft_forward(65_536), plan.plan_fft_inverse(65_536));
+            for _ in 0..3 {
+                let mut x: Vec<f32> = (0..65_536).map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed as f32 / u32::MAX as f32 - 0.5 }).collect();
+                let mut f = to.make_output_vec();
+                to.process(&mut x, &mut f).unwrap();
+                for c in f.iter_mut().skip(limit_khz * 1000 * 65_536 / rate as usize) { *c *= 1e-4; }
+                back.process(&mut f, &mut x).unwrap();
+                p.push(&x.iter().map(|v| v / 65_536.0).collect::<Vec<_>>(), 1);
+            }
+            p.out.top_khz()
+        };
+        assert_eq!([(44_100, 16), (44_100, 19), (44_100, 22), (48_000, 17), (96_000, 40)].map(|(r, l)| print(r, l)), [16, 19, 20, 17, 20]);
+        assert_eq!((print(44_100, 12), print(32_000, 16)), (14, 16), "no higher than the sample rate allows");
+        assert_eq!(Printer::new(44_100, 1).out.top_khz(), 0, "not measured outside of the max mode");
     }
 
     #[test]

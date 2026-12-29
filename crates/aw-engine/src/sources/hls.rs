@@ -6,6 +6,7 @@
 //! so waiting for the network never starves the audio buffer. Every request is retried up to 3 times with a
 //! growing pause, and a segment whose download breaks half-way is downloaded again.
 use super::{fmp4, soundcloud};
+use crate::cpushare;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -15,6 +16,8 @@ use std::time::Duration;
 const MAX_SEGMENT: u64 = 16 * 1024 * 1024;
 /// how many finished segments may wait in front of the decoder
 const AHEAD_SEGMENTS: usize = 3;
+/// the same in the max mode: all of a song, or a quarter of an hour of a mix (about 20 MB)
+const AHEAD_SEGMENTS_MAX: usize = 90;
 /// pauses before retry 1, 2, 3 of a request
 const WAITS_MS: [u64; 3] = [250, 600, 1500];
 /// how often the body of one segment is downloaded again when the connection breaks while reading it
@@ -140,7 +143,7 @@ impl HlsReader {
         let len_ms = length_of(&text, segs.len());
 
         // download thread: stays up to AHEAD_SEGMENTS segments in front of the decoder
-        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(AHEAD_SEGMENTS);
+        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(if cpushare::max() && !cpushare::is_background() { AHEAD_SEGMENTS_MAX } else { AHEAD_SEGMENTS });
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         std::thread::Builder::new().name("aw-hls".into()).stack_size(512 * 1024).spawn(move || {

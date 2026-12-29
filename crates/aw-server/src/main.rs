@@ -271,6 +271,17 @@ async fn serve(core: Option<String>) {
         bootlog::ok_say("Light mode (AW_LIGHT)", &format!("on: {kbps} kbit/s with the least work (AW_QUALITY is not used), one core, fewer searches ahead"),
             &say!(en: "Light mode is on: {kbps} kbit/s to Discord, as little CPU as possible", th: "เปิดโหมดเบา: ส่งเข้า Discord {kbps} kbps ใช้ CPU น้อยที่สุด", es: "Modo ligero activado: {kbps} kbit/s a Discord, con la menor CPU posible"));
     }
+    if aw_engine::cpushare::max() {
+        let c = aw_engine::producer::cfg();
+        let kbps = c.bitrate / 1000;
+        bootlog::ok_say("Max mode (AW_MAX)", &format!("on: {kbps} kbit/s at complexity {}, lossless originals, no peak is cut off, whole songs in memory (AW_QUALITY and AW_SONG_CACHE_MB are not used)", c.complexity),
+            &say!(en: "Max mode is on: the best sound there is, {kbps} kbit/s to Discord. It takes more CPU, memory and traffic", th: "เปิดโหมด max: เสียงดีที่สุดเท่าที่ทำได้ ส่งเข้า Discord {kbps} kbps ใช้ CPU แรม และเน็ตมากขึ้น", es: "Modo max activado: el mejor sonido posible, {kbps} kbit/s a Discord. Usa más CPU, memoria y tráfico"));
+    } else if aw_engine::cpushare::max_wanted() {
+        let light = aw_engine::cpushare::light();
+        bootlog::warn("Max mode (AW_MAX)", if light { "not used: the light mode is on (AW_LIGHT)" } else { "not used: this host has less than half a core" },
+            &if light { say!(en: "Max mode stays off because light mode is on: choose one of them", th: "ไม่ได้เปิดโหมด max เพราะเปิดโหมดเบาอยู่ เลือกได้อย่างเดียว", es: "El modo max queda apagado porque el modo ligero está activado: elige uno") }
+             else { say!(en: "Max mode stays off: this host has too little CPU for it", th: "ไม่ได้เปิดโหมด max เพราะเครื่องนี้มี CPU น้อยเกินไป", es: "El modo max queda apagado: este servidor tiene muy poca CPU") });
+    }
     if let Some(c) = &core { bootlog::ok("All threads on one core (AW_ONE_CORE)", c); }
     let stop = Arc::new(AtomicBool::new(false));
     let n = if aw_engine::cpushare::thrifty() { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4) };
@@ -1165,8 +1176,8 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     let tx2 = tx.clone();
-    // The light mode sends MP3 as it is too. So it has to see the source before it can say what comes
-    let (told, kind) = if aw_engine::cpushare::light() && tier == Tier::High {
+    // The light and the max mode send MP3 as it is too. So they have to see the source before they can say what comes
+    let (told, kind) = if hifi::mp3_as_it_is() && tier == Tier::High {
         let (t, k) = tokio::sync::oneshot::channel();
         (Some(Box::new(move |c, l| { let _ = t.send((c, l)); }) as hifi::Told), Some(k))
     } else { (None, None) };
