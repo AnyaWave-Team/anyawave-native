@@ -16,7 +16,10 @@ chacha20poly1305.workspace = true
 socket2.workspace = true
 libc.workspace = true
 rtrb.workspace = true
-davey = "0.2"          # Discord DAVE (MLS) E2EE, MIT, pure Rust. 0.2 = prepare/execute transition model (needs Rust 1.85+, edition 2024)
+# Discord DAVE (MLS) E2EE, MIT, pure Rust. 0.2 = prepare/execute transition model.
+# Pinned to the commit after 0.2.1 that moves to OpenMLS 0.10 and p256 0.14 (security fixes, not on crates.io yet; needs Rust 1.94).
+# Go back to a plain version once a release newer than 0.2.1 is out.
+davey = { git = "https://github.com/Snazzah/davey", rev = "7ef629cb023959777cb904712e12240d45b110e5" }
 
 [dev-dependencies]
 audiopus_sys = "0.2"   # the tests decode what was joined

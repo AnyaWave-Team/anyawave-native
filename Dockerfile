@@ -1,5 +1,5 @@
 # ---------- build stage ----------
-FROM rust:1.91-bookworm AS build
+FROM rust:1.100-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake pkg-config libopus-dev clang \
     && rm -rf /var/lib/apt/lists/*
