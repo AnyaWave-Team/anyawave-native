@@ -146,6 +146,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_CPU_LIMIT` | อ่านจากคอนเทนเนอร์ | จำนวนคอร์ที่ใช้ได้ เช่น `0.1` ต่ำกว่า `0.5` = โหมดเครื่องเล็ก (`0` = ไม่จำกัด) |
 | `AW_SONG_CACHE_MB` | เครื่องเล็ก: 1/4 ของแรม ไม่เกิน `128` / โหมดเบา: `32` / เครื่องอื่น: `0` | แรมสำหรับเก็บเพลงที่แปลงแล้ว เพลงเดียวกันแปลงครั้งเดียว ใช้ร่วมกันทุกห้อง (`0` = ปิด ไม่มีการเขียนลงดิสก์) |
 | `AW_ONE_CORE` | `1` | เฉพาะเครื่องเล็กและโหมดเบา: ให้ทุกเธรดอยู่คอร์เดียว ใช้ CPU น้อยลง โหมดเบาจะใช้คอร์อื่นเพิ่มเองเมื่อคอร์นั้นเกือบเต็ม (`0` = ปิด) |
+| `AW_KEEP_WARM_MIN` | `30` | QQ Music และ JOOX อยู่ไกล เซิร์ฟเวอร์จะเปิดการเชื่อมต่อค้างไว้กี่นาทีหลังลิงก์ล่าสุด (หรือหลังเปิดเซิร์ฟเวอร์) ลิงก์จึงโหลดเร็วขึ้นราว 1 วินาที (`0` = ปิด) |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -306,6 +307,7 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `AW_CPU_LIMIT` | read from the container | Cores the server may use, for example `0.1`. Below `0.5` = small host mode (`0` = no limit) |
 | `AW_SONG_CACHE_MB` | small host: 1/4 of the memory, `128` at most / light mode: `32` / others: `0` | Memory for encoded songs: a song is encoded once and shared by all rooms (`0` = off; nothing is written to disk) |
 | `AW_ONE_CORE` | `1` | Small hosts and the light mode only: all threads stay on one core, which takes less CPU. The light mode takes more cores by itself once that one is nearly full (`0` = off) |
+| `AW_KEEP_WARM_MIN` | `30` | QQ Music and JOOX are far away: for how many minutes after the last link (or the start) a connection to them is kept, which makes links up to a second faster (`0` = off) |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot

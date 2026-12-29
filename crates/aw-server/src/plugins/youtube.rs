@@ -11,7 +11,7 @@ use super::util::{clock_ms, collect_key, get, get_follow, json_after, meta_track
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use serde_json::{json, Value};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct YouTube;
@@ -89,50 +89,91 @@ fn fetch_page(url: &str, marker: &str) -> Result<String, String> {
 
 fn is_bot_check(reason: &str) -> bool { reason.to_ascii_lowercase().contains("not a bot") }
 
-/// When YouTube last asked this server to prove that it is not a bot. It then asks at every video, for hours or days: asking
-/// for the video page first is most of a second for nothing. It is tried again after `CHECK_LASTS`.
-static BOT_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+/// Whether YouTube asks this server to prove that it is not a bot, and since when that is known. When it does, it asks at
+/// every video, for hours or days: the page of a video is most of a second for nothing then.
+static BOT_CHECK: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+/// after this time it is looked at again
 const CHECK_LASTS: Duration = Duration::from_secs(600);
 
-fn video(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
-    let checked = BOT_CHECK.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < CHECK_LASTS);
-    if checked {
-        // without a length it may be live, and what is wrong with a video only its page says
-        if let Ok(m) = named_elsewhere(a, id) { if m.length_ms > 0 { return Ok(m); } }
-    }
-    let page = fetch_page(&format!("https://www.youtube.com/watch?v={id}&hl=en"), "ytInitialPlayerResponse = ");
-    if let Ok(h) = &page {
-        if let Some(pr) = json_after(h, "ytInitialPlayerResponse = ") {
-            let d = &pr["videoDetails"];
-            if let Some(title) = d["title"].as_str() {
-                if d["isLive"].as_bool().unwrap_or(false) { return Err("youtube: live streams are not supported".into()); }
-                let secs = d["lengthSeconds"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                let art = d["thumbnail"]["thumbnails"].as_array()
-                    .and_then(|t| t.last())
-                    .and_then(|t| t["url"].as_str())
-                    .map(|s| s.split('?').next().unwrap_or(s).to_string())
-                    .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
-                return Ok(Meta {
-                    identifier: id.into(), title: title.into(),
-                    author: d["author"].as_str().unwrap_or("Unknown").into(),
-                    length_ms: secs * 1000, uri: watch_url(id), artwork: Some(art), isrc: None,
-                });
-            }
-            // "prove you are not a bot" is about this server, not the video: oEmbed below can still name it
-            if let Some(reason) = pr["playabilityStatus"]["reason"].as_str() {
-                if !is_bot_check(reason) { return Err(format!("youtube: {reason}")); }
-                *BOT_CHECK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+/// None: not known (the server has just started, or the last check is long ago)
+fn asks_for_check() -> Option<bool> {
+    let g = BOT_CHECK.lock().unwrap_or_else(|p| p.into_inner());
+    g.filter(|(asks, at)| !asks || at.elapsed() < CHECK_LASTS).map(|(asks, _)| asks)
+}
+
+/// why the page of a video did not say what it is
+enum NoPage { Video(String), Server(String) }
+
+fn video(id: &str) -> Result<Meta, String> { soonest(id, asks_for_check(), from_page, named_elsewhere) }
+
+fn soonest(id: &str, asks_for_check: Option<bool>, from_page: fn(&str) -> Result<Meta, NoPage>, elsewhere: fn(&str) -> Result<Meta, String>) -> Result<Meta, String> {
+    // (page, elsewhere). Both ways at the same time while it is not known which one works.
+    let first = match asks_for_check { Some(false) => (true, false), Some(true) => (false, true), None => (true, true) };
+    let mut page = None;
+    let mut named = None;
+    for (want_page, want_named) in [first, (true, true)] {
+        let (tx, rx) = mpsc::channel();
+        let quiet = cpushare::is_background();
+        let ask = |is_page: bool| {
+            let (tx, id) = (tx.clone(), id.to_string());
+            let run = move || {
+                if quiet { cpushare::set_background(); }
+                let _ = tx.send(if is_page { Answer::Page(from_page(&id)) } else { Answer::Named(elsewhere(&id)) });
+            };
+            let _ = std::thread::Builder::new().name("aw-youtube".into()).stack_size(1 << 20).spawn(run);
+        };
+        if want_page && page.is_none() { ask(true); }
+        if want_named && named.is_none() { ask(false); }
+        drop(tx);
+        // the first good answer is taken, the other one is not waited for
+        for answer in rx {
+            match answer {
+                Answer::Page(Ok(m)) => return Ok(m),
+                Answer::Page(Err(NoPage::Video(why))) => return Err(why),
+                Answer::Page(Err(NoPage::Server(why))) => page = Some(why),
+                // without a length it may be live, and what is wrong with a video only its page says
+                Answer::Named(Ok(m)) if m.length_ms > 0 => return Ok(m),
+                Answer::Named(r) => named = Some(r),
             }
         }
     }
-    named_elsewhere(a, id).map_err(|e| match &page {
-        Err(p) => format!("youtube: video unavailable ({p}; oEmbed: {e})"),
-        Ok(_) => format!("youtube: video unavailable ({e})"),
-    })
+    let page = page.unwrap_or_default();
+    named.unwrap_or_else(|| Err("no answer".into())).map_err(|e| if page.is_empty() { format!("youtube: video unavailable ({e})") } else { format!("youtube: video unavailable ({page}; oEmbed: {e})") })
+}
+
+enum Answer { Page(Result<Meta, NoPage>), Named(Result<Meta, String>) }
+
+fn from_page(id: &str) -> Result<Meta, NoPage> {
+    let html = fetch_page(&format!("https://www.youtube.com/watch?v={id}&hl=en"), "ytInitialPlayerResponse = ").map_err(NoPage::Server)?;
+    let pr = json_after(&html, "ytInitialPlayerResponse = ").ok_or_else(|| NoPage::Server(String::new()))?;
+    let known = |asks| *BOT_CHECK.lock().unwrap_or_else(|p| p.into_inner()) = Some((asks, Instant::now()));
+    let d = &pr["videoDetails"];
+    if let Some(title) = d["title"].as_str() {
+        known(false);
+        if d["isLive"].as_bool().unwrap_or(false) { return Err(NoPage::Video("youtube: live streams are not supported".into())); }
+        let secs = d["lengthSeconds"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let art = d["thumbnail"]["thumbnails"].as_array()
+            .and_then(|t| t.last())
+            .and_then(|t| t["url"].as_str())
+            .map(|s| s.split('?').next().unwrap_or(s).to_string())
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+        return Ok(Meta {
+            identifier: id.into(), title: title.into(),
+            author: d["author"].as_str().unwrap_or("Unknown").into(),
+            length_ms: secs * 1000, uri: watch_url(id), artwork: Some(art), isrc: None,
+        });
+    }
+    // "prove you are not a bot" is about this server, not the video: it can still be named elsewhere
+    match pr["playabilityStatus"]["reason"].as_str() {
+        Some(reason) if is_bot_check(reason) => { known(true); Err(NoPage::Server(String::new())) }
+        Some(reason) => Err(NoPage::Video(format!("youtube: {reason}"))),
+        None => Err(NoPage::Server(String::new())),
+    }
 }
 
 /// The video without its page: named by oEmbed (which does not go through the consent page), its length from the search page.
-fn named_elsewhere(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
+fn named_elsewhere(id: &str) -> Result<Meta, String> {
+    let a = &sc::agent();
     let (o, length_ms) = std::thread::scope(|s| {
         let quiet = cpushare::is_background();
         let length = s.spawn(move || { if quiet { cpushare::set_background(); } length_from_search(id) });
@@ -371,7 +412,6 @@ impl Plugin for YouTube {
         if let Some(q) = id.strip_prefix("ytsearch:").or_else(|| id.strip_prefix("ytmsearch:")) {
             return search_with_fallback(q.trim());
         }
-        let a = sc::agent();
         let list = query_param(id, "list").filter(|l| valid_id(l));
         if let Some(v) = video_id(id).filter(|v| valid_id(v)) {
             if let Some(l) = list.filter(|_| open_list_of_video()) {
@@ -383,7 +423,7 @@ impl Plugin for YouTube {
                     Err(e) => tracing::debug!("youtube: list {l} of {v}: {e}"),
                 }
             }
-            return video(&a, &v).map(|m| Loaded::Track(meta_track("youtube", &m)));
+            return video(&v).map(|m| Loaded::Track(meta_track("youtube", &m)));
         }
         if let Some(l) = list { return playlist(&l); }
         if let Some(c) = channel_path(id) { return channel(&c); }
@@ -418,6 +458,39 @@ mod tests {
         assert!(!valid_id("abc/../x"));
         assert!(!valid_id("a b c d e"));
         assert!(!valid_id("abc"));
+    }
+
+    #[test]
+    fn a_video_is_named_by_whoever_answers_first() {
+        fn meta(author: &str, length_ms: u64) -> Meta { Meta { identifier: "x".into(), title: "T".into(), author: author.into(), length_ms, uri: String::new(), artwork: None, isrc: None } }
+        fn wait(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
+        type Page = fn(&str) -> Result<Meta, NoPage>;
+        type Named = fn(&str) -> Result<Meta, String>;
+        let page: Page = |_| { wait(150); Ok(meta("page", 1000)) };
+        let check: Page = |_| { wait(150); Err(NoPage::Server(String::new())) };
+        let gone: Page = |_| Err(NoPage::Video("youtube: Video unavailable".into()));
+        let named: Named = |_| { wait(20); Ok(meta("named", 1000)) };
+        let slow: Named = |_| { wait(600); Ok(meta("named", 1000)) };
+        let no_length: Named = |_| Ok(meta("named", 0));
+        let nothing: Named = |_| Err("HTTP 404".into());
+        let never: Page = |_| panic!("not asked for");
+        let who = |known, p, n| { let t = Instant::now(); (soonest("x", known, p, n).map(|m| m.author), t.elapsed().as_millis()) };
+        // not known yet: the first good answer, without waiting for the other
+        let (r, ms) = who(None, page, slow);
+        assert!(r == Ok("page".into()) && ms < 500, "{r:?} {ms}");
+        let (r, ms) = who(None, check, named);
+        assert!(r == Ok("named".into()) && ms < 140, "{r:?} {ms}");
+        // it is known that the page only asks for a check: it is left alone, unless the length is missing
+        assert_eq!(who(Some(true), never, named).0, Ok("named".into()));
+        assert_eq!(who(Some(true), page, no_length).0, Ok("page".into()));
+        assert_eq!(who(Some(true), check, no_length).0, Ok("named".into()));
+        // the page works; when it stops to, the other way is taken
+        assert_eq!(who(Some(false), page, |_| panic!("not asked for")).0, Ok("page".into()));
+        assert_eq!(who(Some(false), check, named).0, Ok("named".into()));
+        // what is wrong with a video only its page says
+        assert_eq!(who(None, gone, nothing).0, Err("youtube: Video unavailable".into()));
+        assert_eq!(who(Some(true), gone, nothing).0, Err("youtube: Video unavailable".into()));
+        assert_eq!(who(None, check, nothing).0, Err("youtube: video unavailable (HTTP 404)".into()));
     }
 
     #[test]

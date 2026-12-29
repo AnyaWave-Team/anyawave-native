@@ -9,7 +9,7 @@
 //! AW_BANDCAMP_SEARCH_LENGTHS=off turns that off (faster search, but the length shows as 0:00).
 //! Limits: only `*.bandcamp.com` pages (artists with their own domain are not supported), and Bandcamp can answer
 //! with a browser-check page ("Client Challenge") to servers it does not like: the error then says so.
-use super::util::{get, path_segments, short_url};
+use super::util::{get, get_start, path_segments, short_url};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
@@ -118,8 +118,16 @@ fn tralbum_of(html: &str) -> Option<Value> {
     serde_json::from_str(&html_unescape(&body[..end])).ok()
 }
 
+/// is all of that block here? It ends in the first quarter of the page.
+fn has_tralbum(page: &[u8]) -> bool {
+    const MARK: &[u8] = b"data-tralbum=";
+    let Some(i) = page.windows(MARK.len()).position(|w| w == MARK) else { return false };
+    let block = &page[i + MARK.len()..];
+    block.first().is_some_and(|q| block[1..].contains(q))
+}
+
 fn fetch_page(a: &ureq::Agent, url: &str) -> Result<String, String> {
-    let html = get(a, url, &PAGE_HEADERS).map_err(|e| format!("bandcamp: {e}"))?;
+    let html = get_start(a, url, &PAGE_HEADERS, has_tralbum).map_err(|e| format!("bandcamp: {e}"))?;
     if html.contains(CHALLENGE) {
         return Err("bandcamp: Bandcamp answered with a browser check (Client Challenge) instead of the page. This server's IP or connection is not accepted right now".to_string());
     }
@@ -377,6 +385,15 @@ mod tests {
     fn html_entities_are_decoded() {
         assert_eq!(html_unescape("a &quot;b&quot; &amp; c &#39;d&#39; &lt;e&gt; &#233; &#xE9; &unknown; &"), "a \"b\" & c 'd' <e> é é &unknown; &");
         assert_eq!(html_unescape("no entities"), "no entities");
+    }
+
+    #[test]
+    fn a_page_is_read_up_to_the_end_of_its_block() {
+        let whole = page_with(&track_page());
+        let end = whole.find("\" src=").unwrap();
+        assert!(!has_tralbum(&whole.as_bytes()[..end]) && has_tralbum(&whole.as_bytes()[..=end]));
+        assert!(tralbum_of(&whole[..=end]).is_some() && tralbum_of(&whole[..end]).is_none());
+        assert!(!has_tralbum(b"<html>") && !has_tralbum(b"data-tralbum="));
     }
 
     #[test]

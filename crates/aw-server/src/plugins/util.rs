@@ -1,6 +1,7 @@
 //! Helpers shared by the plugins: HTTP, URL parsing, scraping.
 use aw_engine::sources::soundcloud::host_of;
 use serde_json::{json, Value};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
@@ -46,6 +47,26 @@ const RETRY_WINDOW: Duration = Duration::from_secs(4);
 /// GET as text. Tries up to 3 times on network errors, HTTP 429 and 5xx (short pauses); other HTTP errors fail at once.
 /// Error messages never contain the query string.
 pub fn get(a: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    get_and(a, url, headers, aw_engine::sources::soundcloud::body_text)
+}
+
+/// The start of a page, up to where `enough` finds what it needs (all of it when it does not).
+pub fn get_start(a: &ureq::Agent, url: &str, headers: &[(&str, &str)], enough: impl Fn(&[u8]) -> bool) -> Result<String, String> {
+    get_and(a, url, headers, |r| start_of(r.into_reader(), &enough))
+}
+
+/// What comes out of `r`, up to where `enough` is content with all that came so far.
+pub fn start_of(mut r: impl Read, enough: &impl Fn(&[u8]) -> bool) -> Result<String, String> {
+    let (mut b, mut part) = (Vec::with_capacity(64 << 10), [0u8; 16 << 10]);
+    while b.len() < 10 << 20 {
+        let n = r.read(&mut part).map_err(|e| e.to_string())?;
+        b.extend_from_slice(&part[..n]);
+        if n == 0 || enough(&b) { break; }
+    }
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+pub fn get_and(a: &ureq::Agent, url: &str, headers: &[(&str, &str)], read: impl Fn(ureq::Response) -> Result<String, String>) -> Result<String, String> {
     let t0 = Instant::now();
     for attempt in 0..3u64 {
         let mut req = a.get(url);
@@ -53,7 +74,7 @@ pub fn get(a: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Result<Strin
             req = req.set(k, v);
         }
         let err = match req.call() {
-            Ok(r) => return aw_engine::sources::soundcloud::body_text(r),
+            Ok(r) => return read(r),
             Err(ureq::Error::Status(c, _)) => {
                 let m = format!("GET {}: HTTP {c}", short_url(url));
                 if !(c == 429 || c >= 500) { return Err(m); }
@@ -250,6 +271,15 @@ pub fn text_of(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_start_of_a_page_is_read() {
+        let page = [vec![b'a'; 100_000], b"HERE".to_vec(), vec![b'b'; 900_000]].concat();
+        let got = start_of(&page[..], &|b: &[u8]| b.windows(4).any(|w| w == b"HERE")).unwrap();
+        assert!(got.contains("HERE") && got.len() < 150_000, "{}", got.len());
+        assert_eq!(start_of(&page[..], &|_: &[u8]| false).unwrap().len(), page.len());
+        assert_eq!(start_of(&b""[..], &|_: &[u8]| false).unwrap(), "");
+    }
 
     #[test]
     fn redirect_locations_are_made_absolute() {

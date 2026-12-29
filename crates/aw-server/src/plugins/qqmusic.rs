@@ -5,7 +5,7 @@
 //! Links (y.qq.com, i.y.qq.com, c6.y.qq.com share links): song (songDetail / playsong.html?songmid=), album,
 //! playlist, toplist and singer (top songs). Search: `qqsearch:` (also `qqmusicsearch:`).
 use super::util::{get, path_segments, query_param, meta_track, Meta};
-use super::{Loaded, Plugin};
+use super::{far::Far, Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -19,8 +19,12 @@ const SEARCH_URL: &str = "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp";
 const ALBUM_URL: &str = "https://i.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg";
 const PLAYLIST_URL: &str = "https://i.y.qq.com/qzone-music/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg";
 const TOPLIST_URL: &str = "https://i.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg";
+/// one song by its id; from here its answers take half as long as those of the gateway
+const SONG_URL: &str = "https://i.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg";
 const HEADERS: [(&str, &str); 2] = [("Referer", "https://y.qq.com/"), ("Accept", "application/json, text/plain, */*")];
 const MAX_TRACKS: usize = 100;
+/// songs, albums, playlists and toplists are all behind it
+pub static NEAR: Far = Far::new("https://i.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?format=json", 1);
 
 fn host_without_port(id: &str) -> String {
     sc::host_of(id).unwrap_or_default().split(':').next().unwrap_or("").to_string()
@@ -81,8 +85,13 @@ fn strip_jsonp(t: &str) -> &str {
     }
 }
 
-fn get_api(a: &ureq::Agent, url: &str) -> Result<Value, String> {
-    let t = get(a, url, &HEADERS).map_err(|e| format!("qqmusic: {e}"))?;
+fn get_api(a: &ureq::Agent, url: &str) -> Result<Value, String> { read_json(get(a, url, &HEADERS)) }
+
+/// the same for i.y.qq.com
+fn near_api(url: &str) -> Result<Value, String> { read_json(NEAR.get(url, &HEADERS)) }
+
+fn read_json(answer: Result<String, String>) -> Result<Value, String> {
+    let t = answer.map_err(|e| format!("qqmusic: {e}"))?;
     serde_json::from_str(strip_jsonp(&t)).map_err(|e| format!("qqmusic: the answer is not JSON ({e})"))
 }
 
@@ -144,7 +153,15 @@ fn tracks_of<'a>(songs: impl Iterator<Item = &'a Value>, cover: Option<&str>) ->
     songs.filter_map(|s| meta_of(s, cover)).take(MAX_TRACKS).map(|m| meta_track(SRC, &m)).collect()
 }
 
+/// None: not in this list, or it did not answer. The gateway is asked then.
+fn song_of_list(v: &Value, mid: &str) -> Option<Meta> {
+    v["data"].as_array()?.iter().find(|s| s["mid"] == mid).and_then(|s| meta_of(s, None)).filter(|m| m.length_ms > 0)
+}
+
 fn song(a: &ureq::Agent, mid: &str) -> Result<Loaded, String> {
+    if let Some(m) = near_api(&format!("{SONG_URL}?songmid={mid}&tpl=yqq_song_detail&format=json")).ok().and_then(|v| song_of_list(&v, mid)) {
+        return Ok(Loaded::Track(meta_track(SRC, &m)));
+    }
     let v = musicu(a, json!({"info": {"module": "music.pf_song_detail_svr", "method": "get_song_detail_yqq", "param": {"song_mid": mid, "song_type": 0}}}))?;
     let info = &v["info"];
     if info["code"].as_i64().unwrap_or(0) != 0 { return Err(format!("qqmusic: song lookup failed (code {})", info["code"])); }
@@ -152,24 +169,24 @@ fn song(a: &ureq::Agent, mid: &str) -> Result<Loaded, String> {
     meta_of(t, None).map(|m| Loaded::Track(meta_track(SRC, &m))).ok_or_else(|| "qqmusic: song not found (or not available)".to_string())
 }
 
-fn album(a: &ureq::Agent, mid: &str) -> Result<Loaded, String> {
-    let v = get_api(a, &format!("{ALBUM_URL}?albummid={mid}&format=json"))?;
+fn album(mid: &str) -> Result<Loaded, String> {
+    let v = near_api(&format!("{ALBUM_URL}?albummid={mid}&format=json"))?;
     let d = &v["data"];
     let tracks = tracks_of(d["list"].as_array().into_iter().flatten(), None);
     if tracks.is_empty() { return Err("qqmusic: the album has no tracks (not found?)".to_string()); }
     Ok(Loaded::Playlist { name: non_empty(d["name"].as_str()).unwrap_or("QQ Music album").to_string(), tracks })
 }
 
-fn playlist(a: &ureq::Agent, id: &str) -> Result<Loaded, String> {
-    let v = get_api(a, &format!("{PLAYLIST_URL}?type=1&json=1&utf8=1&onlysong=0&disstid={id}"))?;
+fn playlist(id: &str) -> Result<Loaded, String> {
+    let v = near_api(&format!("{PLAYLIST_URL}?type=1&json=1&utf8=1&onlysong=0&disstid={id}"))?;
     let cd = &v["cdlist"][0];
     let tracks = tracks_of(cd["songlist"].as_array().into_iter().flatten(), None);
     if tracks.is_empty() { return Err("qqmusic: the playlist is empty, private or not found".to_string()); }
     Ok(Loaded::Playlist { name: non_empty(cd["dissname"].as_str()).unwrap_or("QQ Music playlist").to_string(), tracks })
 }
 
-fn toplist(a: &ureq::Agent, id: &str) -> Result<Loaded, String> {
-    let v = get_api(a, &format!("{TOPLIST_URL}?type=toplist&topid={id}&format=json"))?;
+fn toplist(id: &str) -> Result<Loaded, String> {
+    let v = near_api(&format!("{TOPLIST_URL}?type=toplist&topid={id}&format=json"))?;
     let tracks = tracks_of(v["songlist"].as_array().into_iter().flatten().map(|i| &i["data"]), None);
     if tracks.is_empty() { return Err("qqmusic: the toplist is empty (not found?)".to_string()); }
     Ok(Loaded::Playlist { name: non_empty(v["topinfo"]["ListName"].as_str()).unwrap_or("QQ Music toplist").to_string(), tracks })
@@ -205,9 +222,9 @@ impl Plugin for QqMusic {
         let (kind, rid) = parse_ref(&url).ok_or("qqmusic: unsupported link (songs, albums, playlists, toplists and singers only)")?;
         match kind {
             "song" => song(&a, &rid),
-            "album" => album(&a, &rid),
-            "playlist" => playlist(&a, &rid),
-            "toplist" => toplist(&a, &rid),
+            "album" => album(&rid),
+            "playlist" => playlist(&rid),
+            "toplist" => toplist(&rid),
             _ => singer(&a, &rid),
         }
     }
@@ -251,6 +268,18 @@ mod tests {
         assert!(!p.handles("https://notqq.com/y.qq.com"));
         assert!(is_short("https://c6.y.qq.com/base/fcgi-bin/u?__=xyz"));
         assert!(!is_short("https://y.qq.com/n/ryqq/songDetail/abc"));
+    }
+
+    #[test]
+    fn a_song_is_read_from_the_list_of_one() {
+        let v = json!({"code": 0, "data": [{"mid": "002Il7Ya1tZ6UZ", "name": "Hello", "singer": [{"mid": "003CoxJh1zFPpx", "name": "Adele"}], "album": {"mid": "001NyJN30PQxbX"}, "interval": 295}]});
+        let m = song_of_list(&v, "002Il7Ya1tZ6UZ").unwrap();
+        assert_eq!((m.title.as_str(), m.author.as_str(), m.length_ms), ("Hello", "Adele", 295_000));
+        assert!(m.artwork.unwrap().contains("001NyJN30PQxbX"));
+        // another song, nothing, or no length: the gateway is asked
+        assert!(song_of_list(&v, "abc").is_none());
+        assert!(song_of_list(&json!({"code": 0, "data": []}), "abc").is_none());
+        assert!(song_of_list(&json!({"data": [{"mid": "abc", "name": "X"}]}), "abc").is_none());
     }
 
     #[test]

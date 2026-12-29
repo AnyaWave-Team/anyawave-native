@@ -54,6 +54,7 @@ mod audius;
 mod bandcamp;
 mod contest;
 mod deezer;
+mod far;
 mod health;
 mod joox;
 mod matchfile;
@@ -276,6 +277,14 @@ pub fn init() {
         Ok(d) if d.is_zero() => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", "off"),
         Ok(d) => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("{} s", d.as_secs())),
         Err(v) => bootlog::warn("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("invalid value '{v}', using default: {CACHE_DEFAULT_SECS} s"), &bootlog::bad_value("AW_PLUGIN_CACHE_SECONDS", &v)),
+    }
+    match far::keep_for() {
+        Ok(d) if d.is_zero() => bootlog::ok("Far services (AW_KEEP_WARM_MIN)", "their connections are not kept"),
+        Ok(d) => bootlog::ok("Far services (AW_KEEP_WARM_MIN)", &format!("their connections are kept for {} min after the last link", d.as_secs() / 60)),
+        Err(v) => bootlog::warn("Far services (AW_KEEP_WARM_MIN)", &format!("invalid value '{v}': their connections are not kept"), &bootlog::bad_value("AW_KEEP_WARM_MIN", &v)),
+    }
+    for p in &reg {
+        match p.name() { "qqmusic" => qqmusic::NEAR.open(), "joox" => joox::NEAR.open(), _ => {} }
     }
     match env_u64("AW_PLUGIN_TIMEOUT_SECONDS", TIMEOUT_DEFAULT_SECS) {
         Ok(0) => bootlog::ok("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", "off"),

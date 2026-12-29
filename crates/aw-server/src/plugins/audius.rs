@@ -6,7 +6,7 @@
 //! Tracks that are gated, hidden, deleted or not streamable are skipped (they could not be played anyway).
 //! Optional: AW_AUDIUS_HOST=https://... picks another Audius API host (default: https://api.audius.co).
 //! Audius asks apps to send an app name, AnyaWave sends `AnyaWave`.
-use super::util::{get_json, short_url};
+use super::util::{get_json, path_segments, short_url};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use serde_json::{json, Value};
@@ -49,6 +49,11 @@ fn canonical(url: &str) -> String {
     let u = url.trim();
     let u = u.strip_prefix("http://").or_else(|| u.strip_prefix("https://")).unwrap_or(u);
     format!("https://{}", short_url(u).trim_end_matches('/'))
+}
+
+/// "https://audius.co/artist/song" -> "/artist/song". None: it is not the link of a track (playlists have three parts).
+fn track_path(url: &str) -> Option<String> {
+    match path_segments(url).as_slice() { [artist, song] if artist != "tracks" => Some(format!("/{artist}/{song}")), _ => None }
 }
 
 fn non_empty(s: Option<&str>) -> Option<&str> { s.filter(|x| !x.is_empty()) }
@@ -148,6 +153,15 @@ impl Plugin for Audius {
         let a = sc::agent();
         if let Some(q) = search_query(id) { return search(&a, q.trim()); }
         let url = canonical(id);
+        // the link of a track is asked for by its path: `resolve` only leads to a second request
+        if let Some(path) = track_path(&url) {
+            match api(&a, &format!("/tracks?permalink={}", sc::enc(&path))) {
+                Ok(d) if d[0].is_object() => return from_resolved(&a, &d),
+                // too many requests, or out of order: asking for more would not help
+                Err(e) if !e.contains("not found") => return Err(e),
+                _ => {}
+            }
+        }
         let d = api(&a, &format!("/resolve?url={}", sc::enc(&url)))?;
         from_resolved(&a, &d)
     }
@@ -180,6 +194,12 @@ mod tests {
         assert!(!p.handles("https://audius.co@evil.example/a/b"));
         assert!(!p.handles("https://notaudius.co/a/b"));
         assert!(!p.handles("https://example.com/audius.co"));
+    }
+
+    #[test]
+    fn only_the_link_of_a_track_is_asked_for_by_its_path() {
+        assert_eq!(track_path("https://audius.co/deadmau5/unlucky-wip-333797").as_deref(), Some("/deadmau5/unlucky-wip-333797"));
+        for u in ["https://audius.co/deadmau5", "https://audius.co/a/playlist/b-1", "https://audius.co/a/album/b-1", "https://audius.co/tracks/D7KyD"] { assert_eq!(track_path(u), None, "{u}"); }
     }
 
     #[test]
