@@ -750,14 +750,18 @@ pub(super) fn strip_edition(s: &str) -> String {
     t.trim().to_string()
 }
 
-/// "Song (feat. X)" / "Song ft. X" -> "Song"
+/// "Song (feat. X)" / "Song ft. X" -> "Song", "Song (Radio Edit - feat. X)" -> "Song (Radio Edit)"
 fn core_song(s: &str) -> String {
     let low = s.to_ascii_lowercase();
     let mut cut = s.len();
     for m in [" feat.", " feat ", " ft.", " ft ", " featuring ", "(feat", "(ft.", "(ft ", "[feat", "[ft.", "[ft "] {
         if let Some(i) = low.find(m) { cut = cut.min(i); }
     }
-    let c = s[..cut].trim().trim_end_matches(['-', '\u{2013}', '\u{2014}', '(', '[']).trim().to_string();
+    let mut c = s[..cut].trim().trim_end_matches(['-', '\u{2013}', '\u{2014}', '(', '[']).trim().to_string();
+    // the guests stood in a bracket with something else, which still has to be closed
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if c.rfind(open).is_some_and(|i| !c[i..].contains(close)) { c.push(close); }
+    }
     if c.is_empty() { s.trim().to_string() } else { c }
 }
 
@@ -845,6 +849,13 @@ fn without_subtitle(song: &str) -> Option<String> {
     (!name.trim().is_empty() && !BAD.iter().any(|b| has_phrase(&norm(what), b))).then(|| name.trim().to_string())
 }
 
+/// "Song (Radio Edit)", "Song - Radio Edit": the version that everybody knows, uploads seldom say so. The length tells it
+/// from the long one.
+fn without_radio_edit(song: &str) -> Option<String> {
+    let (name, what) = bracket_at_end(song).or_else(|| song.rsplit_once(" - "))?;
+    (!name.trim().is_empty() && matches!(norm(what).as_str(), "radio edit" | "radio version" | "radio mix" | "single edit")).then(|| name.trim().to_string())
+}
+
 /// does it say which version it is (or who sings along), instead of naming something?
 fn tells_version(what: &str) -> bool {
     let w = norm(what);
@@ -893,7 +904,7 @@ fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
         }
         _ => pairs.push((first_artist(&clean_artist(author)), core_song(&t))),
     }
-    let short: Vec<_> = pairs.iter().filter_map(|(a, s)| Some((a.clone(), without_translation(s).or_else(|| without_subtitle(s))?))).collect();
+    let short: Vec<_> = pairs.iter().filter_map(|(a, s)| Some((a.clone(), without_translation(s).or_else(|| without_radio_edit(s)).or_else(|| without_subtitle(s))?))).collect();
     pairs.extend(short);
     pairs.retain(|(_, s)| !norm(s).is_empty());
     pairs
@@ -1414,6 +1425,27 @@ mod tests {
     fn feat_and_extra_artists_are_dropped_for_the_search() {
         let p = parse_pairs("spotify", "Song (feat. Guest)", "Main Artist, Guest");
         assert_eq!(p[0], ("Main Artist".to_string(), "Song".to_string()));
+    }
+
+    #[test]
+    fn guests_in_a_bracket_with_something_else() {
+        assert_eq!(core_song("Get Lucky (Radio Edit - feat. Pharrell Williams and Nile Rodgers)"), "Get Lucky (Radio Edit)");
+        assert_eq!(core_song("Song [Club Mix feat. X]"), "Song [Club Mix]");
+        for whole in ["Song (feat. X)", "Song [ft. X] ", "Song feat. X", "Song - feat. X"] { assert_eq!(core_song(whole), "Song"); }
+        assert_eq!(core_song("Song (Live) (feat. X)"), "Song (Live)");
+        // what Deezer answers to "spsearch:daft punk get lucky"
+        let (title, author) = ("Get Lucky (Radio Edit - feat. Pharrell Williams and Nile Rodgers)", "Daft Punk");
+        let (pairs, full) = names_of("deezer", title, author);
+        let song = |s: &str| ("Daft Punk".to_string(), s.to_string());
+        assert_eq!(pairs, [song("Get Lucky (Radio Edit)"), song("Get Lucky")]);
+        assert_eq!(queries(&pairs)[..2], ["Daft Punk Get Lucky (Radio Edit)", "Daft Punk Get Lucky"]);
+        // Spotify writes it like this
+        assert_eq!(names_of("spotify", "Titanium - Radio Edit", "David Guetta, Sia").0, [("David Guetta".to_string(), "Titanium - Radio Edit".to_string()), ("David Guetta".into(), "Titanium".into())]);
+        // uploads that do not say which version they are
+        let c = |title: &str, ms| Cand { title: title.into(), author: "Uploader".into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, speed: 1.0, bytes: 0, low: false };
+        let cands = [c("Daft Punk - Get Lucky", 369_000), c("Daft Punk - Get Lucky (Original)", 246_400), c("Daft Punk - Get Lucky (Someone Remix)", 248_000)];
+        let got = best(&cands, &pairs, &full, 248_000, i32::MIN).map(|(_, c)| c.title.as_str());
+        assert_eq!(got, Some("Daft Punk - Get Lucky (Original)"), "the length tells the radio edit from the long version");
     }
 
     #[test]
