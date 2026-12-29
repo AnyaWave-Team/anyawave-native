@@ -417,6 +417,7 @@ impl Conn {
                     let (ip, port) = udp::discover(&s, addr, ssrc)?;
                     s.connect(addr)?;
                     s.set_nonblocking(true)?;
+                    udp::stop_listening(&s);
                     Ok((s, ip, port))
                 }).await.map_err(|e| (1011u16, e.to_string()))?.map_err(|e| (1011u16, format!("udp: {e}")))?;
                 tracing::info!(easy = "", "voice[{}] ready: ssrc={} mode={mode} external={my_ip}:{my_port}", self.p.guild_id, self.ssrc);

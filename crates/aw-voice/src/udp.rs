@@ -11,6 +11,29 @@ pub fn bind() -> std::io::Result<UdpSocket> {
     Ok(s.into())
 }
 
+/// Nothing is ever read from a voice connection once it stands, but Discord sends what the others in the room say (and
+/// reports) all the same. It would fill up the receive buffer (200 KB a room) and stay there, so the kernel is told to throw
+/// all of it away on arrival.
+pub fn stop_listening(sock: &UdpSocket) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // BPF_RET | BPF_K with 0: keep nothing of any packet
+        let mut nothing = libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 0 };
+        let prog = libc::sock_fprog { len: 1, filter: &mut nothing };
+        // SAFETY: the kernel copies the one instruction that `prog` points to before the call returns
+        let r = unsafe { libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, (&raw const prog).cast(), size_of::<libc::sock_fprog>() as libc::socklen_t) };
+        if r != 0 { tracing::debug!("udp: incoming packets cannot be filtered here ({}), a small buffer has to do", std::io::Error::last_os_error()); }
+    }
+    // for systems without the filter; the kernel rounds it up to its minimum
+    let _ = socket2::SockRef::from(sock).set_recv_buffer_size(4096);
+    // what came before that
+    if sock.set_nonblocking(true).is_ok() {
+        let mut b = [0u8; 16];
+        for _ in 0..10_000 { if sock.recv(&mut b).is_err() { break; } }
+    }
+}
+
 /// Benchmark receiver socket on 127.0.0.1 with a big receive buffer and a short read timeout (so it can stop).
 pub fn bind_loopback_rx(rcvbuf: usize) -> std::io::Result<(UdpSocket, SocketAddr)> {
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -150,6 +173,24 @@ mod tests {
             for want in [&one, &two] { let n = rx.recv(&mut buf).unwrap(); assert!(buf[..n] == want[..], "{a} + {b}: {n} bytes, first {}", buf[0]); }
             assert!(rx.recv(&mut buf).is_err(), "{a} + {b}: nothing else");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_the_room_says_does_not_pile_up() {
+        let (other, there) = bind_loopback_rx(1 << 20).unwrap();
+        let sock = bind_loopback_tx(there).unwrap();
+        let here = sock.local_addr().unwrap();
+        let waiting = || { let mut n: libc::c_int = 0; assert_eq!(unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&sock), libc::FIONREAD, &mut n) }, 0); n };
+        other.send_to(&[7; 300], here).unwrap();
+        assert_eq!(waiting(), 300);
+        stop_listening(&sock);
+        for _ in 0..500 { other.send_to(&[7; 300], here).unwrap(); }
+        assert_eq!((waiting(), sock.recv(&mut [0; 300]).map_err(|e| e.kind()).err()), (0, Some(std::io::ErrorKind::WouldBlock)));
+        // it can still talk
+        sock.send(b"hello").unwrap();
+        let mut b = [0u8; 16];
+        assert_eq!(other.recv(&mut b).unwrap(), 5);
     }
 
     #[test]
