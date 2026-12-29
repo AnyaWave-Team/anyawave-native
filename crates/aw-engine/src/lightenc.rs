@@ -197,7 +197,7 @@ impl<'a> Coder<'a> {
             let s = -((*value < 0) as i32);
             let v = value.abs();
             fl = fs;
-            fs = (32768 - 32 - fs) * (16384 - decay) >> 15;
+            fs = ((32768 - 32 - fs) * (16384 - decay)) >> 15;
             let mut i = 1;
             while fs > 0 && i < v { fs *= 2; fl += fs + 2; fs = (fs * decay) >> 15; i += 1; }
             if fs == 0 {
@@ -288,12 +288,12 @@ fn tilt(leans: &[i16; 129 * 129], n: i32, v: i32, q: i32) -> i32 {
 #[inline(always)]
 fn angle(x2: f32, y2: f32) -> i32 {
     let (p, q) = (x2.max(y2), x2.min(y2));
-    let a = (x2 * y2).sqrt() * (p + 0.431_579_74 * q) / ((p + 0.678_484_03 * q) * (p + 0.085_955_42 * q));
+    let a = (x2 * y2).sqrt() * (p + 0.431_579_74 * q) / ((p + 0.678_484 * q) * (p + 0.085_955_42 * q));
     // which one is louder is as good as random: no branch
     const FROM: [(f32, f32); 2] = [(0.0, 1.0), (std::f32::consts::FRAC_PI_2, -1.0)];
     let (from, way) = FROM[(x2 < y2) as usize];
     let t = from + way * a;
-    (0.5 + 16384.0 * 0.636_62 * t) as i32
+    (0.5 + 16384.0 * std::f32::consts::FRAC_2_PI * t) as i32
 }
 
 struct Tables { window: [f32; OVERLAP], cos: [f32; H], sin: [f32; H], cos_in: [f32; H], sin_in: [f32; H], fft: Arc<dyn Fft<f32>> }
@@ -372,7 +372,7 @@ impl LightEnc {
         // CELT, 20 kHz, 20 ms, stereo, one frame
         out[0] = 0xfc;
         let mut silent = true;
-        for c in pcm.chunks_exact(64) { let mut m = 0f32; for v in c { m = m.max(v.abs()); } if m > 1.0 / 16_777_216.0 { silent = false; break; } }
+        for c in pcm.as_chunks::<64>().0 { let mut m = 0f32; for v in c { m = m.max(v.abs()); } if m > 1.0 / 16_777_216.0 { silent = false; break; } }
         let mut level = [[0f32; BANDS]; 2];
         let mut log = [[0f32; BANDS]; 2];
         for ch in 0..2 { self.spectrum(pcm, ch, &mut level[ch], &mut log[ch]); }
@@ -576,7 +576,8 @@ impl LightEnc {
                 let bound = self.old[c][i].max(-28.0) - fall;
                 if q < 0 && x < bound { q = (q + (bound - x) as i32).min(0); }
                 let left = total - ec.tell() - 6 * (BANDS - i) as i32;
-                if i != 0 && left < 30 { if left < 24 { q = q.min(1); } if left < 16 { q = q.max(-1); } }
+                if i != 0 && left < 24 { q = q.min(1); }
+                if i != 0 && left < 16 { q = q.max(-1); }
                 ec.laplace(&mut q, (model[2 * i] as u32) << 7, (model[2 * i + 1] as u32) << 6);
                 let q = q as f32;
                 error[c][i] = f - q;
@@ -592,7 +593,7 @@ fn trim(log: &[[f32; BANDS]; 2], alike: &[f32; BANDS]) -> usize {
     let same = (alike[..8].iter().sum::<f32>() / 8.0).abs().min(1.0);
     let mut t = 5.0 + (0.75 * (1.001 - same * same).log2()).max(-4.0);
     let mut lean = 0f32;
-    for l in log { for i in 0..BANDS - 1 { lean += l[i] * (2 + 2 * i as i32 - BANDS as i32) as f32; } }
+    for l in log { for (i, v) in l[..BANDS - 1].iter().enumerate() { lean += v * (2 + 2 * i as i32 - BANDS as i32) as f32; } }
     t -= ((lean / (2 * (BANDS - 1)) as f32 + 1.0) / 6.0).clamp(-2.0, 2.0);
     ((0.5 + t).floor() as i32).clamp(0, 10) as usize
 }
@@ -601,12 +602,12 @@ struct Shares { bits: [i32; BANDS], fine: [i32; BANDS], later: [bool; BANDS], ba
 
 const fn width(j: usize) -> i32 { (EDGE[j + 1] - EDGE[j]) as i32 }
 /// most and fewest bits of a band, and `ALLOC` for its width; both sides, in 1/8 bit
-static CAP: [i32; BANDS] = { let mut t = [0; BANDS]; let mut i = 0; while i < BANDS { t[i] = (CAPS[i] + 64) * 2 * (width(i) << LM) >> 2; i += 1; } t };
-static LEAST: [i32; BANDS] = { let mut t = [0; BANDS]; let mut i = 0; while i < BANDS { let l = (3 * width(i) << LM << EIGHTH) >> 4; t[i] = if l > 2 << EIGHTH { l } else { 2 << EIGHTH }; i += 1; } t };
+static CAP: [i32; BANDS] = { let mut t = [0; BANDS]; let mut i = 0; while i < BANDS { t[i] = ((CAPS[i] + 64) * 2 * (width(i) << LM)) >> 2; i += 1; } t };
+static LEAST: [i32; BANDS] = { let mut t = [0; BANDS]; let mut i = 0; while i < BANDS { let l = ((3 * width(i)) << LM << EIGHTH) >> 4; t[i] = if l > 2 << EIGHTH { l } else { 2 << EIGHTH }; i += 1; } t };
 static SHARE: [[i32; BANDS]; 11] = {
     let mut t = [[0; BANDS]; 11];
     let mut v = 0;
-    while v < 11 { let mut j = 0; while j < BANDS { t[v][j] = 2 * width(j) * ALLOC[v][j] << LM >> 2; j += 1; } v += 1; }
+    while v < 11 { let mut j = 0; while j < BANDS { t[v][j] = (2 * width(j) * ALLOC[v][j]) << LM >> 2; j += 1; } v += 1; }
     t
 };
 /// Which band gets how many bits (section 4.3.3). The decoder does the same sum, so every step has to be as it is.
@@ -616,7 +617,7 @@ fn share_out(ec: &mut Coder, total: i32, trim: i32) -> Shares {
     let mut shared = LOG2_FRAC[BANDS];
     total -= shared + 8;                                 // where sharing begins, and 1 bit: "left and right apart?"
     let (cap, least) = (&CAP, &LEAST);
-    let lean: [i32; BANDS] = std::array::from_fn(|j| C * width(j) * (trim - 5 - LM) * (BANDS - j - 1) as i32 * (1 << (LM + EIGHTH)) >> 6);
+    let lean: [i32; BANDS] = std::array::from_fn(|j| (C * width(j) * (trim - 5 - LM) * (BANDS - j - 1) as i32 * (1 << (LM + EIGHTH))) >> 6);
     let of = |v: usize, j: usize| { let b = SHARE[v][j]; if b > 0 { (b + lean[j]).max(0) } else { b } };
     let floor = C << EIGHTH;
     let sum = |b: &[i32; BANDS]| {
@@ -635,11 +636,11 @@ fn share_out(ec: &mut Coder, total: i32, trim: i32) -> Shares {
     let one: [i32; BANDS] = std::array::from_fn(|j| of(low, j));
     let two: [i32; BANDS] = std::array::from_fn(|j| ((if high >= ALLOC.len() { cap[j] } else { of(high, j) }) - one[j]).max(0));
     let (mut lo, mut hi) = (0, 64);
-    for _ in 0..6 { let mid = (lo + hi) >> 1; if sum(&std::array::from_fn(|j| one[j] + (mid * two[j] >> 6))) > total { hi = mid; } else { lo = mid; } }
+    for _ in 0..6 { let mid = (lo + hi) >> 1; if sum(&std::array::from_fn(|j| one[j] + ((mid * two[j]) >> 6))) > total { hi = mid; } else { lo = mid; } }
     let mut bits = [0i32; BANDS];
     let (mut used, mut done) = (0, false);
     for j in (0..BANDS).rev() {
-        let mut b = one[j] + (lo * two[j] >> 6);
+        let mut b = one[j] + ((lo * two[j]) >> 6);
         if b < least[j] && !done { b = if b >= floor { floor } else { 0 }; } else { done = true; }
         bits[j] = b.min(cap[j]);
         used += bits[j];
@@ -672,8 +673,7 @@ fn share_out(ec: &mut Coder, total: i32, trim: i32) -> Shares {
     let mut left = total - used;
     let each = left / EDGE[coded] as i32;
     left -= EDGE[coded] as i32 * each;
-    for j in 0..coded { bits[j] += each * width(j); }
-    for j in 0..coded { let t = left.min(width(j)); bits[j] += t; left -= t; }
+    for (j, b) in bits[..coded].iter_mut().enumerate() { let t = left.min(width(j)); *b += each * width(j) + t; left -= t; }
     let (mut fine, mut later, mut balance) = ([0i32; BANDS], [false; BANDS], 0);
     for j in 0..coded {
         let n = width(j) << LM;
@@ -683,16 +683,16 @@ fn share_out(ec: &mut Coder, total: i32, trim: i32) -> Shares {
         let den = C * n + 1;
         let nlog = den * (LOG_N[j] + (LM << EIGHTH));
         let mut offset = (nlog >> 1) - den * 21;
-        if bits[j] + offset < den * 2 << EIGHTH { offset += nlog >> 2; } else if bits[j] + offset < den * 3 << EIGHTH { offset += nlog >> 3; }
+        if bits[j] + offset < (den * 2) << EIGHTH { offset += nlog >> 2; } else if bits[j] + offset < (den * 3) << EIGHTH { offset += nlog >> 3; }
         let mut e = ((bits[j] + offset + (den << (EIGHTH - 1))).max(0) / den) >> EIGHTH;
         if C * e > bits[j] >> EIGHTH { e = bits[j] >> 1 >> EIGHTH; }
         fine[j] = e.min(8);
         later[j] = fine[j] * (den << EIGHTH) >= bits[j] + offset;
-        bits[j] -= C * fine[j] << EIGHTH;
+        bits[j] -= (C * fine[j]) << EIGHTH;
         if over > 0 {
             let more = (over >> (1 + EIGHTH)).min(8 - fine[j]);
             fine[j] += more;
-            let more = more * C << EIGHTH;
+            let more = (more * C) << EIGHTH;
             later[j] = more >= over - balance;
             over -= more;
         }
@@ -717,12 +717,12 @@ fn add8(v: std::arch::x86_64::__m256) -> f32 {
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let ((ca, a), (cb, b)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
     let mut rest = 0f32;
-    for (x, y) in ca.remainder().iter().zip(cb.remainder()) { rest += x * y; }
+    for (x, y) in a.iter().zip(b) { rest += x * y; }
     let mut s = _mm256_setzero_ps();
     // SAFETY: chunks of 8
-    for (x, y) in ca.zip(cb) { s = unsafe { _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr()), s) }; }
+    for (x, y) in ca.iter().zip(cb) { s = unsafe { _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr()), s) }; }
     add8(s) + rest
 }
 
@@ -737,7 +737,7 @@ fn energy(a: &[f32]) -> f32 {
     unsafe {
         let v = _mm256_maskload_ps(a.as_ptr().add(whole), _mm256_loadu_si256(LAST.as_ptr().add(8 - (a.len() - whole)) as *const __m256i));
         let mut s = _mm256_mul_ps(v, v);
-        for x in a.chunks_exact(8) { let v = _mm256_loadu_ps(x.as_ptr()); s = _mm256_fmadd_ps(v, v, s); }
+        for x in a.as_chunks::<8>().0 { let v = _mm256_loadu_ps(x.as_ptr()); s = _mm256_fmadd_ps(v, v, s); }
         add8(s)
     }
 }
@@ -837,7 +837,7 @@ impl Band<'_, '_> {
                 let of = (half + 1) * (half + 1);
                 let far = (v > half) as i32;
                 let w = [v, q - v][far as usize] + 1;
-                let lo = [w * (w - 1) >> 1, of - (w * (w + 1) >> 1)][far as usize];
+                let lo = [(w * (w - 1)) >> 1, of - ((w * (w + 1)) >> 1)][far as usize];
                 self.ec.range(lo as u32, (lo + w) as u32, of as u32);
             }
             let spent = self.ec.tell8() - tell;
@@ -1100,13 +1100,13 @@ mod tests {
         let mut s = 3u32;
         let kinds: Vec<(&str, Vec<f32>)> = vec![
             ("one side only", song.iter().enumerate().map(|(i, v)| if i % 2 == 0 { *v } else { 0.0 }).collect()),
-            ("both the same", song.chunks_exact(2).flat_map(|f| [f[0], f[0]]).collect()),
-            ("opposite", song.chunks_exact(2).flat_map(|f| [f[0], -f[0]]).collect()),
+            ("both the same", song.as_chunks::<2>().0.iter().flat_map(|f| [f[0], f[0]]).collect()),
+            ("opposite", song.as_chunks::<2>().0.iter().flat_map(|f| [f[0], -f[0]]).collect()),
             ("full noise", (0..60 * N * 2).map(|_| noise(&mut s)).collect()),
             ("far too loud", song.iter().map(|v| v * 50.0).collect()),
             ("hardly there", song.iter().map(|v| v * 1e-5).collect()),
             ("clicks", (0..60 * N * 2).map(|i| if i % 7_001 == 0 { 1.0 } else { 0.0 }).collect()),
-            ("silence in between", song.iter().enumerate().map(|(i, v)| if i / (N * 10) % 2 == 0 { *v } else { 0.0 }).collect()),
+            ("silence in between", song.iter().enumerate().map(|(i, v)| if (i / (N * 10)).is_multiple_of(2) { *v } else { 0.0 }).collect()),
             ("no numbers", song.iter().enumerate().map(|(i, v)| match i { 20_000 => f32::NAN, 40_001 => f32::INFINITY, _ => *v }).collect()),
             ("song", song),
         ];
@@ -1114,7 +1114,7 @@ mod tests {
             for (what, pcm) in &kinds {
                 let Some(mut e) = LightEnc::new(rate) else { return };
                 let (mut ear, mut out) = (Ear::new(), [0u8; 1500]);
-                for f in pcm.chunks_exact(N * 2) {
+                for f in pcm.as_chunks::<{ N * 2 }>().0 {
                     let n = e.encode(f, &mut out);
                     assert!(n == 3 || n == (rate as usize / 400).clamp(120, MOST), "{what}, {rate}: {n} bytes");
                     assert!(ear.hear(&out[..n], Some(e.range)).iter().all(|v| v.is_finite()), "{what}, {rate}");
@@ -1128,12 +1128,12 @@ mod tests {
         let pcm = song(150);
         let Some(mut e) = LightEnc::new(192_000) else { return };
         let (mut ear, mut out, mut ours) = (Ear::new(), [0u8; 1500], Vec::new());
-        for f in pcm.chunks_exact(N * 2) { let n = e.encode(f, &mut out); ours.extend(ear.hear(&out[..n], Some(e.range))); }
+        for f in pcm.as_chunks::<{ N * 2 }>().0 { let n = e.encode(f, &mut out); ours.extend(ear.hear(&out[..n], Some(e.range))); }
         let (mut ear, mut theirs, mut err) = (Ear::new(), Vec::new(), 0);
         unsafe {
             let e = opus::opus_encoder_create(48_000, 2, 2049, &mut err);
             for (k, v) in [(4002, 192_000), (4006, 1), (4010, 0), (4004, 1105), (4024, 3002)] { opus::opus_encoder_ctl(e, k, v); }
-            for f in pcm.chunks_exact(N * 2) { let n = opus::opus_encode_float(e, f.as_ptr(), N as i32, out.as_mut_ptr(), 1500); theirs.extend(ear.hear(&out[..n as usize], None)); }
+            for f in pcm.as_chunks::<{ N * 2 }>().0 { let n = opus::opus_encode_float(e, f.as_ptr(), N as i32, out.as_mut_ptr(), 1500); theirs.extend(ear.hear(&out[..n as usize], None)); }
             opus::opus_encoder_destroy(e);
         }
         let (ours, theirs) = (wrong(&pcm, &ours, OVERLAP), wrong(&pcm, &theirs, 312));
@@ -1145,7 +1145,7 @@ mod tests {
         let pcm = song(60);
         let Some(mut e) = LightEnc::new(192_000) else { return };
         let (mut first, mut late, mut out) = (Ear::new(), Ear::new(), [0u8; 1500]);
-        for (i, f) in pcm.chunks_exact(N * 2).enumerate() {
+        for (i, f) in pcm.as_chunks::<{ N * 2 }>().0.iter().enumerate() {
             if i == 30 { e.stand_alone(); }
             let n = e.encode(f, &mut out);
             let a = first.hear(&out[..n], Some(e.range));

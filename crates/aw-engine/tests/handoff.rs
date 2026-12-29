@@ -101,7 +101,7 @@ fn length_of_both(name: &str, fade_ms: u32, smart: bool) -> u64 {
     loop {
         match rx.pop() {
             // slowly enough for the loader to be ready in time, as it is in real life
-            Ok(p) => { samples += p.samples as u64; if samples % 9600 == 0 { std::thread::sleep(Duration::from_millis(10)); } }
+            Ok(p) => { samples += p.samples as u64; if samples.is_multiple_of(9600) { std::thread::sleep(Duration::from_millis(10)); } }
             Err(_) if ctl.finished.load(SeqCst) && rx.is_empty() => break,
             Err(_) => std::thread::sleep(Duration::from_millis(1)),
         }

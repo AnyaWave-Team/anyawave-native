@@ -38,6 +38,7 @@ fn ask(endpoint: &str, body: Value, only: Option<&str>) -> Result<Value, String>
     body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": CLIENT_VERSION, "hl": "en"}});
     let body = body.to_string();
     let agent = sc::agent_waiting(10);
+    #[allow(clippy::result_large_err)]   // the error of ureq is that large
     let send = || {
         let mut r = agent.post(&format!("{API}/{endpoint}?prettyPrint=false"))
             .set("Content-Type", "application/json").set("Origin", "https://music.youtube.com");

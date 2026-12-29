@@ -60,7 +60,7 @@ impl Detector {
     pub fn push(&mut self, interleaved: &[f32], ch: usize) -> bool {
         if ch != 2 { self.stereo = false; return true; }
         if self.done() { return true; }
-        for f in interleaved.chunks_exact(2) {
+        for f in interleaved.as_chunks::<2>().0 {
             let l = q24(f[0]);
             let r = q24(f[1]);
             let x = (l ^ r) as u32;

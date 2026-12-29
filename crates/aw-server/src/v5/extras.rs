@@ -82,7 +82,7 @@ fn song(t: &Value) -> Option<(String, String)> {
 
 fn drop_repeats(current: Option<&Value>, items: &mut std::collections::VecDeque<Value>) {
     let mut seen: HashSet<(String, String)> = current.and_then(song).into_iter().collect();
-    items.retain(|t| song(t).map_or(true, |k| seen.insert(k)));
+    items.retain(|t| song(t).is_none_or(|k| seen.insert(k)));
 }
 
 async fn dedupe(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids) -> Response {

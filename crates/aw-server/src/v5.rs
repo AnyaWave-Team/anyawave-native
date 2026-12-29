@@ -341,7 +341,7 @@ fn to_v4(u: Update) -> Result<Value, String> {
 
 async fn update(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid)): Ids, body: axum::body::Bytes) -> Response {
     let u: Update = match parse(&body) { Ok(u) => u, Err(e) => return e.into_response() };
-    if u.track.as_ref().map_or(true, |t| t.encoded.is_none() && t.query.is_none()) && (u.position_ms.is_some() || u.end_time_ms.is_some())
+    if u.track.as_ref().is_none_or(|t| t.encoded.is_none() && t.query.is_none()) && (u.position_ms.is_some() || u.end_time_ms.is_some())
         && !read(&app, &sid, &gid, |p| json!(p.track.is_some())).is_ok_and(|v| v == json!(true)) {
         return fail(StatusCode::CONFLICT, "nothing is playing").into_response();
     }

@@ -76,6 +76,6 @@ pub fn rms(x: &[f32]) -> f64 { (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>
 
 /// zero crossings of the left channel
 pub fn crossings(stereo: &[f32]) -> usize {
-    let l: Vec<f32> = stereo.chunks_exact(2).map(|f| f[0]).collect();
+    let l: Vec<f32> = stereo.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
     l.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count()
 }

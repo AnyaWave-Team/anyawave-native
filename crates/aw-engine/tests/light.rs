@@ -29,5 +29,5 @@ fn light_mode_saves_work_and_not_bits() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let at = at.lock().unwrap();
     assert!((40..=52).contains(&at.len()), "{} packets in a second", at.len());
-    assert!(at.chunks_exact(2).all(|p| p[1] - p[0] < Duration::from_millis(15)), "two at a time");
+    assert!(at.as_chunks::<2>().0.iter().all(|p| p[1] - p[0] < Duration::from_millis(15)), "two at a time");
 }

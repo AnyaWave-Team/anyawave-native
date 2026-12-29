@@ -306,7 +306,7 @@ fn worker_main(w: usize, sh: Arc<Shared>, socks: Vec<UdpSocket>, link: WorkerLin
     while !sh.stop.load(Relaxed) {
         // ---- housekeeping once per period: grow / shrink towards the controller's target
         let target = sh.target.load(Relaxed) as usize;
-        let want = if target > w { (target - w + sh.nw - 1) / sh.nw } else { 0 };
+        let want = if target > w { (target - w).div_ceil(sh.nw) } else { 0 };
         if have > want {
             let mut n = 0;
             while have > want && n < 64 {
@@ -348,13 +348,13 @@ fn worker_main(w: usize, sh: Arc<Shared>, socks: Vec<UdpSocket>, link: WorkerLin
 
         // ---- one pass over the buckets (1 ms slots)
         let (mut sent, mut send_err, mut deficit, mut enc_err, mut xf, mut busy) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-        for b in 0..nb {
+        for (b, bucket) in buckets.iter_mut().enumerate() {
             let due_b = period_start + slot * b as u32;
             let now = Instant::now();
             if now < due_b { std::thread::sleep(due_b - now); }
-            if buckets[b].is_empty() { continue; }
+            if bucket.is_empty() { continue; }
             let t_bucket = Instant::now();
-            for room in buckets[b].iter_mut() {
+            for room in bucket.iter_mut() {
                 let tnow = Instant::now();
                 if tnow > room.next_due + shed {
                     // hopelessly behind: drop whole frames (RTP time moves on) instead of falling further back
@@ -792,8 +792,8 @@ fn controller(run: Arc<Run>, req: StartReq) {
 
     // ---- threads: workers + receivers sized from the CPU the container really has
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 512);
-    let nrx = ((cores + 15) / 16).clamp(1, 32);
-    let nw = cores.saturating_sub(nrx).max(1).min(256);
+    let nrx = cores.div_ceil(16).clamp(1, 32);
+    let nw = cores.saturating_sub(nrx).clamp(1, 256);
     let frame_ms = framemode::frame_ms() as u64;
     let mut master = [0u8; 32];
     if getrandom::getrandom(&mut master).is_err() { master = [0x5A; 32]; }
@@ -881,6 +881,7 @@ fn tier(best: u32, cap: u32) -> &'static str {
     else if best >= 50_000 { "S" } else if best >= 10_000 { "A" } else if best >= 2_000 { "B" } else if best >= 500 { "C" } else if best >= 50 { "D" } else if best > 0 { "E" } else { "F" }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_report(c: &Ctl, fin: &Snap, cores: usize, nw: usize, nrx: usize, quota: Option<f64>, clip_bytes: usize, stopped_early: bool) -> Value {
     let best = c.best;
     let be = c.best_eval.clone();
@@ -997,9 +998,7 @@ mod tests {
 
     #[test]
     fn evaluate_fails_on_loss_lateness_and_bad_packets() {
-        let mut d = Snap::default();
-        d.at_ns = 10_000_000_000;
-        d.rx_ok = 10_000;
+        let mut d = Snap { at_ns: 10_000_000_000, rx_ok: 10_000, ..Snap::default() };
         d.hist[0] = 10_000;
         let ok = evaluate(&d, 20, 20, 1, 20_000_000, 100 << 20, 1 << 30);
         assert!(ok.pass, "{}", ok.reason);

@@ -124,7 +124,7 @@ impl VoiceSender {
             // never silent: the player would look "playing" while no sound leaves the server
             self.enc_fail += 1;
             self.stats.encrypt_failed.fetch_add(1, Relaxed);
-            if self.enc_fail == 1 || self.enc_fail % 500 == 0 {
+            if self.enc_fail == 1 || self.enc_fail.is_multiple_of(500) {
                 let easy = if self.enc_fail < 500 { String::new() } else { say!(en: "{room}: no sound is sent, there is no encryption key yet (normal while the bot is alone in the channel)", th: "{room}: ยังไม่ส่งเสียง เพราะยังไม่ได้กุญแจเข้ารหัส (ปกติถ้าบอทอยู่คนเดียวในห้อง)", es: "{room}: no se envía audio, aún no hay clave de cifrado (normal si el bot está solo en el canal)", room = say::room(self.who())) };
                 tracing::warn!(easy = %easy, "voice sender: an audio frame was not sent: {e} ({} frames dropped in a row)", self.enc_fail);
             }
@@ -158,7 +158,7 @@ impl Tickable for VoiceSender {
     fn tick(&mut self, _now: Instant) -> bool {
         if self.closed.load(Relaxed) { return false; }
         self.ticks += 1;
-        if self.stat_ticks > 0 && self.ticks % self.stat_ticks == 0 {
+        if self.stat_ticks > 0 && self.ticks.is_multiple_of(self.stat_ticks) {
             tracing::debug!("voice[{}] stats: {} packets sent ({} silence), {} stutter tick(s), {} encrypt failure(s); buffer {} packets (~{} ms), position {} ms, playing={}",
                 self.who(), self.stats.sent.load(Relaxed), self.stats.nulled.load(Relaxed), self.stats.deficit.load(Relaxed), self.stats.encrypt_failed.load(Relaxed),
                 self.last_fill, self.last_fill as u32 * self.tick_ms, self.last_pos, self.playing);

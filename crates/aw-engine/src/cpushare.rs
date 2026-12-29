@@ -6,6 +6,7 @@
 //! * the threads that send audio, and whatever a user waits for, never ask
 //! * a producer with half a second of audio or more in its buffer waits while the account is empty
 //! * work in the background (is this upload the song?) waits until the account is half full
+//!
 //! With more rooms than the share is good for, Opus also gets by with less (`crowded`).
 //! And all threads stay on one core (`stay_on_one_core`): the CPU caches then stay warm.
 //! On a host with half a core or more nothing here does anything.

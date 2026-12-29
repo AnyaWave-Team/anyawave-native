@@ -81,7 +81,7 @@ pub struct Incoming { pub track: Value, pub from: Option<From_>, pub manual: boo
 pub fn detach(p: &mut Player) {
     let (from, manual) = (p.queue.armed.take(), std::mem::take(&mut p.next_manual));
     let Some(track) = p.next_track.take() else { return };
-    if p.ctl.as_ref().map_or(true, |c| c.take_back()) {
+    if p.ctl.as_ref().is_none_or(|c| c.take_back()) {
         if from == Some(From_::Items) { p.queue.items.push_front(track); }
     } else {
         p.incoming = Some(Incoming { track, from, manual });
@@ -101,7 +101,7 @@ pub fn release(p: &mut Player) {
 
 /// the prepared track while it can still be taken back: it counts as queued
 pub fn waiting(p: &Player) -> Option<&Value> {
-    p.next_track.as_ref().filter(|_| p.ctl.as_ref().map_or(true, |c| c.has_next()))
+    p.next_track.as_ref().filter(|_| p.ctl.as_ref().is_none_or(|c| c.has_next()))
 }
 
 /// the track that is fading in but is not the current one yet

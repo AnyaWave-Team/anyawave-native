@@ -757,7 +757,7 @@ fn core_song(s: &str) -> String {
     for m in [" feat.", " feat ", " ft.", " ft ", " featuring ", "(feat", "(ft.", "(ft ", "[feat", "[ft.", "[ft "] {
         if let Some(i) = low.find(m) { cut = cut.min(i); }
     }
-    let c = s[..cut].trim().trim_end_matches(|c: char| c == '-' || c == '\u{2013}' || c == '\u{2014}' || c == '(' || c == '[').trim().to_string();
+    let c = s[..cut].trim().trim_end_matches(['-', '\u{2013}', '\u{2014}', '(', '[']).trim().to_string();
     if c.is_empty() { s.trim().to_string() } else { c }
 }
 

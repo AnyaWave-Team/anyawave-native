@@ -37,7 +37,7 @@ pub fn match_track(src: &'static str, matched_as: &str, m: &Meta, preview: Optio
 
 /// URL without query string / fragment: safe to put in an error message (queries can carry keys and tokens)
 pub fn short_url(u: &str) -> &str {
-    u.split(|c| c == '?' || c == '#').next().unwrap_or(u)
+    u.split(['?', '#']).next().unwrap_or(u)
 }
 
 /// no new attempt once a request has already taken this long: someone is waiting, and a dead host stays dead
@@ -82,7 +82,7 @@ fn host_only(u: &str) -> String {
 fn origin_of(u: &str) -> String {
     let scheme = if u.starts_with("http://") { "http" } else { "https" };
     let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).unwrap_or(u);
-    let host = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     format!("{scheme}://{host}")
 }
 
@@ -92,7 +92,7 @@ pub fn join_location(cur: &str, loc: &str) -> String {
     if loc.starts_with("http://") || loc.starts_with("https://") { return loc.to_string(); }
     if let Some(r) = loc.strip_prefix("//") { return format!("https://{r}"); }
     if loc.starts_with('/') { return format!("{}{}", origin_of(cur), loc); }
-    let base = cur.split(|c| c == '?' || c == '#').next().unwrap_or(cur);
+    let base = cur.split(['?', '#']).next().unwrap_or(cur);
     match base.rfind('/') {
         Some(i) if i > 8 => format!("{}{}", &base[..=i], loc),
         _ => format!("{}/{}", origin_of(cur), loc),
@@ -191,7 +191,7 @@ pub fn path_segments(url: &str) -> Vec<String> {
     let s = url.trim();
     let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
     let path = match s.split_once('/') { Some((_, p)) => p, None => "" };
-    let path = path.split(|c: char| c == '?' || c == '#').next().unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
     path.split('/').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()
 }
 

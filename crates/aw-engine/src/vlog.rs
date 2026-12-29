@@ -47,7 +47,7 @@ pub fn url(u: &str) -> String { if full_urls() { u.to_string() } else { redact_u
 
 pub fn redact_url(u: &str) -> String {
     if let Some(t) = u.strip_prefix("aw-resolve:") { return format!("aw-resolve:<{} chars>", t.len()); }
-    let cut = u.find(|c| c == '?' || c == '#').unwrap_or(u.len());
+    let cut = u.find(['?', '#']).unwrap_or(u.len());
     let (base, tail) = u.split_at(cut);
     // user:password@host -> host
     let mut base = base.to_string();

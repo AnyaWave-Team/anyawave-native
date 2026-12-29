@@ -66,7 +66,7 @@ struct Packets { chunks: Vec<(Vec<u8>, Vec<u32>)>, count: usize }
 
 impl Packets {
     fn push(&mut self, p: &[u8]) {
-        if self.count % CHUNK == 0 {
+        if self.count.is_multiple_of(CHUNK) {
             if let Some((data, _)) = self.chunks.last_mut() { data.shrink_to_fit(); }
             self.chunks.push((Vec::with_capacity(p.len().max(64) * CHUNK), Vec::with_capacity(CHUNK)));
         }
@@ -408,7 +408,7 @@ impl FormatReader for Reader {
                 let writing = s.end.is_none();
                 drop(s);
                 // the writer looks again now and then
-                if writing && to % 16 == 0 { song.less.notify_all(); }
+                if writing && to.is_multiple_of(16) { song.less.notify_all(); }
                 return Ok(p);
             }
             match &s.end {

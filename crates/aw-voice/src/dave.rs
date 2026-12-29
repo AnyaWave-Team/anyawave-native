@@ -134,11 +134,11 @@ impl DaveCtx {
     }
 
     // ---- status / hot path ------------------------------------------------------------------------
-    pub fn is_ready(&self) -> bool { self.session.as_ref().map_or(false, |s| s.is_ready()) }
+    pub fn is_ready(&self) -> bool { self.session.as_ref().is_some_and(|s| s.is_ready()) }
 
     /// true while frames are actually being end-to-end encrypted.
     pub fn is_encrypting(&self) -> bool {
-        !self.passthrough && self.session.as_ref().map_or(false, |s| s.can_encrypt())
+        !self.passthrough && self.session.as_ref().is_some_and(|s| s.can_encrypt())
     }
 
     /// 6-digit-group voice privacy code of the current epoch (for display), if any.

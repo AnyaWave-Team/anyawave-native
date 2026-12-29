@@ -41,8 +41,8 @@ fn fetch(agent: &ureq::Agent, url: &str, pos: u64) -> io::Result<Body> {
 
 fn fetch_at(agent: &ureq::Agent, url: &str, pos: u64) -> io::Result<Body> {
     let r = agent.get(url).set("Range", &format!("bytes={pos}-")).call()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-    if pos > 0 && r.status() != 206 { return Err(io::Error::new(io::ErrorKind::Other, "range not honoured")); }
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    if pos > 0 && r.status() != 206 { return Err(io::Error::other("range not honoured")); }
     Ok(r.into_reader())
 }
 
@@ -315,7 +315,7 @@ impl Read for HttpSource {
             if let Some(l) = self.len { if self.pos >= l { return Ok(0); } }
             self.ahead = Some(spawn_ahead(self.agent.clone(), self.url.clone(), self.len, self.seekable, self.pos, None)?);
         }
-        if self.pos >= max_bytes() { return Err(io::Error::new(io::ErrorKind::Other, "source is larger than AW_MAX_SOURCE_MB")); }
+        if self.pos >= max_bytes() { return Err(io::Error::other("source is larger than AW_MAX_SOURCE_MB")); }
         let n = match self.ahead.as_mut() { Some(a) => a.read(buf)?, None => 0 };
         self.pos += n as u64;
         Ok(n)
@@ -464,7 +464,7 @@ fn spawn_live(agent: ureq::Agent, url: String, first: Body) -> io::Result<Ahead>
                 match open_live_body(&agent, &url) {
                     Ok(b) => rd = Some(b),
                     Err(e) => {
-                        if !wait_live(&mut fails, &tx) { tx.fail(io::Error::new(io::ErrorKind::Other, e)); return; }
+                        if !wait_live(&mut fails, &tx) { tx.fail(io::Error::other(e)); return; }
                         continue;
                     }
                 }

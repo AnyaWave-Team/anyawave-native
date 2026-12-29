@@ -809,7 +809,7 @@ struct Track {
 fn fade_to_end(v: &mut [f32], from: u64, end: u64) {
     let fade = PART_FADE_MS * 48;
     if from + (v.len() / 2) as u64 + fade <= end { return; }
-    for (i, f) in v.chunks_exact_mut(2).enumerate() {
+    for (i, f) in v.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let left = end.saturating_sub(from + i as u64);
         if left < fade { let g = left as f32 / fade as f32; f[0] *= g; f[1] *= g; }
     }
@@ -1068,7 +1068,7 @@ impl Track {
                     }
                     Err(SymError::DecodeError(e)) => {
                         self.decode_errors += 1;
-                        if self.decode_errors <= 3 || self.decode_errors % 100 == 0 {
+                        if self.decode_errors <= 3 || self.decode_errors.is_multiple_of(100) {
                             tracing::debug!("track {}: skipped an undecodable packet (#{} in this track, at {} ms): {e}", self.label, self.decode_errors, self.pos_ms());
                         }
                         continue;
@@ -1164,7 +1164,7 @@ impl SongEnc {
         let fresh = self.last.is_empty();
         let n = if self.enc.stereo { self.enc.encode(pcm, FRAME_SAMPLES, out) } else {
             let mut mono = [0f32; FRAME_SAMPLES];
-            for (m, f) in mono.iter_mut().zip(pcm.chunks_exact(2)) { *m = (f[0] + f[1]) * 0.5; }
+            for (m, f) in mono.iter_mut().zip(pcm.as_chunks::<2>().0) { *m = (f[0] + f[1]) * 0.5; }
             self.enc.encode(&mono, FRAME_SAMPLES, out)
         };
         if fresh { self.enc.stand_alone(false); }
@@ -1235,7 +1235,7 @@ fn write_song(mut t: Track, song: Arc<songs::Song>, gain: f32) {
             if gain != 1.0 { for s in &mut acc[loud..] { *s *= gain; } }
             if over { acc.resize(acc.len().next_multiple_of(FRAME_SAMPLES * 2), 0.0); }
             let whole = acc.len() - acc.len() % (FRAME_SAMPLES * 2);
-            for pcm in acc[..whole].chunks_exact(FRAME_SAMPLES * 2) {
+            for pcm in acc[..whole].as_chunks::<{ FRAME_SAMPLES * 2 }>().0 {
                 let len = enc.encode(pcm, &mut out);
                 if len <= 0 { return Err(format!("the Opus encoder failed ({len})")); }
                 written.extend_from_slice(&out[..len as usize]);
@@ -1276,6 +1276,7 @@ fn spawn_prefetch(nt: NextTrack, smart: bool, volume: Option<f64>) -> mpsc::Rece
 }
 
 // ---------------------------------------------------------------- the fade
+#[allow(clippy::large_enum_variant)]   // one at a time, taken apart at once
 enum FadeEnd {
     Done(Track),   // the incoming track, ready to continue
     Stopped,
@@ -1389,7 +1390,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                 let occ = framemode::ring_frames().saturating_sub(pipe.tx.slots());
                 let (f, pf) = (pipe.stats.frames, pipe.stats.passthrough_frames);
                 tracing::debug!("producer stats: {} at {} / {:?} ms, buffer {occ}/{} frames, sent {f} frames ({}% passthrough), Opus complexity {}, tempo {:.3}, next queued={}, loading={}, loaded={}",
-                    cur.label, ctl.position_ms.load(Relaxed), cur.len_ms, framemode::ring_frames(), if f > 0 { pf * 100 / f } else { 0 }, pipe.cx, pipe.tempo,
+                    cur.label, ctl.position_ms.load(Relaxed), cur.len_ms, framemode::ring_frames(), (pf * 100).checked_div(f).unwrap_or(0), pipe.cx, pipe.tempo,
                     cached_next.is_some(), pref.is_some(), ready.is_some());
             }
         }
@@ -1725,7 +1726,7 @@ mod sniff_tests {
     #[test]
     fn html_error_page_is_named() {
         let mut page = b"<!DOCTYPE html><html><head><title>Access Denied</title></head>".to_vec();
-        page.extend(std::iter::repeat(b'x').take(190_000));
+        page.extend(std::iter::repeat_n(b'x', 190_000));
         for seekable in [true, false] {
             let (m, retry) = probe_bytes(page.clone(), seekable);
             assert!(m.contains("web page") && m.contains("bytes") && m.contains("Access Denied"), "{m}");
@@ -1743,7 +1744,7 @@ mod sniff_tests {
     fn mp4_is_named() {
         let mut d = vec![0, 0, 0, 24];
         d.extend_from_slice(b"ftypiso5");
-        d.extend(std::iter::repeat(0u8).take(2000));
+        d.extend(std::iter::repeat_n(0u8, 2000));
         let (m, retry) = probe_bytes(d, true);
         assert!(m.contains("MP4/M4A") && m.contains("iso5")); assert!(!retry);
     }
@@ -1811,7 +1812,7 @@ mod sniff_tests {
         w.extend_from_slice(&16u32.to_le_bytes()); w.extend_from_slice(&1u16.to_le_bytes()); w.extend_from_slice(&1u16.to_le_bytes());
         w.extend_from_slice(&8000u32.to_le_bytes()); w.extend_from_slice(&8000u32.to_le_bytes());
         w.extend_from_slice(&1u16.to_le_bytes()); w.extend_from_slice(&8u16.to_le_bytes());
-        w.extend_from_slice(b"data"); w.extend_from_slice(&n.to_le_bytes()); w.extend(std::iter::repeat(128u8).take(n as usize));
+        w.extend_from_slice(b"data"); w.extend_from_slice(&n.to_le_bytes()); w.extend(std::iter::repeat_n(128u8, n as usize));
         for seekable in [true, false] { assert_eq!(probe_bytes(w.clone(), seekable).0, "OK"); }
     }
 }

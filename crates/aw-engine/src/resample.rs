@@ -106,10 +106,10 @@ fn convert_plain<const T: usize>(t: &Table<T>, l: &[f32], r: Option<&[f32]>, mut
     let mut at = 0;
     let dot = |x: &[f32], c: &[f32; T]| -> f32 {
         let mut s = [0f32; 8];
-        for (x, c) in x.chunks_exact(8).zip(c.chunks_exact(8)) { for i in 0..8 { s[i] += x[i] * c[i]; } }
+        for (x, c) in x.as_chunks::<8>().0.iter().zip(c.as_chunks::<8>().0) { for i in 0..8 { s[i] += x[i] * c[i]; } }
         s.iter().sum()
     };
-    for o in out.chunks_exact_mut(2) {
+    for o in out.as_chunks_mut::<2>().0 {
         let c = &t[phase];
         o[0] = dot(&l[at..at + T], c);
         o[1] = match r { Some(r) => dot(&r[at..at + T], c), None => o[0] };
@@ -137,8 +137,8 @@ unsafe fn convert_avx<const T: usize>(t: &Table<T>, l: &[f32], r: Option<&[f32]>
     assert!(phase < UP && l.len() >= last(out.len() / 2) && r.is_none_or(|r| r.len() >= last(out.len() / 2)) || out.is_empty());
     let mut at = 0;
     // two frames at a time: four sums are added up together
-    let mut pairs = out.chunks_exact_mut(4);
-    for o in &mut pairs {
+    let (pairs, rest) = out.as_chunks_mut::<4>();
+    for o in pairs {
         // SAFETY: all places up to the last frame have T values (asserted above)
         let (at0, c0) = (at, t[phase].as_ptr());
         phase += DOWN;
@@ -156,7 +156,6 @@ unsafe fn convert_avx<const T: usize>(t: &Table<T>, l: &[f32], r: Option<&[f32]>
         };
         _mm_storeu_ps(o.as_mut_ptr(), _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1)));
     }
-    let rest = pairs.into_remainder();
     if !rest.is_empty() { convert_plain(t, &l[at..], r.map(|r| &r[at..]), phase, rest); }
 }
 
@@ -175,7 +174,7 @@ mod tests {
         let rest: f64 = x.iter().enumerate().map(|(i, v)| (*v as f64 - s * (w * i as f64).sin() - c * (w * i as f64).cos()).powi(2)).sum::<f64>() / n;
         (20.0 * (s.hypot(c) / 0.5).log10(), 10.0 * (rest.max(1e-20) / 0.125).log10())
     }
-    fn left(v: &[f32]) -> Vec<f32> { v.chunks_exact(2).map(|f| f[0]).collect() }
+    fn left(v: &[f32]) -> Vec<f32> { v.as_chunks::<2>().0.iter().map(|f| f[0]).collect() }
 
     #[test]
     fn tones_come_through_clean() {
@@ -268,7 +267,7 @@ mod tests {
         let l = left(&out);
         assert!(l.windows(2).all(|w| (w[0] - w[1]).abs() < 0.14), "no click");
         let f = 1024 * 15 * 160 / 147;
-        assert!(out[f * 2..f * 2 + 800].chunks_exact(2).all(|x| x[0] == x[1]));
+        assert!(out[f * 2..f * 2 + 800].as_chunks::<2>().0.iter().all(|x| x[0] == x[1]));
         assert!((level(&l[f..f + 4_363], 440.0).0 - 20.0 * 0.75f64.log10()).abs() < 0.1);
     }
 }

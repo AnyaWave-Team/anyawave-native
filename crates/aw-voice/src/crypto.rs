@@ -4,6 +4,7 @@
 use aes_gcm::{aead::{AeadInPlace, KeyInit}, Aes256Gcm, Nonce};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
+#[allow(clippy::large_enum_variant)]   // one per voice connection, and a Box would be one more jump for every packet
 pub enum Cipher { Aes(Aes256Gcm), XChaCha(XChaCha20Poly1305) }
 
 pub struct Transport { cipher: Cipher, counter: u32 }

@@ -52,14 +52,14 @@ fn normalize(u: &str) -> String {
 }
 
 fn strip_query(u: &str) -> String {
-    u.split(|c| c == '?' || c == '#').next().unwrap_or(u).to_string()
+    u.split(['?', '#']).next().unwrap_or(u).to_string()
 }
 
 /// lowercase host of a URL, with or without scheme
 pub fn host_of(u: &str) -> Option<String> {
     let s = u.trim();
     let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
-    let host = s.split(|c| c == '/' || c == '?' || c == '#').next()?;
+    let host = s.split(['/', '?', '#']).next()?;
     Some(host.to_ascii_lowercase())
 }
 
@@ -174,7 +174,7 @@ fn client_id(a: &ureq::Agent, force: bool) -> Result<String, String> {
 /// (so neither client_id nor track_authorization can end up in a log or in an answer to a client).
 /// Examples: "/resolve", "/search/tracks", "media .../stream/hls".
 fn endpoint_label(url: &str) -> String {
-    let no_query = url.split(|c| c == '?' || c == '#').next().unwrap_or(url);
+    let no_query = url.split(['?', '#']).next().unwrap_or(url);
     let s = no_query.strip_prefix("https://").or_else(|| no_query.strip_prefix("http://")).unwrap_or(no_query);
     let path = match s.find('/') { Some(i) => &s[i..], None => "/" };
     if path.starts_with("/media/") {
@@ -482,7 +482,7 @@ mod tests {
     fn mpegurl_only_track_is_not_streamable_and_gives_a_clear_error() {
         let v = track(vec![tc("hls", "audio/mpegurl")]);
         assert!(!has_stream(&v));
-        let e = choose(&v).err().expect("must not pick mpegurl");
+        let e = choose(&v).expect_err("must not pick mpegurl");
         assert!(e.contains("no playable stream"), "{e}");
     }
 
@@ -508,7 +508,7 @@ mod tests {
     fn drm_only_track_is_refused() {
         let v = track(vec![tc("cbc-encrypted-hls", "audio/mp4; codecs=\"mp4a.40.2\""), tc("ctr-encrypted-hls", "audio/mp4; codecs=\"mp4a.40.2\"")]);
         assert!(!has_stream(&v));
-        let e = choose(&v).err().expect("drm must not be chosen");
+        let e = choose(&v).expect_err("drm must not be chosen");
         assert!(e.contains("DRM"), "{e}");
     }
 

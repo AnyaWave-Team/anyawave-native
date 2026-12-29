@@ -78,7 +78,7 @@ pub fn rms_db(pcm: &[f32]) -> f32 {
 pub fn leading_silence_frames(pcm: &[f32], thresh_db: f32, max_frames: usize) -> usize {
     const W: usize = 480; // 10 ms
     let mut skipped = 0usize;
-    for w in pcm.chunks_exact(W * 2) {
+    for w in pcm.as_chunks::<{ W * 2 }>().0 {
         if skipped >= max_frames || rms_db(w) > thresh_db { break; }
         skipped += W;
     }
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn trims_leading_silence_only() {
         let mut pcm = vec![0f32; 480 * 2 * 20];             // 200 ms of silence
-        pcm.extend(std::iter::repeat(0.3).take(480 * 2 * 10)); // then audio
+        pcm.extend(std::iter::repeat_n(0.3, 480 * 2 * 10)); // then audio
         assert_eq!(leading_silence_frames(&pcm, SILENCE_DB, 48_000), 480 * 20);
         assert_eq!(leading_silence_frames(&pcm, SILENCE_DB, 480 * 5), 480 * 5); // capped
         let loud = vec![0.3f32; 480 * 2 * 5];

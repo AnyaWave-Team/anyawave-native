@@ -65,7 +65,7 @@ fn artists_of(e: &Value) -> String {
 }
 
 fn cover_of(e: &Value) -> Option<String> {
-    let from = |v: &Value| v.as_array().and_then(|s| s.iter().filter_map(|x| x["url"].as_str()).last()).map(|s| s.to_string());
+    let from = |v: &Value| v.as_array().and_then(|s| s.iter().filter_map(|x| x["url"].as_str()).next_back()).map(|s| s.to_string());
     from(&e["coverArt"]["sources"]).or_else(|| from(&e["visualIdentity"]["image"]))
 }
 
@@ -107,7 +107,7 @@ fn fetch_token(a: &ureq::Agent, id: &str, secret: &str) -> Result<(String, Durat
         .send_string("grant_type=client_credentials");
     let text = match res {
         Ok(r) => r.into_string().map_err(|e| format!("spotify: unreadable login answer ({e})"))?,
-        Err(ureq::Error::Status(c, _)) if matches!(c, 400 | 401 | 403) => {
+        Err(ureq::Error::Status(400 | 401 | 403, _)) => {
             return Err("spotify: the client ID / secret were rejected (check AW_SPOTIFY_CLIENT_ID and AW_SPOTIFY_CLIENT_SECRET)".into());
         }
         Err(ureq::Error::Status(c, _)) => return Err(format!("spotify: login answered HTTP {c}")),

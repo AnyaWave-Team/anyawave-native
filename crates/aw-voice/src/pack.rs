@@ -57,7 +57,7 @@ mod tests {
                 let pcm: Vec<f32> = (0..960 * ch as usize).map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let t = (f * 960 + i / ch as usize) as f32 / 48000.0;
-                    (t * (300.0 + 40.0 * (f / 10) as f32) * 6.283).sin() * 0.3 + if f % 9 > 6 { (seed >> 16) as f32 / 65536.0 * 0.5 - 0.25 } else { 0.0 }
+                    (t * (300.0 + 40.0 * (f / 10) as f32) * std::f32::consts::TAU).sin() * 0.3 + if f % 9 > 6 { (seed >> 16) as f32 / 65536.0 * 0.5 - 0.25 } else { 0.0 }
                 }).collect();
                 let n = unsafe { opus::opus_encode_float(enc, pcm.as_ptr(), 960, buf.as_mut_ptr(), 1275) };
                 packets.push(packet(&buf[..n as usize], 960));

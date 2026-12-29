@@ -61,3 +61,7 @@ version = "0.5.5"
 
 [dependencies.rustfft]
 version = "6.1"
+
+# not our code: it stays close to the original
+[lints.clippy]
+all = "allow"

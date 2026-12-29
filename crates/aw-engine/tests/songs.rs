@@ -23,7 +23,7 @@ fn server() -> String {
         let mut wav = std::fs::read(&file).unwrap();
         let _ = std::fs::remove_file(&file);
         let head = wav.len() - 60 * 44100 * 4;
-        for (i, f) in wav[head..].chunks_exact_mut(4).enumerate() {
+        for (i, f) in wav[head..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let hz = 400.0 + 100.0 * (i / (5 * 44100)) as f64;
             let v = ((i as f64 / 44100.0 * hz * std::f64::consts::TAU).sin() * 16000.0) as i16;
             f[..2].copy_from_slice(&v.to_le_bytes());
@@ -92,7 +92,7 @@ fn heard(p: &[Packet]) -> (f64, f32) {
         let mut b = vec![0f32; 5760 * 2];
         let n = unsafe { audiopus_sys::opus_decode_float(d, p.data.as_ptr(), p.len as i32, b.as_mut_ptr(), 5760, 0) };
         assert_eq!(n, 960);
-        if i >= 5 { pcm.extend(b[..1920].chunks_exact(2).map(|f| f[0])); }
+        if i >= 5 { pcm.extend(b[..1920].as_chunks::<2>().0.iter().map(|f| f[0])); }
     }
     unsafe { audiopus_sys::opus_decoder_destroy(d) };
     let ups = pcm.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();

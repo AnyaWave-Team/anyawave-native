@@ -128,12 +128,15 @@ fn plan(tier: Tier, fmt: Fmt, in_rate: u32, codec: CodecType) -> Result<Plan, St
     }
 }
 
+/// sets the filters of a stream
+pub type Configure = Box<dyn Fn(&mut FilterChain) + Send>;
+
 pub struct Opts {
     pub tier: Tier,
     pub fmt: Fmt,
     pub start_ms: i64,
     /// called once the real sample rate is known; set filters here (None = bit-perfect passthrough)
-    pub configure: Option<Box<dyn Fn(&mut FilterChain) + Send>>,
+    pub configure: Option<Configure>,
     /// Some: called with the (Content-Type, human label) before the first byte is written. For who is told `Tier::High` is the
     /// least work: MP3 stays MP3, and AAC in an MP4 file is only unpacked. Without it that is always AAC, as `content_type` says.
     pub told: Option<Told>,
@@ -726,7 +729,7 @@ mod tests {
         let aac = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=440:r=44100:d=3", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts", "-"]).output().unwrap().stdout;
         let frames = |b: &[u8]| { let (mut i, mut v) = (0, Vec::new()); while i + 7 <= b.len() { let n = adts_frame(&b[i..]).unwrap().len; v.push(b[i..i + n].to_vec()); i += n; } v };
         let all = frames(&aac);
-        let play = |file: Vec<u8>, mark: &str, tier, start_ms, configure: Option<Box<dyn Fn(&mut FilterChain) + Send>>| {
+        let play = |file: Vec<u8>, mark: &str, tier, start_ms, configure: Option<Configure>| {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = l.local_addr().unwrap().port();
             std::thread::spawn(move || while let Ok((mut s, _)) = l.accept() {

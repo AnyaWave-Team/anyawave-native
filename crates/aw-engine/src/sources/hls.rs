@@ -50,6 +50,7 @@ fn uri_attr(line: &str) -> Option<String> {
 fn short(u: &str) -> &str { u.split('?').next().unwrap_or(u) }
 
 /// GET with up to 3 retries for network errors, HTTP 429 and 5xx (a single hiccup must not end the track)
+#[allow(clippy::result_large_err)]   // the error of ureq is that large
 fn call_with_retry(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, ureq::Error> {
     let mut attempt = 0usize;
     loop {
@@ -88,7 +89,7 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 
 /// one segment, ready for the decoder
 fn fetch_segment(agent: &ureq::Agent, url: &str, asc: Option<[u8; 2]>) -> io::Result<Vec<u8>> {
-    let bytes = download(agent, url).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let bytes = download(agent, url).map_err(io::Error::other)?;
     match asc {
         Some(asc) => fmp4::segment_to_adts(&bytes, asc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         None => Ok(bytes),

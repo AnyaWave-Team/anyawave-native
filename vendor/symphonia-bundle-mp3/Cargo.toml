@@ -64,3 +64,7 @@ version = "0.5.5"
 
 [dependencies.symphonia-metadata]
 version = "0.5.5"
+
+# not our code: it stays close to the original
+[lints.clippy]
+all = "allow"

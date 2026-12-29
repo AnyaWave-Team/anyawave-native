@@ -95,7 +95,8 @@ fn made_from(v: &Value, path: &str) -> Option<(String, u64)> {
 pub fn original(url: &str) -> Option<(String, u64)> {
     const KEEP: Duration = Duration::from_secs(3600);
     const MOST: usize = 200;
-    static KNOWN: Mutex<Option<HashMap<String, (Instant, Option<(String, u64)>)>>> = Mutex::new(None);
+    type Known = HashMap<String, (Instant, Option<(String, u64)>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
     let (id, path) = url.strip_prefix(FILES).filter(|_| on())?.split_once('/')?;
     let known = || KNOWN.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, o)) = known().as_ref().and_then(|m| m.get(url)).filter(|(t, _)| t.elapsed() < KEEP) { return o.clone(); }

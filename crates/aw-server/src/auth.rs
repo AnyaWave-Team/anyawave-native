@@ -2,7 +2,7 @@
 //!
 //!   1) AW_PASSWORD       = <your password>      plain text, like the normal Lavalink `password:` setting.
 //!   2) AW_PASSWORD_HASH  = $argon2id$v=19$...    Argon2id hash (PHC string, random salt inside). Safer:
-//!                                                the real password is never stored on the server.
+//!      the real password is never stored on the server.
 //!
 //! If NEITHER is set (or the one you set is invalid), the server refuses to start. There is no default
 //! password and no automatic password. If BOTH are set, the hash wins and AW_PASSWORD is ignored (with a warning).

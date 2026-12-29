@@ -6,6 +6,7 @@
 //!   2. crossfade   two sources decoded and mixed with the production `crossfade::mix_block` near the end of a track
 //!   3. DSP         time-scale pre-stage + the C++ filter chain (EQ, reverb, echo, compressor, limiter ...)
 //!   4. encode      libopus, same settings as the production producer (`producer::cfg()`)
+//!
 //! Nothing is cached or replayed: every packet comes out of a live decoder + live filters + a live encoder.
 //!
 //! The audio itself is synthesised once at start-up (a musical loop: chords, bass, kick, hats, arpeggio) and
@@ -95,7 +96,7 @@ impl Resamp {
         Ok(Self { r, planar: [Vec::new(), Vec::new()] })
     }
     fn process(&mut self, stereo: &[f32], out: &mut Vec<f32>) {
-        for f in stereo.chunks_exact(2) { self.planar[0].push(f[0]); self.planar[1].push(f[1]); }
+        for f in stereo.as_chunks::<2>().0 { self.planar[0].push(f[0]); self.planar[1].push(f[1]); }
         loop {
             let need = self.r.input_frames_next();
             if self.planar[0].len() < need { break; }
@@ -162,7 +163,7 @@ fn synth(rate: u32, secs: u32) -> Vec<f32> {
         let mut lead = 0.0f32;
         for h in 1..=6 { lead += (tau * f0 * h as f32 * t).sin() / h as f32; }
         lead *= (-ef * 9.0).exp() * 0.07;
-        if e % 2 == 0 { l += lead * 1.3; r += lead * 0.7; } else { l += lead * 0.7; r += lead * 1.3; }
+        if e.is_multiple_of(2) { l += lead * 1.3; r += lead * 0.7; } else { l += lead * 0.7; r += lead * 1.3; }
         out[2 * i] = l;
         out[2 * i + 1] = r;
     }
@@ -196,7 +197,7 @@ impl Clips {
         }
         let mut packets = Vec::with_capacity(pcm.len() / (CHUNK * 2));
         let mut buf = [0u8; MAX_PACKET];
-        for fr in pcm.chunks_exact(CHUNK * 2) {
+        for fr in pcm.as_chunks::<{ CHUNK * 2 }>().0 {
             let n = unsafe { opus::opus_encode_float(enc, fr.as_ptr(), CHUNK as i32, buf.as_mut_ptr(), buf.len() as i32) };
             if n <= 0 { unsafe { opus::opus_encoder_destroy(enc) }; return Err(format!("opus_encode_float failed ({n})")); }
             packets.push(buf[..n as usize].to_vec());
@@ -232,6 +233,7 @@ impl Clips {
 pub enum SrcKind { Opus, Wav }
 impl SrcKind { fn other(self) -> Self { match self { SrcKind::Opus => SrcKind::Wav, SrcKind::Wav => SrcKind::Opus } } }
 
+#[allow(clippy::large_enum_variant)]   // few of them, and a Box would be one more jump for every frame
 enum Inner {
     Opus { clips: Arc<Clips>, dec: OpusDec, idx: usize },
     Wav { fmt: Box<dyn FormatReader>, dec: Box<dyn Decoder>, track_id: u32, rs: Resamp, sb: Option<SampleBuffer<f32>> },

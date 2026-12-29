@@ -229,7 +229,7 @@ impl Printer {
         let mut b = vec![0f32; WIN];
         while at + WIN <= self.low.len() {
             // print n is made of the windows n and n + 1
-            let (first, second) = (self.nr % self.out.every == 0, self.nr > 0 && (self.nr - 1) % self.out.every == 0);
+            let (first, second) = (self.nr.is_multiple_of(self.out.every), self.nr > 0 && (self.nr - 1).is_multiple_of(self.out.every));
             if first || second {
                 windowed(&mut b, &self.low[at..at + WIN], &self.window);
                 // cannot fail: the lengths are right

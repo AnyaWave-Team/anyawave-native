@@ -1068,7 +1068,8 @@ fn probe(url: String, secs: u64) -> Value {
     let (mut frames, mut pass, mut bytes, mut audio_ms) = (0u64, 0u64, 0u64, 0u64);
     loop {
         match rx.pop() {
-            Ok(p) => { frames += 1; bytes += p.len as u64; audio_ms += p.samples as u64 / 48; if p.passthrough { pass += 1; } if audio_ms >= want_ms { ctl.stop.store(true, Relaxed); } }
+            Ok(p) => { frames += 1; bytes += p.len as u64; audio_ms += p.samples as u64 / 48; if p.passthrough { pass += 1; }
+                if audio_ms >= want_ms { ctl.stop.store(true, Relaxed); } }
             Err(_) => { if h.is_finished() { break; } std::thread::sleep(Duration::from_millis(1)); }
         }
     }
@@ -1170,13 +1171,13 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
     } else { (None, None) };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;   // dropped when this closure ends
-        let configure: Option<Box<dyn Fn(&mut FilterChain) + Send>> = filters.map(|f| {
-            Box::new(move |c: &mut FilterChain| filters::apply(c, &f, 100)) as Box<dyn Fn(&mut FilterChain) + Send>
+        let configure: Option<hifi::Configure> = filters.map(|f| {
+            Box::new(move |c: &mut FilterChain| filters::apply(c, &f, 100)) as hifi::Configure
         });
         let opts = Opts { tier, fmt, start_ms, configure, told };
         match hifi::stream(&url, opts, Box::new(ChanWriter(tx2.clone()))) {
-            Ok(i) => tracing::info!(icon = "🎧", easy = %say!(en: "Hi-fi stream finished ({size})", th: "ส่งเสียง Hi-fi จบแล้ว ({size})", es: "Transmisión hi-fi terminada ({size})", size = aw_engine::vlog::bytes(i.bytes_out as u64)), "hifi done: {}->{} Hz, {} ch, {} bytes, filtered={}", i.in_rate, i.out_rate, i.channels, i.bytes_out, i.filtered),
-            Err(e) => { tracing::warn!(icon = "❌", easy = %say!(en: "Hi-fi stream failed: {why}", th: "ส่งเสียง Hi-fi ไม่สำเร็จ: {why}", es: "Falló la transmisión hi-fi: {why}", why = say::why(&e.to_string())), "hifi failed: {e}"); let _ = tx2.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))); }
+            Ok(i) => tracing::info!(icon = "🎧", easy = %say!(en: "Hi-fi stream finished ({size})", th: "ส่งเสียง Hi-fi จบแล้ว ({size})", es: "Transmisión hi-fi terminada ({size})", size = aw_engine::vlog::bytes(i.bytes_out)), "hifi done: {}->{} Hz, {} ch, {} bytes, filtered={}", i.in_rate, i.out_rate, i.channels, i.bytes_out, i.filtered),
+            Err(e) => { tracing::warn!(icon = "❌", easy = %say!(en: "Hi-fi stream failed: {why}", th: "ส่งเสียง Hi-fi ไม่สำเร็จ: {why}", es: "Falló la transmisión hi-fi: {why}", why = say::why(&e.to_string())), "hifi failed: {e}"); let _ = tx2.blocking_send(Err(std::io::Error::other(e))); }
         }
     });
     drop(tx);
