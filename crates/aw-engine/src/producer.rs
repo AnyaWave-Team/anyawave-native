@@ -360,7 +360,7 @@ impl Drop for OpusDec { fn drop(&mut self) { if !self.0.is_null() { unsafe { opu
 enum Resamp { Usual(crate::resample::To48), Other(Box<AnyRate>) }
 impl Resamp {
     fn new(rate: u32) -> Result<Self, String> {
-        Ok(if rate == 44_100 { Resamp::Usual(crate::resample::To48::new()) } else { Resamp::Other(Box::new(AnyRate::new(rate)?)) })
+        Ok(if rate == 44_100 { Resamp::Usual(crate::resample::To48::with(cfg().own)) } else { Resamp::Other(Box::new(AnyRate::new(rate)?)) })
     }
     fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process(left, right), Resamp::Other(r) => r.process(left, right) } }
     fn process_mono(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process_mono(left, right), Resamp::Other(r) => r.process(left, right) } }

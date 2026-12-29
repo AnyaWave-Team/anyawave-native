@@ -107,10 +107,11 @@ static WAYS: [[u32; 256]; 16] = {
 fn ways(n: usize, k: usize) -> u32 { WAYS[n.min(k) & 15][n.max(k) & 255] }
 
 // ---------------------------------------------------------------- range coder (section 4.1)
-struct Coder<'a> { buf: &'a mut [u8], from_end: usize, at: usize, end_bits: u64, end_n: u32, total: i32, rng: u32, val: u32, rem: i32, ext: u32, full: bool }
+/// `low` holds the 31 bits of the coder and above them `held` bits that are done, and a carry
+struct Coder<'a> { buf: &'a mut [u8], from_end: usize, at: usize, end_bits: u64, end_n: u32, total: i32, rng: u32, low: u64, held: u32, full: bool }
 
 impl<'a> Coder<'a> {
-    fn new(buf: &'a mut [u8]) -> Self { Self { buf, from_end: 0, at: 0, end_bits: 0, end_n: 0, total: 33, rng: 1 << 31, val: 0, rem: -1, ext: 0, full: false } }
+    fn new(buf: &'a mut [u8]) -> Self { Self { buf, from_end: 0, at: 0, end_bits: 0, end_n: 0, total: 33, rng: 1 << 31, low: 0, held: 0, full: false } }
     /// bits so far, rounded up
     #[inline(always)]
     fn tell(&self) -> i32 { self.total - (32 - self.rng.leading_zeros() as i32) }
@@ -123,26 +124,32 @@ impl<'a> Coder<'a> {
         let b = (r >> 12) - 8;
         (self.total << EIGHTH) - ((l << 3) + b as i32 + (r > STEP[(b & 7) as usize]) as i32)
     }
-    fn byte(&mut self, b: u8) { if self.at + self.from_end < self.buf.len() { self.buf[self.at] = b; self.at += 1; } else { self.full = true; } }
-    fn carry(&mut self, c: u32) {
-        if c == 255 { self.ext += 1; return; }
-        let up = c >> 8;
-        if self.rem >= 0 { self.byte((self.rem as u32 + up) as u8); }
-        while self.ext > 0 { self.byte((255 + up) as u8); self.ext -= 1; }
-        self.rem = (c & 255) as i32;
+    /// writes what is held
+    #[inline(always)]
+    fn give(&mut self) {
+        let done = self.low >> 31;
+        self.low &= 0x7fff_ffff;
+        if done >> self.held != 0 {
+            for b in self.buf[..self.at].iter_mut().rev() { *b = b.wrapping_add(1); if *b != 0 { break; } }
+        }
+        while self.held > 0 {
+            self.held -= 8;
+            if self.at + self.from_end < self.buf.len() { self.buf[self.at] = (done >> self.held) as u8; self.at += 1; } else { self.full = true; }
+        }
     }
+    /// How many bytes are done is as good as random (0, 1 or 2; the finest step there is needs no more): no branch for that
     #[inline(always)]
     fn normalize(&mut self) {
-        while self.rng <= 1 << 23 {
-            self.carry(self.val >> 23);
-            self.val = (self.val << 8) & 0x7fff_ffff;
-            self.rng <<= 8;
-            self.total += 8;
-        }
+        let by = ((self.rng - 1).leading_zeros() - 1) & !7;
+        self.low <<= by;
+        self.rng <<= by;
+        self.total += by as i32;
+        self.held += by;
+        if self.held >= 24 { self.give(); }
     }
     #[inline(always)]
     fn put(&mut self, r: u32, lo: u32, hi: u32, of: u32) {
-        if lo > 0 { self.val = self.val.wrapping_add(self.rng - r * (of - lo)); self.rng = r * (hi - lo); } else { self.rng -= r * (of - hi); }
+        if lo > 0 { self.low += (self.rng - r * (of - lo)) as u64; self.rng = r * (hi - lo); } else { self.rng -= r * (of - hi); }
         self.normalize();
     }
     #[inline(always)]
@@ -152,7 +159,7 @@ impl<'a> Coder<'a> {
     fn bit(&mut self, yes: bool, p: u32) {
         let s = self.rng >> p;
         let r = self.rng - s;
-        if yes { self.val = self.val.wrapping_add(r); self.rng = s; } else { self.rng = r; }
+        if yes { self.low += r as u64; self.rng = s; } else { self.rng = r; }
         self.normalize();
     }
     fn icdf(&mut self, s: usize, t: &[u8], bits: u32) { self.put(self.rng >> bits, (1 << bits) - if s > 0 { t[s - 1] as u32 } else { 1 << bits }, (1 << bits) - t[s] as u32, 1 << bits) }
@@ -162,9 +169,17 @@ impl<'a> Coder<'a> {
         self.end_bits |= (v as u64) << self.end_n;
         self.end_n += n;
         self.total += n as i32;
-        while self.end_n >= 8 { self.end_byte(self.end_bits as u8); self.end_bits >>= 8; self.end_n -= 8; }
+        if self.end_n >= 32 { self.end_bytes(4); }
     }
-    fn end_byte(&mut self, b: u8) { if self.at + self.from_end < self.buf.len() { self.from_end += 1; let n = self.buf.len(); self.buf[n - self.from_end] = b; } else { self.full = true; } }
+    /// the first `n` of them
+    #[inline(always)]
+    fn end_bytes(&mut self, n: usize) {
+        let to = self.buf.len() - self.from_end;
+        if n > to { self.full = true; return; }
+        for b in self.buf[to - n..to].iter_mut().rev() { *b = self.end_bits as u8; self.end_bits >>= 8; }
+        self.from_end += n;
+        self.end_n -= 8 * n as u32;
+    }
     #[inline(always)]
     fn uint(&mut self, v: u32, of: u32) {
         let top = of - 1;
@@ -196,13 +211,16 @@ impl<'a> Coder<'a> {
         self.put(self.rng >> 15, fl, fl + fs, 32768);
     }
     fn done(mut self) -> bool {
+        self.give();
         let mut l = self.rng.leading_zeros() as i32;
-        let mut mask = 0x7fff_ffffu32 >> l;
-        let mut end = self.val.wrapping_add(mask) & !mask;
-        if end | mask >= self.val.wrapping_add(self.rng) { l += 1; mask >>= 1; end = self.val.wrapping_add(mask) & !mask; }
-        while l > 0 { self.carry(end >> 23); end = (end << 8) & 0x7fff_ffff; l -= 8; }
-        if self.rem >= 0 || self.ext > 0 { self.carry(0); }
-        if self.full { return false; }
+        let mut mask = 0x7fff_ffffu64 >> l;
+        let mut end = (self.low + mask) & !mask;
+        if end | mask >= self.low + self.rng as u64 { l += 1; mask >>= 1; end = (self.low + mask) & !mask; }
+        self.low = end;
+        while l > 0 { self.low <<= 8; self.held += 8; l -= 8; }
+        self.give();
+        self.end_bytes(self.end_n as usize / 8);
+        if self.full || self.at + self.from_end > self.buf.len() { return false; }
         let (at, end_at) = (self.at, self.buf.len() - self.from_end);
         self.buf[at..end_at].fill(0);
         if self.end_n > 0 {
@@ -226,25 +244,51 @@ fn log2tan(s: i32, c: i32) -> i32 {
     let (c, s) = (c << (15 - lc), s << (15 - ls));
     (ls - lc) * 2048 + mul16(s, mul16(s, -2597) + 7932) - mul16(c, mul16(c, -2597) + 7932)
 }
+/// 2^32 / i, rounded up: to divide by multiplying. Exact for all that is divided here (below 2^23, by at most 351)
+static ONE_IN: [u64; 352] = {
+    let mut t = [0u64; 352];
+    let mut i = 1;
+    while i < 352 { t[i] = (1u64 << 32).div_ceil(i as u64); i += 1; }
+    t
+};
+/// how many steps so many bits (in 1/8) are good for
+static STEPS: [i32; 65] = {
+    let mut t = [1i32; 65];
+    let mut b = 4;
+    while b < 65 { t[b] = ((EXP2[b & 7] >> (14 - (b >> 3))) + 1) >> 1 << 1; b += 1; }
+    t
+};
 /// into how many steps the angle between two halves is cut
 #[inline(always)]
 fn steps(n: i32, b: i32, offset: i32, cap: i32) -> i32 {
     let n2 = 2 * n - 1;
-    let qb = ((b + n2 * offset) / n2).min(b - cap - (4 << EIGHTH)).min(8 << EIGHTH);
-    if qb < 4 { 1 } else { ((EXP2[(qb & 7) as usize] >> (14 - (qb >> 3))) + 1) >> 1 << 1 }
+    let each = ((b + n2 * offset).max(0) as u64 * ONE_IN[n2 as usize]) >> 32;
+    STEPS[(each as i32).min(b - cap - (4 << EIGHTH)).clamp(0, 8 << EIGHTH) as usize]
+}
+/// log2 of the tangent of step `v` of `q` (even, at most 256) is at (q / 2)^2 - 1 + v
+fn leans() -> &'static [i16; 129 * 129] {
+    static T: OnceLock<Box<[i16; 129 * 129]>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = Box::new([0i16; 129 * 129]);
+        for half in 1..=128i32 {
+            for v in 1..2 * half {
+                let a = v * 16384 / (2 * half);
+                t[(half * half - 1 + v) as usize] = log2tan(cosine(16384 - a), cosine(a)) as i16;
+            }
+        }
+        t
+    })
 }
 /// the bits that go to the first half rather than the second
 #[inline(always)]
-fn tilt(n: i32, angle: i32) -> i32 {
-    match angle { 0 => -16384, 16384 => 16384, a => mul16((n - 1) << 7, log2tan(cosine(16384 - a), cosine(a))) }
+fn tilt(leans: &[i16; 129 * 129], n: i32, v: i32, q: i32) -> i32 {
+    if v == 0 { -16384 } else if v == q { 16384 } else { mul16((n - 1) << 7, leans[((q >> 1) * (q >> 1) - 1 + v) as usize] as i32) }
 }
-/// atan(y / x) of two positive numbers, 0..=16384 for a quarter turn
+/// atan(y / x) of two positive numbers, given their squares; 0..=16384 for a quarter turn
 #[inline(always)]
-fn angle(x: f32, y: f32) -> i32 {
-    let (x2, y2) = (x * x, y * y);
-    if x2 + y2 < 1e-18 { return 0; }
+fn angle(x2: f32, y2: f32) -> i32 {
     let (p, q) = (x2.max(y2), x2.min(y2));
-    let a = x * y * (p + 0.431_579_74 * q) / ((p + 0.678_484_03 * q) * (p + 0.085_955_42 * q));
+    let a = (x2 * y2).sqrt() * (p + 0.431_579_74 * q) / ((p + 0.678_484_03 * q) * (p + 0.085_955_42 * q));
     // which one is louder is as good as random: no branch
     const FROM: [(f32, f32); 2] = [(0.0, 1.0), (std::f32::consts::FRAC_PI_2, -1.0)];
     let (from, way) = FROM[(x2 < y2) as usize];
@@ -271,7 +315,7 @@ fn tables() -> &'static Tables {
 }
 
 /// room to work in, made once
-struct Work { fft: Vec<Complex<f32>>, scratch: Vec<Complex<f32>>, x: [[f32; VALUES]; 2], mag: [f32; 184], twice: [f32; 184], pulses: [i32; 184] }
+struct Work { fft: Vec<Complex<f32>>, scratch: Vec<Complex<f32>>, time: [f32; N + OVERLAP], re: [f32; H], im: [f32; H], f: [f32; VALUES], x: [[f32; VALUES]; 2], mag: [f32; 184], twice: [f32; 184], pulses: [i32; 184] }
 
 pub struct LightEnc {
     bytes: usize,
@@ -291,7 +335,7 @@ pub struct LightEnc {
 }
 
 /// What one band is coded with
-struct Band<'a, 'b> { ec: &'a mut Coder<'b>, i: usize, left: i32, mag: &'a mut [f32; 184], twice: &'a mut [f32; 184], pulses: &'a mut [i32; 184] }
+struct Band<'a, 'b> { ec: &'a mut Coder<'b>, leans: &'static [i16; 129 * 129], i: usize, left: i32, mag: &'a mut [f32; 184], twice: &'a mut [f32; 184], pulses: &'a mut [i32; 184] }
 
 impl LightEnc {
     /// None on a processor that cannot do it: libopus is as fast there
@@ -299,7 +343,7 @@ impl LightEnc {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("lzcnt") {
             let z = Complex::new(0.0, 0.0);
-            let work = Box::new(Work { fft: vec![z; H], scratch: vec![z; tables().fft.get_inplace_scratch_len()], x: [[0.0; VALUES]; 2], mag: [0.0; 184], twice: [0.0; 184], pulses: [0; 184] });
+            let work = Box::new(Work { fft: vec![z; H], scratch: vec![z; tables().fft.get_inplace_scratch_len()], time: [0.0; N + OVERLAP], re: [0.0; H], im: [0.0; H], f: [0.0; VALUES], x: [[0.0; VALUES]; 2], mag: [0.0; 184], twice: [0.0; 184], pulses: [0; 184] });
             let mut e = Self { bytes: 0, before: [[0.0; OVERLAP]; 2], last: [0.0; 2], old: [[0.0; BANDS]; 2], off: [[0.0; BANDS]; 2], alone: 0.0, fresh: true, range: 0, work };
             e.set_bitrate(bitrate);
             return Some(e);
@@ -373,6 +417,7 @@ impl LightEnc {
         }
         // the shape of each band
         let all = total << EIGHTH;
+        let leans = leans();
         let Work { x: [xl, xr], mag, twice, pulses, .. } = &mut *self.work;
         for i in 0..a.coded {
             let tell = ec.tell8();
@@ -380,7 +425,7 @@ impl LightEnc {
             let left = all - tell - 1;
             let b = (left + 1).min(a.bits[i] + a.balance / 3.min(a.coded - i) as i32).clamp(0, 16383);
             let (l, r) = (&mut xl[EDGE[i] * 8..EDGE[i + 1] * 8], &mut xr[EDGE[i] * 8..EDGE[i + 1] * 8]);
-            let mut band = Band { ec: &mut ec, i, left, mag, twice, pulses };
+            let mut band = Band { ec: &mut ec, leans, i, left, mag, twice, pulses };
             band.stereo(l, r, b, alike[i], [level[0][i], level[1][i]]);
             a.balance += a.bits[i] + tell;
         }
@@ -413,19 +458,31 @@ impl LightEnc {
         use std::arch::x86_64::*;
         let t = tables();
         let w = &t.window;
-        let mut x = [0f32; N + OVERLAP];
-        x[..OVERLAP].copy_from_slice(&self.before[ch]);
-        // the treble is raised; the decoder lowers it again
-        let mut side = [0f32; N + 1];
-        side[0] = self.last[ch];
-        for (s, f) in side[1..].iter_mut().zip(pcm.chunks_exact(2)) { *s = f[ch] * 32768.0; }
-        for i in 0..N { x[OVERLAP + i] = side[i + 1] - 0.850_006_1 * side[i]; }
-        self.last[ch] = side[N];
-        self.before[ch].copy_from_slice(&x[N..]);
-        // window, and fold 1080 samples into 480 pairs
         const Q: usize = OVERLAP / 4;
         const M: usize = OVERLAP / 2;
-        let (mut re, mut im) = ([0f32; H], [0f32; H]);
+        let Work { fft, scratch, time: x, re, im, f, x: out, .. } = &mut *self.work;
+        assert!(fft.len() == H && pcm.len() == 2 * N);
+        x[..OVERLAP].copy_from_slice(&self.before[ch]);
+        // the treble is raised; the decoder lowers it again
+        x[OVERLAP] = pcm[ch] * 32768.0 - 0.850_006_1 * self.last[ch];
+        // SAFETY: the highest place read is 2 * (N - 8) + 16, the highest one written OVERLAP + N
+        unsafe {
+            let (up, back) = (_mm256_set1_ps(32768.0), _mm256_set1_ps(-0.850_006_1 * 32768.0));
+            let mut i = 1;
+            while i < N {
+                let i8 = i.min(N - 8);
+                // this sample and the one before it, of both sides; then only one side
+                let p = pcm.as_ptr().add(2 * i8);
+                let raised = |p: *const f32| _mm256_fmadd_ps(_mm256_loadu_ps(p), up, _mm256_mul_ps(_mm256_loadu_ps(p.sub(2)), back));
+                let (a, b) = (raised(p), raised(p.add(8)));
+                let v = if ch == 0 { _mm256_shuffle_ps(a, b, 0b10_00_10_00) } else { _mm256_shuffle_ps(a, b, 0b11_01_11_01) };
+                _mm256_storeu_ps(x.as_mut_ptr().add(OVERLAP + i8), _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), 0b11_01_10_00)));
+                i += 8;
+            }
+        }
+        self.last[ch] = pcm[2 * N - 2 + ch] * 32768.0;
+        self.before[ch].copy_from_slice(&x[N..]);
+        // window, and fold 1080 samples into 480 pairs
         for i in 0..Q {
             let (up, down) = (w[M + 2 * i], w[M - 1 - 2 * i]);
             re[i] = down * x[M + N + 2 * i] + up * x[N - 1 + M - 2 * i];
@@ -437,9 +494,6 @@ impl LightEnc {
             re[i] = down * x[N - 1 + M - 2 * i] - up * x[M + 2 * i - N];
             im[i] = down * x[M + 2 * i] + up * x[2 * N - 1 + M - 2 * i];
         }
-        let mut f = [0f32; VALUES];
-        let Work { fft, scratch, x: out, .. } = &mut *self.work;
-        assert!(fft.len() == H);
         // SAFETY: the AVX2 reads and writes below stay within the arrays, for the reasons given there
         unsafe {
             let (re, im, z) = (re.as_mut_ptr(), im.as_mut_ptr(), fft.as_mut_ptr() as *mut f32);
@@ -545,37 +599,43 @@ fn trim(log: &[[f32; BANDS]; 2], alike: &[f32; BANDS]) -> usize {
 
 struct Shares { bits: [i32; BANDS], fine: [i32; BANDS], later: [bool; BANDS], balance: i32, coded: usize }
 
+const fn width(j: usize) -> i32 { (EDGE[j + 1] - EDGE[j]) as i32 }
+/// most and fewest bits of a band, and `ALLOC` for its width; both sides, in 1/8 bit
+static CAP: [i32; BANDS] = { let mut t = [0; BANDS]; let mut i = 0; while i < BANDS { t[i] = (CAPS[i] + 64) * 2 * (width(i) << LM) >> 2; i += 1; } t };
+static LEAST: [i32; BANDS] = { let mut t = [0; BANDS]; let mut i = 0; while i < BANDS { let l = (3 * width(i) << LM << EIGHTH) >> 4; t[i] = if l > 2 << EIGHTH { l } else { 2 << EIGHTH }; i += 1; } t };
+static SHARE: [[i32; BANDS]; 11] = {
+    let mut t = [[0; BANDS]; 11];
+    let mut v = 0;
+    while v < 11 { let mut j = 0; while j < BANDS { t[v][j] = 2 * width(j) * ALLOC[v][j] << LM >> 2; j += 1; } v += 1; }
+    t
+};
 /// Which band gets how many bits (section 4.3.3). The decoder does the same sum, so every step has to be as it is.
 fn share_out(ec: &mut Coder, total: i32, trim: i32) -> Shares {
     const C: i32 = 2;
     let mut total = total.max(0) - 8;                    // 1 bit: "no more bands are left out"
     let mut shared = LOG2_FRAC[BANDS];
     total -= shared + 8;                                 // where sharing begins, and 1 bit: "left and right apart?"
-    let width = |j: usize| (EDGE[j + 1] - EDGE[j]) as i32;
-    let cap: [i32; BANDS] = std::array::from_fn(|i| (CAPS[i] + 64) * C * (width(i) << LM) >> 2);
-    let least: [i32; BANDS] = std::array::from_fn(|j| (C << EIGHTH).max((3 * width(j) << LM << EIGHTH) >> 4));
+    let (cap, least) = (&CAP, &LEAST);
     let lean: [i32; BANDS] = std::array::from_fn(|j| C * width(j) * (trim - 5 - LM) * (BANDS - j - 1) as i32 * (1 << (LM + EIGHTH)) >> 6);
-    let of = |v: usize, j: usize| { let b = C * width(j) * ALLOC[v][j] << LM >> 2; if b > 0 { (b + lean[j]).max(0) } else { b } };
+    let of = |v: usize, j: usize| { let b = SHARE[v][j]; if b > 0 { (b + lean[j]).max(0) } else { b } };
     let floor = C << EIGHTH;
-    let sum = |get: &dyn Fn(usize) -> i32| {
-        let (mut s, mut done) = (0, false);
-        for j in (0..BANDS).rev() {
-            let b = get(j);
-            if b >= least[j] || done { done = true; s += b.min(cap[j]); } else if b >= floor { s += floor; }
-        }
-        s
+    let sum = |b: &[i32; BANDS]| {
+        // bands at the top that get too little get next to nothing
+        let top = (0..BANDS).rev().find(|&j| b[j] >= least[j]).map_or(0, |j| j + 1);
+        let s: i32 = b[..top].iter().zip(cap).map(|(b, c)| *b.min(c)).sum();
+        s + b[top..].iter().map(|b| if *b >= floor { floor } else { 0 }).sum::<i32>()
     };
     let (mut lo, mut hi) = (1usize, ALLOC.len() - 1);
     loop {
         let mid = (lo + hi) >> 1;
-        if sum(&|j| of(mid, j)) > total { hi = mid - 1; } else { lo = mid + 1; }
+        if sum(&std::array::from_fn(|j| of(mid, j))) > total { hi = mid - 1; } else { lo = mid + 1; }
         if lo > hi { break; }
     }
     let (low, high) = (lo - 1, lo);
     let one: [i32; BANDS] = std::array::from_fn(|j| of(low, j));
     let two: [i32; BANDS] = std::array::from_fn(|j| ((if high >= ALLOC.len() { cap[j] } else { of(high, j) }) - one[j]).max(0));
     let (mut lo, mut hi) = (0, 64);
-    for _ in 0..6 { let mid = (lo + hi) >> 1; if sum(&|j| one[j] + (mid * two[j] >> 6)) > total { hi = mid; } else { lo = mid; } }
+    for _ in 0..6 { let mid = (lo + hi) >> 1; if sum(&std::array::from_fn(|j| one[j] + (mid * two[j] >> 6))) > total { hi = mid; } else { lo = mid; } }
     let mut bits = [0i32; BANDS];
     let (mut used, mut done) = (0, false);
     for j in (0..BANDS).rev() {
@@ -666,6 +726,22 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     add8(s) + rest
 }
 
+/// `dot` of a signal with itself; what is left behind the last whole eight in one go as well
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+fn energy(a: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let whole = a.len() & !7;
+    // SAFETY: chunks of 8, and behind them only as many values as there are
+    unsafe {
+        let v = _mm256_maskload_ps(a.as_ptr().add(whole), _mm256_loadu_si256(LAST.as_ptr().add(8 - (a.len() - whole)) as *const __m256i));
+        let mut s = _mm256_mul_ps(v, v);
+        for x in a.chunks_exact(8) { let v = _mm256_loadu_ps(x.as_ptr()); s = _mm256_fmadd_ps(v, v, s); }
+        add8(s)
+    }
+}
+
 /// How many of the `most` prices from `at` on are below `want`. They rise, so it is the place of the first that is not.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1")]
@@ -699,16 +775,16 @@ impl Band<'_, '_> {
             let (a1, a2) = (level[0] * g, level[1] * g * flip);
             for (x, y) in l.iter_mut().zip(r) { *x = a1 * *x + a2 * *y; }
         };
-        let mut a = 0;
+        let mut at = 0;
         if q != 1 {
-            let t = angle((1.0 + alike).max(0.0).sqrt(), (1.0 - alike).max(0.0).sqrt());
+            let t = angle((1.0 + alike).max(0.0), (1.0 - alike).max(0.0));
             let v = (t * q + 8192) >> 14;
             // three times as likely up to the middle
             let half = q / 2;
             let of = 3 * (half + 1) + half;
             if v <= half { self.ec.range(3 * v as u32, 3 * (v + 1) as u32, of as u32); } else { let lo = (v - 1 - half + (half + 1) * 3) as u32; self.ec.range(lo, lo + 1, of as u32); }
-            a = v * 16384 / q;
-            if a == 0 { one(l, r, 1.0); } else {
+            at = v;
+            if v == 0 { one(l, r, 1.0); } else {
                 const S: f32 = std::f32::consts::FRAC_1_SQRT_2;
                 for (x, y) in l.iter_mut().zip(r.iter_mut()) { let (p, q) = (*x * S, *y * S); *x = p + q; *y = q - p; }
             }
@@ -719,56 +795,54 @@ impl Band<'_, '_> {
         }
         let spent = self.ec.tell8() - tell;
         b -= spent;
-        self.halves(l, r, n, b, spent, a, LM);
+        self.halves(l, r, n, b, spent, at, q, LM);
     }
 
-    /// the bits that are left for two halves, the one that gets more first
+    /// The bits that are left for two halves, the one that gets more first. Which one that is is as good as random: they
+    /// change places without a branch. `v` of `q`: how loud the second one is
     #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt")]
-    fn halves(&mut self, x: &mut [f32], y: &mut [f32], n: i32, b: i32, spent: i32, a: i32, lm: i32) {
-        let mut mb = b.min((b - tilt(n, a)) / 2).max(0);
-        let mut sb = b - mb;
+    #[allow(clippy::too_many_arguments)]
+    fn halves(&mut self, x: &[f32], y: &[f32], n: i32, b: i32, spent: i32, v: i32, q: i32, lm: i32) {
+        let mb = b.min((b - tilt(self.leans, n, v, q)) / 2).max(0);
+        let sb = b - mb;
         self.left -= spent;
         let before = self.left;
-        if mb >= sb {
-            self.part(x, mb, lm);
-            let spare = mb - (before - self.left);
-            if spare > 24 && a != 0 { sb += spare - 24; }
-            self.part(y, sb, lm);
-        } else {
-            self.part(y, sb, lm);
-            let spare = sb - (before - self.left);
-            if spare > 24 && a != 16384 { mb += spare - 24; }
-            self.part(x, mb, lm);
-        }
+        let swap = (mb < sb) as usize;
+        let (parts, bits) = ([x, y], [mb, sb]);
+        self.part(parts[swap], bits[swap], lm);
+        let spare = bits[swap] - (before - self.left);
+        let more = if spare > 24 && v != [0, q][swap] { spare - 24 } else { 0 };
+        self.part(parts[swap ^ 1], bits[swap ^ 1] + more, lm);
     }
 
     /// One signal: as pulses, or cut in two when it has more bits than one number can hold
     #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt")]
-    fn part(&mut self, x: &mut [f32], mut b: i32, lm: i32) {
+    fn part(&mut self, x: &[f32], mut b: i32, lm: i32) {
         if b <= 0 { return; }
         let n = x.len();
         let at = PRICE_AT[(lm + 1) as usize][self.i] as usize;
         let price = &PRICES[at..];
         let most = price[0] as usize;
         if lm != -1 && b > price[most] as i32 + 12 && n > 2 {
-            let (x, y) = x.split_at_mut(n / 2);
+            let (x, y) = x.split_at(n / 2);
             let (n, lm) = (n as i32 / 2, lm - 1);
             let cap = LOG_N[self.i] + lm * 8;
             let q = steps(n, b, (cap >> 1) - 4, cap);
             let tell = self.ec.tell8();
-            let mut a = 0;
+            let mut v = 0;
             if q != 1 {
-                let t = angle((1e-15 + dot(x, x)).sqrt(), (1e-15 + dot(y, y)).sqrt());
-                let v = (t * q + 8192) >> 14;
+                let t = angle(1e-15 + energy(x), 1e-15 + energy(y));
+                v = (t * q + 8192) >> 14;
                 let half = q >> 1;
                 let of = (half + 1) * (half + 1);
-                let (lo, w) = if v <= half { (v * (v + 1) >> 1, v + 1) } else { (of - ((q + 1 - v) * (q + 2 - v) >> 1), q + 1 - v) };
+                let far = (v > half) as i32;
+                let w = [v, q - v][far as usize] + 1;
+                let lo = [w * (w - 1) >> 1, of - (w * (w + 1) >> 1)][far as usize];
                 self.ec.range(lo as u32, (lo + w) as u32, of as u32);
-                a = v * 16384 / q;
             }
             let spent = self.ec.tell8() - tell;
             b -= spent;
-            return self.halves(x, y, n, b, spent, a, lm);
+            return self.halves(x, y, n, b, spent, v, q, lm);
         }
         // the number of pulses whose price is nearest
         let want = b - 1;
@@ -781,7 +855,12 @@ impl Band<'_, '_> {
         while self.left < 0 && q > 0 { self.left += cost(q); q -= 1; self.left -= cost(q); }
         if q == 0 { return; }
         let k = if q < 8 { q } else { (8 + (q & 7)) << ((q >> 3) - 1) };
-        self.search(x, k as i32);
+        match n {
+            2..=8 => self.few::<1>(x, k as i32),
+            9..=16 => self.few::<2>(x, k as i32),
+            17..=24 => self.few::<3>(x, k as i32),
+            _ => self.search(x, k as i32),
+        }
         // the number of this pattern among all that there are
         let y = &self.pulses[..n];
         let mut i = (y[n - 1] < 0) as u32;
@@ -801,6 +880,92 @@ impl Band<'_, '_> {
         }
         debug_assert_eq!(p, k);
         self.ec.uint(i, ways(n, k).wrapping_add(ways(n, k + 1)));
+    }
+
+    /// `search` for at most 24 values, V times 8: nearly all there are. Everything stays in registers. Whether there is a pulse
+    /// too many or too few, or neither, is as good as random: that step is always done, with nothing to add if nothing is to be.
+    #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt")]
+    fn few<const V: usize>(&mut self, x: &[f32], k: i32) {
+        use std::arch::x86_64::*;
+        let n = x.len();
+        assert!(V >= 1 && n > V * 8 - 8 && n <= V * 8 && V <= 3);
+        // SAFETY: `x` is read below n only, and `pulses` has more than 24 places
+        unsafe {
+            let (none, abs) = (_mm256_setzero_ps(), _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)));
+            let inside = _mm256_loadu_si256(LAST.as_ptr().add(V * 8 - n) as *const __m256i);
+            let (mut v, mut mag, mut s) = ([none; V], [none; V], none);
+            for j in 0..V {
+                v[j] = if j + 1 < V { _mm256_loadu_ps(x.as_ptr().add(j * 8)) } else { _mm256_maskload_ps(x.as_ptr().add(j * 8), inside) };
+                mag[j] = _mm256_and_ps(abs, v[j]);
+                s = _mm256_add_ps(s, mag[j]);
+            }
+            let mut sum = add8(s);
+            if !(sum > 1e-15 && sum < 64.0) { mag = [none; V]; mag[0] = _mm256_setr_ps(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0); sum = 1.0; }
+            let g = _mm256_set1_ps(k as f32 / sum);
+            let (mut y, mut xy, mut yy, mut cnt) = ([_mm256_setzero_si256(); V], none, none, _mm256_setzero_si256());
+            for j in 0..V {
+                y[j] = _mm256_cvtps_epi32(_mm256_mul_ps(mag[j], g));
+                let f = _mm256_cvtepi32_ps(y[j]);
+                cnt = _mm256_add_epi32(cnt, y[j]);
+                xy = _mm256_fmadd_ps(mag[j], f, xy);
+                yy = _mm256_fmadd_ps(f, f, yy);
+            }
+            let c = _mm_add_epi32(_mm256_castsi256_si128(cnt), _mm256_extracti128_si256(cnt, 1));
+            let c = _mm_add_epi32(c, _mm_shuffle_epi32(c, 0b01_00_11_10));
+            let c = _mm_add_epi32(c, _mm_shuffle_epi32(c, 0b10_11_00_01));
+            let mut left = k - _mm_cvtsi128_si32(c);
+            let (mut xy, mut yy) = (add8(xy), add8(yy));
+            let way = left.signum();
+            let (one, put) = (_mm256_set1_ps(way as f32), _mm256_set1_epi32(-((way > 0) as i32)));
+            let first = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            loop {
+                yy += 1.0;
+                let (vxy, vyy) = (_mm256_set1_ps(xy), _mm256_set1_ps(yy));
+                let (mut best, mut at, mut here) = (none, _mm256_setzero_si256(), first);
+                for j in 0..V {
+                    let f = _mm256_cvtepi32_ps(y[j]);
+                    // how far the pattern then points the way `x` does
+                    let r = _mm256_mul_ps(_mm256_fmadd_ps(one, mag[j], vxy), _mm256_rsqrt_ps(_mm256_max_ps(_mm256_fmadd_ps(one, _mm256_add_ps(f, f), vyy), _mm256_set1_ps(1e-3))));
+                    // one is put anywhere inside, or taken away where there are some
+                    let mut may = _mm256_or_si256(put, _mm256_cmpgt_epi32(y[j], _mm256_setzero_si256()));
+                    if j + 1 == V { may = _mm256_and_si256(may, inside); }
+                    let r = _mm256_and_ps(r, _mm256_castsi256_ps(may));
+                    let better = _mm256_cmp_ps(r, best, _CMP_GT_OQ);
+                    best = _mm256_max_ps(best, r);
+                    at = _mm256_blendv_epi8(at, here, _mm256_castps_si256(better));
+                    here = _mm256_add_epi32(here, _mm256_set1_epi32(8));
+                }
+                let h = _mm256_max_ps(best, _mm256_permute2f128_ps(best, best, 1));
+                let h = _mm256_max_ps(h, _mm256_permute_ps(h, 0b01_00_11_10));
+                let h = _mm256_max_ps(h, _mm256_permute_ps(h, 0b10_11_00_01));
+                let lane = _mm256_movemask_ps(_mm256_cmp_ps(best, h, _CMP_EQ_OQ)).trailing_zeros() & 7;
+                let place = _mm256_permutevar8x32_epi32(at, _mm256_castsi128_si256(_mm_cvtsi32_si128(lane as i32)));
+                let (place, by) = (_mm256_broadcastd_epi32(_mm256_castsi256_si128(place)), _mm256_set1_epi32(way));
+                let mut here = first;
+                left -= way;
+                if left != 0 {
+                    let (mut m, mut f) = (none, none);
+                    let mut here = first;
+                    for j in 0..V {
+                        let hit = _mm256_castsi256_ps(_mm256_cmpeq_epi32(here, place));
+                        m = _mm256_or_ps(m, _mm256_and_ps(hit, mag[j]));
+                        f = _mm256_or_ps(f, _mm256_and_ps(hit, _mm256_cvtepi32_ps(y[j])));
+                        here = _mm256_add_epi32(here, _mm256_set1_epi32(8));
+                    }
+                    xy += way as f32 * add8(m);
+                    yy += way as f32 * 2.0 * add8(f);
+                }
+                for y in &mut y {
+                    *y = _mm256_add_epi32(*y, _mm256_and_si256(_mm256_cmpeq_epi32(here, place), by));
+                    here = _mm256_add_epi32(here, _mm256_set1_epi32(8));
+                }
+                if left == 0 { break; }
+            }
+            for j in 0..V {
+                let s = _mm256_srai_epi32(_mm256_castps_si256(v[j]), 31);
+                _mm256_storeu_si256(self.pulses.as_mut_ptr().add(j * 8) as *mut __m256i, _mm256_sub_epi32(_mm256_xor_si256(y[j], s), s));
+            }
+        }
     }
 
     /// `k` pulses that point the way `x` does. Rounding to the nearest gets within a pulse or two of `k`; those are put, or
