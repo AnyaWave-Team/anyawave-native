@@ -110,13 +110,17 @@ fn cpu_model() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// UDP datagrams the kernel dropped because a receive buffer was full (so the benchmark can tell its own receiver from the server)
-fn udp_rcvbuf_errors() -> u64 {
-    let Some(s) = read("/proc/net/snmp") else { return 0 };
-    let mut lines = s.lines().filter(|l| l.starts_with("Udp:"));
-    let (Some(h), Some(v)) = (lines.next(), lines.next()) else { return 0 };
-    let idx = h.split_whitespace().position(|c| c == "RcvbufErrors");
-    idx.and_then(|i| v.split_whitespace().nth(i)).and_then(|x| x.parse().ok()).unwrap_or(0)
+/// UDP datagrams the kernel dropped because a receive buffer of the benchmark was full (so it can tell its own receiver from
+/// the server). Only those of its own sockets: any other program on the machine, and the voice connections, lose some too.
+fn udp_drops(ports: &[u16]) -> u64 { read("/proc/net/udp").map_or(0, |s| drops_of(&s, ports)) }
+
+/// "  12: 0100007F:4A38 00000000:0000 07 ... <drops>"
+fn drops_of(table: &str, ports: &[u16]) -> u64 {
+    table.lines().skip(1).filter_map(|l| {
+        let mut f = l.split_whitespace();
+        let port = u16::from_str_radix(f.nth(1)?.rsplit_once(':')?.1, 16).ok()?;
+        if ports.contains(&port) { f.next_back()?.parse::<u64>().ok() } else { None }
+    }).sum()
 }
 
 // ---------------------------------------------------------------- shared counters
@@ -140,6 +144,7 @@ struct Shared {
     rx_ok: AtomicU64, rx_missing: AtomicU64, rx_reorder: AtomicU64, rx_dup: AtomicU64, rx_bad_auth: AtomicU64,
     rx_bad_opus: AtomicU64, rx_unknown: AtomicU64, rx_bytes: AtomicU64,
     hist: [AtomicU64; NB],
+    rx_ports: std::sync::OnceLock<Vec<u16>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -161,7 +166,7 @@ impl Shared {
             rx_ok: self.rx_ok.load(Relaxed), rx_missing: self.rx_missing.load(Relaxed), rx_reorder: self.rx_reorder.load(Relaxed),
             rx_dup: self.rx_dup.load(Relaxed), rx_bad_auth: self.rx_bad_auth.load(Relaxed), rx_bad_opus: self.rx_bad_opus.load(Relaxed),
             rx_unknown: self.rx_unknown.load(Relaxed), rx_bytes: self.rx_bytes.load(Relaxed), hist,
-            rcvbuf_err: udp_rcvbuf_errors(), at_ns: self.t0.elapsed().as_nanos() as u64,
+            rcvbuf_err: udp_drops(self.rx_ports.get().map_or(&[], |p| p)), at_ns: self.t0.elapsed().as_nanos() as u64,
         }
     }
     fn active_total(&self) -> u32 { self.active.iter().map(|a| a.load(Relaxed)).sum() }
@@ -292,6 +297,11 @@ fn builder_main(w: usize, sh: Arc<Shared>, clips: Arc<Clips>, req_rx: Receiver<R
 // ---------------------------------------------------------------- worker thread (the audio clock of its rooms)
 struct WorkerLink { req_tx: Sender<Req>, resp_rx: Receiver<Built>, grave_tx: Sender<Room> }
 
+/// How many whole frames a room is behind the clock of its worker.
+fn frames_behind(clock: Instant, room: Instant, period: Duration) -> u64 {
+    ((clock.saturating_duration_since(room) + period / 2).as_nanos() / period.as_nanos()) as u64
+}
+
 fn worker_main(w: usize, sh: Arc<Shared>, socks: Vec<UdpSocket>, link: WorkerLink) {
     let period = Duration::from_nanos(sh.period_ns);
     let fs_rtp = (sh.period_ns / 1_000_000) as u32 * FRAME_TIME_RTP;
@@ -355,10 +365,10 @@ fn worker_main(w: usize, sh: Arc<Shared>, socks: Vec<UdpSocket>, link: WorkerLin
             if bucket.is_empty() { continue; }
             let t_bucket = Instant::now();
             for room in bucket.iter_mut() {
-                let tnow = Instant::now();
-                if tnow > room.next_due + shed {
-                    // hopelessly behind: drop whole frames (RTP time moves on) instead of falling further back
-                    let missed = ((tnow - room.next_due).as_nanos() as u64 / sh.period_ns).max(1);
+                // the pass clock went on without this room (see below): it drops the same frames (RTP time moves on). It would
+                // be late for the rest of the run otherwise, from one short stall of the machine.
+                let missed = frames_behind(due_b, room.next_due, period);
+                if missed > 0 {
                     for _ in 0..missed.min(5_000) { room.rtp.skip_n(fs_rtp); }
                     room.next_due += period * missed.min(u32::MAX as u64) as u32;
                     deficit += missed;
@@ -378,9 +388,9 @@ fn worker_main(w: usize, sh: Arc<Shared>, socks: Vec<UdpSocket>, link: WorkerLin
             busy += t_bucket.elapsed().as_nanos() as u64;
         }
         period_start += period;
-        // after an overload keep the pass clock aligned to whole periods but not hopelessly in the past
+        // a short stall is caught up with; when hopelessly behind, whole periods are left out instead of falling further back
         let now = Instant::now();
-        if now > period_start + period * 3 {
+        if now > period_start + shed.max(period * 3) {
             let skip = ((now - period_start).as_nanos() as u64 / sh.period_ns).saturating_sub(1);
             period_start += period * skip.min(u32::MAX as u64) as u32;
         }
@@ -779,6 +789,8 @@ impl Ctl {
 }
 
 fn controller(run: Arc<Run>, req: StartReq) {
+    // the light mode keeps to one core as long as that is enough; senders and receivers of a benchmark would share it
+    let _all = (!aw_engine::cpushare::small()).then(aw_engine::cpushare::all_cores);
     let started = Instant::now();
     let started_ms = unix_ms();
     let set_status = |v: Value| { if let Ok(mut g) = run.status.lock() { *g = v; } };
@@ -810,6 +822,7 @@ fn controller(run: Arc<Run>, req: StartReq) {
         rx_ok: AtomicU64::new(0), rx_missing: AtomicU64::new(0), rx_reorder: AtomicU64::new(0), rx_dup: AtomicU64::new(0), rx_bad_auth: AtomicU64::new(0),
         rx_bad_opus: AtomicU64::new(0), rx_unknown: AtomicU64::new(0), rx_bytes: AtomicU64::new(0),
         hist: std::array::from_fn(|_| AtomicU64::new(0)),
+        rx_ports: std::sync::OnceLock::new(),
     });
 
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
@@ -823,6 +836,7 @@ fn controller(run: Arc<Run>, req: StartReq) {
         let shc = sh.clone();
         handles.push(std::thread::Builder::new().name(format!("aw-antutu-rx{r}")).stack_size(1 << 20).spawn(move || receiver_main(r, shc, sock)).expect("spawn receiver"));
     }
+    let _ = sh.rx_ports.set(rx_addrs.iter().map(|a| a.port()).collect());
     for w in 0..nw {
         let socks: Result<Vec<UdpSocket>, _> = rx_addrs.iter().map(|a| udp::bind_loopback_tx(*a)).collect();
         let socks = match socks {
@@ -976,6 +990,34 @@ pub fn report() -> Option<Value> { last_report().lock().ok().and_then(|g| g.clon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_room_goes_on_with_the_clock_of_its_worker() {
+        let (t, p) = (Instant::now(), Duration::from_millis(20));
+        let behind = |clock: u32, room: u32| frames_behind(t + p * clock + p / 20, t + p * room + p / 20, p);
+        assert_eq!([behind(5, 5), behind(6, 5), behind(9, 5), behind(4, 5)], [0, 1, 4, 0]);
+    }
+
+    #[test]
+    fn only_drops_of_the_benchmarks_own_sockets_count() {
+        let t = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops            \n\
+                  412: 00000000:14EB 00000000:0000 07 00000000:00000000 00:00000000 00000000   990        0 15256 2 00000000e5e16deb 9000       \n\
+                 3302: 0100007F:4A38 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 15272 2 00000000222f9771 12         \n\
+                 3303: 0100007F:4A39 0100007F:4A38 01 00000000:00000000 00:00000000 00000000     0        0 15273 2 00000000222f9772 5          \n";
+        assert_eq!(drops_of(t, &[0x4A38]), 12);
+        assert_eq!(drops_of(t, &[0x4A38, 0x4A39]), 17);
+        assert_eq!((drops_of(t, &[]), drops_of("", &[1])), (0, 0));
+        // the table of this machine is read the same way
+        #[cfg(target_os = "linux")]
+        {
+            let (rx, to) = udp::bind_loopback_rx(4096).unwrap();
+            let tx = udp::bind_loopback_tx(to).unwrap();
+            for _ in 0..200 { let _ = tx.send(&[0; 1000]); }
+            let got = std::iter::from_fn(|| rx.recv(&mut [0; 1000]).ok()).count() as u64;
+            assert!(got < 200);
+            assert_eq!(udp_drops(&[to.port()]), 200 - got);
+        }
+    }
 
     #[test]
     fn ssrc_roundtrip_covers_every_room() {
