@@ -1,6 +1,11 @@
 [workspace]
-members = ["crates/aw-engine", "crates/aw-voice", "crates/aw-server"]
+members = ["crates/aw-engine", "crates/aw-voice", "crates/aw-server", "vendor/symphonia-codec-aac", "vendor/symphonia-bundle-mp3"]
 resolver = "2"
+
+# Symphonia's AAC and MP3 decoders, made faster: the same sound to the last bit for about half the CPU (see their README.md).
+[patch.crates-io]
+symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
+symphonia-bundle-mp3 = { path = "vendor/symphonia-bundle-mp3" }
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
