@@ -250,7 +250,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(4);
 /// On a small host and in the light mode all threads stay on ONE core. A share of a tenth of a core is used up just as fast on several cores,
 /// but what the CPU caches hold then has to be fetched again and again: with 20 rooms that is a quarter of all the work.
 /// Call it before other threads are started (they stay where the thread that starts them is). A core that turns out to be
-/// busy with other programs is left for a quieter one. AW_ONE_CORE=0 turns it off. The text is for the start-up log.
+/// busy with other programs is left for a quieter one, and when one core is no longer enough (hundreds of rooms) others are
+/// used too. AW_ONE_CORE=0 turns it off. The text is for the start-up log.
 pub fn stay_on_one_core() -> Option<String> {
     if !thrifty() || std::env::var("AW_ONE_CORE").is_ok_and(|v| v.trim() == "0") { return None; }
     #[cfg(target_os = "linux")]
@@ -277,9 +278,48 @@ fn better_core(now: usize, ours: f64, busy: &[(usize, f64)]) -> Option<usize> {
     (others > TOO_BUSY && b < others - LESS_BUSY).then_some(core)
 }
 
+/// our cores are this busy, all in all, before another one is taken: work that waits for its turn is late audio
+const FULL: f64 = 0.70;
+/// one core is given back when the others would then be this busy with our work at most
+const ROOMY: f64 = 0.50;
+
+/// How many cores to use, from how many we have now, how much of a core we use (`ours`, 1.5 = one and a half) and how busy
+/// those cores are on average, by anyone.
+fn cores_needed(now: usize, ours: f64, busy: f64, most: usize) -> usize {
+    // busy, but not with our work: more cores are no help (`better_core` is)
+    if busy > FULL && ours > now as f64 * FULL / 2.0 { return if busy > 0.9 { now * 2 } else { now + 1 }.min(most.max(1)); }
+    if now > 1 && ours < (now - 1) as f64 * ROOMY { now - 1 } else { now }
+}
+
+/// For a benchmark of the whole machine: while the answer lives all cores may be used.
+pub fn all_cores() -> AllCores {
+    #[cfg(target_os = "linux")]
+    onecore::loose(true);
+    AllCores(())
+}
+pub struct AllCores(());
+impl Drop for AllCores {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        onecore::loose(false);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod onecore {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// the cores we may use at all; set once we keep to one of them
+    static MAY: OnceLock<Vec<usize>> = OnceLock::new();
+    /// benchmarks that are running
+    static LOOSE: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn loose(on: bool) {
+        // `watch` takes the cores back when the last one is over
+        if on { LOOSE.fetch_add(1, SeqCst); } else { LOOSE.fetch_sub(1, SeqCst); }
+        if let Some(all) = MAY.get().filter(|_| on) { go_to(all); }
+    }
 
     fn allowed() -> Vec<usize> {
         // SAFETY: a zeroed cpu_set_t is an empty set; the pointer is to a value of ours
@@ -331,24 +371,41 @@ mod onecore {
         std::thread::sleep(Duration::from_millis(100));
         let core = busy(&before, &stat(), &cores).into_iter().min_by(|a, b| a.1.total_cmp(&b.1))?.0;
         if !go_to(&[core]) { go_to(&cores); return None; }
+        let _ = MAY.set(cores.clone());
         let watch = std::thread::Builder::new().name("aw-core".into()).stack_size(256 << 10).spawn(move || watch(core, cores));
         if watch.is_err() { return None; }
         Some(format!("core {core} (AW_ONE_CORE=0 turns this off)"))
     }
 
-    fn watch(mut core: usize, cores: Vec<usize>) {
+    fn watch(core: usize, cores: Vec<usize>) {
         let (mut before, mut used, mut at) = (stat(), process_ms(), Instant::now());
+        let mut on = vec![core];
+        let (mut ours, mut was_loose) = (0.0, false);
         loop {
-            std::thread::sleep(LOOK_EVERY);
+            // rooms can come quickly: look more often once there is much to do
+            std::thread::sleep(if ours > FULL / 2.0 { LOOK_EVERY / 4 } else { LOOK_EVERY });
             let (now, u) = (stat(), process_ms());
-            let ours = (u - used) / (at.elapsed().as_secs_f64() * 1000.0);
+            ours = (u - used) / (at.elapsed().as_secs_f64() * 1000.0);
             let b = busy(&before, &now, &cores);
             (before, used, at) = (now, u, Instant::now());
-            if let Some(c) = better_core(core, ours, &b) {
-                tracing::debug!("core {core} is busy with other programs, going on on core {c}");
-                if !go_to(&[c]) { tracing::warn!(easy = "", "could not leave core {core}: using all cores again"); go_to(&cores); return; }
-                core = c;
+            if LOOSE.load(SeqCst) > 0 { was_loose = true; continue; }
+            let mut to = on.clone();
+            let mean = b.iter().filter(|(c, _)| on.contains(c)).map(|(_, b)| b).sum::<f64>() / on.len() as f64;
+            let n = if small() { 1 } else { cores_needed(on.len(), ours, mean, cores.len()) };
+            if n > on.len() {
+                let mut free: Vec<_> = b.iter().filter(|(c, _)| !on.contains(c)).collect();
+                free.sort_by(|a, b| a.1.total_cmp(&b.1));
+                to.extend(free.iter().take(n - on.len()).map(|(c, _)| *c));
+            } else if n < on.len() {
+                to.truncate(n);
+            } else if let (&[only], Some(c)) = (&on[..], better_core(on[0], ours, &b)) {
+                tracing::debug!("core {only} is busy with other programs, going on on core {c}");
+                to = vec![c];
             }
+            if to == on && !was_loose { continue; }
+            if to.len() != on.len() { tracing::debug!("{:.0} % of a core used, {:.0} % of ours busy: now on core(s) {to:?}", ours * 100.0, mean * 100.0); }
+            if !go_to(&to) { tracing::warn!(easy = "", "could not go to core(s) {to:?}: using all cores again"); go_to(&cores); return; }
+            (on, was_loose) = (to, false);
         }
     }
 }
@@ -375,6 +432,19 @@ pub fn pace() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn more_cores_are_used_only_when_ours_are_full() {
+        // a few rooms, also when others are busy
+        assert_eq!([cores_needed(1, 0.05, 0.10, 6), cores_needed(1, 0.60, 0.65, 6), cores_needed(1, 0.05, 0.95, 6)], [1, 1, 1]);
+        // 55 % of a core is ours, the rest is taken by others and by the network
+        assert_eq!(cores_needed(1, 0.55, 0.80, 6), 2);
+        // full: quickly, but not more than there are
+        assert_eq!([cores_needed(1, 0.98, 1.0, 6), cores_needed(2, 1.9, 0.98, 6), cores_needed(4, 3.9, 0.98, 6), cores_needed(6, 5.9, 1.0, 6), cores_needed(1, 1.0, 1.0, 1)], [2, 4, 6, 6, 1]);
+        // and back, without going to and fro
+        assert_eq!([cores_needed(2, 0.75, 0.40, 6), cores_needed(2, 0.45, 0.25, 6), cores_needed(6, 0.1, 0.1, 6)], [2, 1, 5]);
+        for n in 1..6 { let ours = n as f64 * FULL + 0.01; assert_eq!(cores_needed(n + 1, ours, ours / (n + 1) as f64, 6), n + 1, "{n}"); }
+    }
 
     #[test]
     fn limits_are_read() {

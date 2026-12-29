@@ -130,7 +130,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `PORT` | `2333` (Docker: `10000`) | พอร์ตที่เซิร์ฟเวอร์ฟัง |
 | `AW_LOG_LANG` | ภาษาของระบบ | ภาษาของล็อก: `th`, `en`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = อ่านง่าย, `full` = แบบเทคนิค ดู [LOGGING.md](LOGGING.md) |
-| `AW_LIGHT` | ปิด | `on` = โหมดเบา: ใช้ CPU น้อยที่สุดโดยยังส่ง 192 kbps ทำงานบนคอร์เดียว เพลงที่ถูกเล่นตั้งแต่ครั้งที่สองขึ้นไปไม่ต้องแปลงใหม่ (เก็บไว้ 2 นาที ใช้แรมเพิ่มได้ถึง 32 MB) หาเพลงใหม่ใช้ CPU ราวครึ่งเดียว และไม่ค้นหาทั้งเพลย์ลิสต์ล่วงหน้า ส่งแพ็กเก็ตทีละ 2 ทุก 40 ms (`AW_SEND_MS=20` = ทีละ 1 เหมือนเดิม) และ hi-fi `tier=high` ส่งเพลงต้นทาง MP3 เป็น MP3 ตรงๆ (`audio/mpeg`) และส่ง AAC ในไฟล์ M4A ตามเดิม ไม่แปลงใหม่ ห้องใช้ตัวแปลง Opus ของ AnyaWave เอง (CPU ที่มี AVX2) ซึ่งเหนือ 15.6 kHz เก็บแค่ความดังของเสียง ไม่เก็บรายละเอียด (`AW_COMPLEXITY=0` = ใช้ libopus เก็บครบ แต่ใช้ CPU มากกว่า) ไม่สนใจ `AW_QUALITY` |
+| `AW_LIGHT` | ปิด | `on` = โหมดเบา: ใช้ CPU น้อยที่สุดโดยยังส่ง 192 kbps ทำงานบนคอร์เดียวจนกว่าคอร์นั้นจะเกือบเต็ม เพลงที่ถูกเล่นตั้งแต่ครั้งที่สองขึ้นไปไม่ต้องแปลงใหม่ (เก็บไว้ 2 นาที ใช้แรมเพิ่มได้ถึง 32 MB) หาเพลงใหม่ใช้ CPU ราวครึ่งเดียว และไม่ค้นหาทั้งเพลย์ลิสต์ล่วงหน้า ส่งแพ็กเก็ตทีละ 2 ทุก 40 ms (`AW_SEND_MS=20` = ทีละ 1 เหมือนเดิม) และ hi-fi `tier=high` ส่งเพลงต้นทาง MP3 เป็น MP3 ตรงๆ (`audio/mpeg`) และส่ง AAC ในไฟล์ M4A ตามเดิม ไม่แปลงใหม่ ห้องใช้ตัวแปลง Opus ของ AnyaWave เอง (CPU ที่มี AVX2) ซึ่งเหนือ 15.6 kHz เก็บแค่ความดังของเสียง ไม่เก็บรายละเอียด (`AW_COMPLEXITY=0` = ใช้ libopus เก็บครบ แต่ใช้ CPU มากกว่า) ไม่สนใจ `AW_QUALITY` |
 | `AW_QUALITY` | 192 kbps (เครื่องเล็ก 144) | คุณภาพเสียงที่ส่งเข้า Discord: `eco` = 64, `high` = 320, `max` = 510 kbps (สูงสุดที่ Opus ทำได้ ราว 230 MB ต่อชั่วโมงต่อห้อง) ยิ่งสูงยิ่งใช้เน็ตมาก: 192 ใช้ราว 86 MB ต่อชั่วโมงต่อห้อง, 128 ใช้ 58 MB |
 | `AW_BITRATE` | ไม่ตั้ง | กำหนดบิตเรตเอง (bit/s) แทนค่าของ `AW_QUALITY` เช่น `128000` = เท่ารุ่นก่อน |
 | `AW_HIFI_MAX` | `2` | จำนวนสตรีม hi-fi พร้อมกันสูงสุด |
@@ -145,7 +145,7 @@ AW_PASSWORD='รหัสผ่านของคุณ' PORT=2333 ./target/rele
 | `AW_PACKET_MS` | `20` | `60` = รวม 3 แพ็กเก็ตส่งเป็นก้อนเดียว เสียงเหมือนเดิมทุกบิต แต่ส่งน้อยลง 3 เท่า ช่วยเครื่องเล็กที่มีหลายห้อง (ถ้าเน็ตทำหาย 1 ก้อน เสียงหาย 60 ms แทน 20 ms) |
 | `AW_CPU_LIMIT` | อ่านจากคอนเทนเนอร์ | จำนวนคอร์ที่ใช้ได้ เช่น `0.1` ต่ำกว่า `0.5` = โหมดเครื่องเล็ก (`0` = ไม่จำกัด) |
 | `AW_SONG_CACHE_MB` | เครื่องเล็ก: 1/4 ของแรม ไม่เกิน `128` / โหมดเบา: `32` / เครื่องอื่น: `0` | แรมสำหรับเก็บเพลงที่แปลงแล้ว เพลงเดียวกันแปลงครั้งเดียว ใช้ร่วมกันทุกห้อง (`0` = ปิด ไม่มีการเขียนลงดิสก์) |
-| `AW_ONE_CORE` | `1` | เฉพาะเครื่องเล็กและโหมดเบา: ให้ทุกเธรดอยู่คอร์เดียว ใช้ CPU น้อยลง (`0` = ปิด) |
+| `AW_ONE_CORE` | `1` | เฉพาะเครื่องเล็กและโหมดเบา: ให้ทุกเธรดอยู่คอร์เดียว ใช้ CPU น้อยลง โหมดเบาจะใช้คอร์อื่นเพิ่มเองเมื่อคอร์นั้นเกือบเต็ม (`0` = ปิด) |
 | `AW_APPLE_COUNTRY` | `us` | storefront ของ Apple Music |
 
 ### เชื่อมต่อจากบอท
@@ -290,7 +290,7 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `PORT` | `2333` (Docker: `10000`) | Port the server listens on |
 | `AW_LOG_LANG` | system language | Language of the log: `en`, `th`, `es` |
 | `AW_LOG_FORMAT` | `easy` | `easy` = short lines for people, `full` = technical. See [LOGGING.md](LOGGING.md) |
-| `AW_LIGHT` | off | `on` = light mode: as little CPU as possible, still at 192 kbit/s. Everything on one core, a song that is played more than once is not encoded every time (kept for two minutes, up to 32 MB more memory), finding a new song takes about half the CPU, and only the next track of a playlist is looked up ahead. Packets go out two at a time every 40 ms (`AW_SEND_MS=20` = one at a time), and hi-fi `tier=high` sends an MP3 source as MP3 (`audio/mpeg`) and the AAC of an M4A file as it is, instead of encoding them again. Rooms use AnyaWave's own Opus encoder (on a CPU with AVX2), which keeps only the loudness of what lies above 15.6 kHz, not its detail (`AW_COMPLEXITY=0` = libopus, which keeps it and takes more CPU). `AW_QUALITY` is not used |
+| `AW_LIGHT` | off | `on` = light mode: as little CPU as possible, still at 192 kbit/s. Everything on one core until that is nearly full, a song that is played more than once is not encoded every time (kept for two minutes, up to 32 MB more memory), finding a new song takes about half the CPU, and only the next track of a playlist is looked up ahead. Packets go out two at a time every 40 ms (`AW_SEND_MS=20` = one at a time), and hi-fi `tier=high` sends an MP3 source as MP3 (`audio/mpeg`) and the AAC of an M4A file as it is, instead of encoding them again. Rooms use AnyaWave's own Opus encoder (on a CPU with AVX2), which keeps only the loudness of what lies above 15.6 kHz, not its detail (`AW_COMPLEXITY=0` = libopus, which keeps it and takes more CPU). `AW_QUALITY` is not used |
 | `AW_QUALITY` | 192 kbit/s (144 on a small host) | Quality of the audio sent to Discord: `eco` = 64, `high` = 320, `max` = 510 kbit/s (the most Opus can do, about 230 MB per hour and room). More takes more traffic: 192 is about 86 MB per hour and room, 128 is 58 MB |
 | `AW_BITRATE` | unset | Bitrate in bit/s, instead of the one of `AW_QUALITY`. `128000` = as before |
 | `AW_HIFI_MAX` | `2` | Maximum simultaneous hi-fi streams |
@@ -305,7 +305,7 @@ What costs CPU is the number of new songs that are encoded at the same time, not
 | `AW_PACKET_MS` | `20` | `60` = three packets go out as one: the very same audio with a third of the datagrams, for small hosts with many rooms (a lost datagram then costs 60 ms of sound, not 20) |
 | `AW_CPU_LIMIT` | read from the container | Cores the server may use, for example `0.1`. Below `0.5` = small host mode (`0` = no limit) |
 | `AW_SONG_CACHE_MB` | small host: 1/4 of the memory, `128` at most / light mode: `32` / others: `0` | Memory for encoded songs: a song is encoded once and shared by all rooms (`0` = off; nothing is written to disk) |
-| `AW_ONE_CORE` | `1` | Small hosts and the light mode only: all threads stay on one core, which takes less CPU (`0` = off) |
+| `AW_ONE_CORE` | `1` | Small hosts and the light mode only: all threads stay on one core, which takes less CPU. The light mode takes more cores by itself once that one is nearly full (`0` = off) |
 | `AW_APPLE_COUNTRY` | `us` | Apple Music storefront |
 
 ### Connect your bot
