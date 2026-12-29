@@ -142,7 +142,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "aw-engine"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "audiopus_sys",
  "cc",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "aw-server"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "argon2",
  "aw-engine",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "aw-voice"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "audiopus_sys",
