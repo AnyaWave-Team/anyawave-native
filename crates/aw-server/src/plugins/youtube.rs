@@ -6,12 +6,13 @@
 //! passed. If `ytsearch:` still cannot be served, SoundCloud answers the same query (AW_YT_SEARCH_FALLBACK=off
 //! turns that off), so a search never ends in an error just because YouTube refused this server.
 //! music.youtube.com and `ytmsearch:` are taken by youtubemusic.rs; they only come here when that plugin is off.
-use aw_engine::say;
+use aw_engine::{cpushare, say};
 use super::util::{clock_ms, collect_key, get, get_follow, json_after, meta_track, path_segments, query_param, text_of, Meta};
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub struct YouTube;
 
@@ -88,7 +89,17 @@ fn fetch_page(url: &str, marker: &str) -> Result<String, String> {
 
 fn is_bot_check(reason: &str) -> bool { reason.to_ascii_lowercase().contains("not a bot") }
 
+/// When YouTube last asked this server to prove that it is not a bot. It then asks at every video, for hours or days: asking
+/// for the video page first is most of a second for nothing. It is tried again after `CHECK_LASTS`.
+static BOT_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+const CHECK_LASTS: Duration = Duration::from_secs(600);
+
 fn video(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
+    let checked = BOT_CHECK.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < CHECK_LASTS);
+    if checked {
+        // without a length it may be live, and what is wrong with a video only its page says
+        if let Ok(m) = named_elsewhere(a, id) { if m.length_ms > 0 { return Ok(m); } }
+    }
     let page = fetch_page(&format!("https://www.youtube.com/watch?v={id}&hl=en"), "ytInitialPlayerResponse = ");
     if let Ok(h) = &page {
         if let Some(pr) = json_after(h, "ytInitialPlayerResponse = ") {
@@ -108,21 +119,32 @@ fn video(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
                 });
             }
             // "prove you are not a bot" is about this server, not the video: oEmbed below can still name it
-            if let Some(reason) = pr["playabilityStatus"]["reason"].as_str().filter(|r| !is_bot_check(r)) { return Err(format!("youtube: {reason}")); }
+            if let Some(reason) = pr["playabilityStatus"]["reason"].as_str() {
+                if !is_bot_check(reason) { return Err(format!("youtube: {reason}")); }
+                *BOT_CHECK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+            }
         }
     }
-    // fallback: oEmbed (it has no length). It does not go through the consent page.
-    let o = get(a, &format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"), &[])
-        .map_err(|e| match &page {
-            Err(p) => format!("youtube: video unavailable ({p}; oEmbed: {e})"),
-            Ok(_) => format!("youtube: video unavailable ({e})"),
-        })?;
-    let j: Value = serde_json::from_str(&o).map_err(|e| format!("youtube: oEmbed unreadable ({e})"))?;
-    let title = j["title"].as_str().ok_or_else(|| "youtube: video not found or private".to_string())?;
+    named_elsewhere(a, id).map_err(|e| match &page {
+        Err(p) => format!("youtube: video unavailable ({p}; oEmbed: {e})"),
+        Ok(_) => format!("youtube: video unavailable ({e})"),
+    })
+}
+
+/// The video without its page: named by oEmbed (which does not go through the consent page), its length from the search page.
+fn named_elsewhere(a: &ureq::Agent, id: &str) -> Result<Meta, String> {
+    let (o, length_ms) = std::thread::scope(|s| {
+        let quiet = cpushare::is_background();
+        let length = s.spawn(move || { if quiet { cpushare::set_background(); } length_from_search(id) });
+        let o = get(a, &format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"), &[]);
+        (o, length.join().ok().flatten().unwrap_or(0))
+    });
+    let j: Value = serde_json::from_str(&o?).map_err(|e| format!("unreadable: {e}"))?;
+    let title = j["title"].as_str().ok_or("video not found or private")?;
     Ok(Meta {
         identifier: id.into(), title: title.into(),
         author: j["author_name"].as_str().unwrap_or("Unknown").into(),
-        length_ms: length_from_search(id).unwrap_or(0), uri: watch_url(id), artwork: j["thumbnail_url"].as_str().map(|s| s.to_string()), isrc: None,
+        length_ms, uri: watch_url(id), artwork: j["thumbnail_url"].as_str().map(|s| s.to_string()), isrc: None,
     })
 }
 
@@ -310,13 +332,7 @@ fn search(q: &str) -> Result<Loaded, String> {
 /// the same query on SoundCloud: only tracks that can really be played
 fn soundcloud_search(q: &str) -> Result<Vec<Value>, String> {
     let found = sc::search_streamable(q, 25)?;
-    Ok(found.iter().take(15).map(|t| {
-        let title = if t.preview_only { format!("{} (30 s preview)", t.title) } else { t.title.clone() };
-        let info = json!({"identifier": t.id.to_string(), "isSeekable": true, "author": t.author, "length": t.duration_ms,
-            "isStream": false, "position": 0, "title": title, "uri": t.permalink, "artworkUrl": t.artwork,
-            "isrc": null, "sourceName": "soundcloud"});
-        crate::make_track(info, json!({}))
-    }).collect())
+    Ok(found.iter().take(15).map(super::soundcloud::sc_track).collect())
 }
 
 /// YouTube first; when it errors or finds nothing, SoundCloud answers the same query
