@@ -43,7 +43,8 @@ Every 4xx / 5xx answer (except answers passed through from remote plugins):
 ## Player update (`PATCH .../players/{guildId}`)
 `track {encoded | identifier, userData}`, `position`, `endTime`, `volume` (0 to 1000), `paused`, `filters`,
 `voice {token, endpoint, sessionId, channelId}`, and **extra**: `crossfade {durationMs, mode}`, `nextTrack {encoded}`.
-`?noReplace=true` leaves a playing track alone.
+`?noReplace=true` leaves a playing track alone: `position`, `endTime` and `paused` in that request are then ignored.
+As with Lavalink a new `track` plays even when the player was paused, unless the request says `"paused": true`.
 
 A field of the wrong type answers `400` and nothing is changed. `null` means "not sent" (`track.encoded: null`
 stops, `endTime: null` clears). Decimal `volume`, `position` and `endTime` are rounded.

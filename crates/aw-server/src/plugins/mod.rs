@@ -346,7 +346,7 @@ pub fn load(id: &str) -> Option<Value> {
         Ok(Loaded::Playlist { name, tracks }) => json!({"loadType":"playlist","data":{
             "info":{"name":name,"selectedTrack":selected},"pluginInfo":{},"tracks":tracks}}),
         Ok(Loaded::Search(v)) if !v.is_empty() => json!({"loadType":"search","data":v}),
-        Ok(_) => json!({"loadType":"empty","data":{}}),
+        Ok(_) => crate::load_empty(),
         Err(e) => crate::load_error(e),
     };
     if matches!(out["loadType"].as_str(), Some("track") | Some("playlist") | Some("search")) { cache_put(id, &out); }

@@ -384,7 +384,7 @@ async fn info(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Va
     if !authed(&app, &h) { return unauthorized(); }
     let mut parts = API_VERSION.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
     let (major, minor, patch_n) = (parts.next().unwrap_or(4), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    (StatusCode::OK, Json(json!({"version":{"semver":API_VERSION,"major":major,"minor":minor,"patch":patch_n},
+    (StatusCode::OK, Json(json!({"version":{"semver":API_VERSION,"major":major,"minor":minor,"patch":patch_n,"preRelease":null,"build":null},
         "buildTime":0,"git":{"branch":"New-Update","commit":option_env!("AW_COMMIT").unwrap_or("unknown"),"commitTime":0},"jvm":"n/a","lavaplayer":"n/a",
         "sourceManagers":plugins::source_managers(),"filters":["volume","equalizer","karaoke","timescale","tremolo","vibrato","distortion","rotation","channelMix","lowPass","preamp","parametricEq","stereo","echo","reverb","compressor","limiter","preset"],"plugins":plugins::describe(),
         "features":{"crossfade":true,"gapless":true,"batchLoad":true,"hifi":true}})))
@@ -424,6 +424,7 @@ fn make_track(info: Value, user_data: Value) -> Value {
     // plugin tracks carry a hidden `aw` object (real playable URL); it stays inside `encoded` only
     let mut shown = info.clone();
     let aw = shown.as_object_mut().and_then(|o| o.remove("aw"));
+    let user_data = if user_data.is_null() { json!({}) } else { user_data };
     let plugin_info = match &aw { Some(a) => json!({"source": a["src"], "audioFrom": a["via"]}), None => json!({}) };
     json!({"encoded": codec::encode(&info), "info": shown, "pluginInfo": plugin_info, "userData": user_data})
 }
@@ -436,7 +437,11 @@ fn sc_info(t: &aw_engine::sources::soundcloud::ScTrack) -> Value {
            "uri": t.permalink, "artworkUrl": t.artwork, "isrc": null, "sourceName": "soundcloud"})
 }
 
-fn load_error(msg: String) -> Value { json!({"loadType":"error","data":{"message":msg,"severity":"common","cause":""}}) }
+/// All four fields are required: clients built on Lavalink's own protocol library refuse the whole message without one of them
+pub(crate) fn exception(message: &str, cause: &str) -> Value { json!({"message":message,"severity":"common","cause":cause,"causeStackTrace":cause}) }
+fn load_error(msg: String) -> Value { json!({"loadType":"error","data":exception(&msg, "")}) }
+/// `data` is null, as Lavalink sends it: its own protocol library cannot read an empty object there
+pub(crate) fn load_empty() -> Value { json!({"loadType":"empty","data":null}) }
 
 /// blocking (network): runs on the blocking pool
 fn load_identifier(id: &str) -> Value {
@@ -444,7 +449,7 @@ fn load_identifier(id: &str) -> Value {
     use aw_engine::sources::soundcloud as sc;
     if let Some(q) = id.strip_prefix("scsearch:") {
         return match sc::search(q.trim(), 15) {
-            Ok(v) if v.is_empty() => json!({"loadType":"empty","data":{}}),
+            Ok(v) if v.is_empty() => load_empty(),
             Ok(v) => json!({"loadType":"search","data": v.iter().map(|t| make_track(sc_info(t), json!({}))).collect::<Vec<_>>()}),
             Err(e) => load_error(e),
         };
@@ -461,7 +466,7 @@ fn load_identifier(id: &str) -> Value {
     if id.starts_with("http://") || id.starts_with("https://") {
         return json!({"loadType":"track","data": make_track(make_info(id), json!({}))});
     }
-    json!({"loadType":"empty","data":{}})   // ytsearch: etc. are not implemented
+    load_empty()   // ytsearch: etc. are not implemented
 }
 
 async fn load_tracks(Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
@@ -547,7 +552,8 @@ fn player_json(p: &Player) -> Value {
     let vi = p.voice_info.clone().unwrap_or(json!({}));
     json!({"guildId":p.gid.to_string(),"track":p.track,"volume":p.volume,"paused":p.paused,
         "state":{"time":now_ms(),"position":pos,"connected":connected,"ping":ping},
-        "voice":{"token":"","endpoint":vi["endpoint"],"sessionId":vi["sessionId"],"channelId":vi["channelId"]},"filters":p.filters,
+        // texts, never null: before the bot has joined a channel they are empty, as with Lavalink
+        "voice":{"token":"","endpoint":vi["endpoint"].as_str().unwrap_or(""),"sessionId":vi["sessionId"].as_str().unwrap_or(""),"channelId":vi["channelId"]},"filters":p.filters,
         "crossfade":{"durationMs":p.xfade_ms,"mode":xfade::mode_name(p)},"nextTrack":p.incoming.as_ref().or(p.next.as_ref()).map(|n| &n.track)})
 }
 
@@ -578,7 +584,7 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
                     let reason = if error.is_some() { "loadFailed" } else { "finished" };
                     if let Some(e) = &error {
                         emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
-                            "exception":{"message":e,"severity":"common","cause":e}}));
+                            "exception":exception(e, e)}));
                     }
                     emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":t,"reason":reason}));
                     queue::after_end(p, &sess, t, error.is_some());
@@ -596,6 +602,8 @@ fn stop_track(p: &mut Player, sess: &Session, reason: &str) {
     *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
     queue::release(p);
     p.end_time = None;
+    // what is played after a stop is not paused because the track before it was
+    if reason == "stopped" { p.paused = false; }
     if let Some(t) = p.track.take() {
         if reason != "cleanup" { p.queue.remember(t.clone()); }
         emit(sess, json!({"op":"event","type":"TrackEndEvent","guildId":p.gid.to_string(),"track":t,"reason":reason}));
@@ -719,7 +727,17 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     if let Some(v) = body["volume"].as_u64() { p.volume = v.min(1000) as u32; }
     if let Some(f) = body.get("filters") { if f.is_object() { p.filters = f.clone(); } }
     if body.get("volume").is_some() || body.get("filters").is_some() { refresh_chain(p); }
-    if let Some(b) = body["paused"].as_bool() { p.paused = b; if let Some(c) = &p.ctl { c.set_paused(b); } }
+    // `paused`, `position` and `endTime` sent with a track are about that track. As with Lavalink a new one plays unless
+    // the request says otherwise, and with `noReplace` they do not touch the one that plays on.
+    let names_track = body.get("track").is_some_and(|t| t.get("encoded").is_some() || t.get("identifier").is_some());
+    let kept = names_track && no_replace && p.track.is_some();
+    let was_paused = p.paused;
+    match body["paused"].as_bool() {
+        _ if kept => {}
+        Some(b) => { p.paused = b; if let Some(c) = p.ctl.as_ref().filter(|_| !names_track || b) { c.set_paused(b); } }
+        None if names_track => p.paused = false,
+        None => {}
+    }
     // 2b) crossfade settings (before the track so a track in this request already uses them)
     if let Some(c) = body.get("crossfade") {
         if let Some((ms, smart)) = xfade::parse(c) { p.xfade_ms = ms; p.xfade_smart = smart; xfade::apply(p); }
@@ -732,19 +750,24 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
         let user_data = t.get("userData").cloned().unwrap_or(json!({}));
         // userData without a new track updates the current one
         if t.get("encoded").is_none() && t.get("identifier").is_none() && t.get("userData").is_some() {
-            if let Some(cur) = p.track.as_mut() { cur["userData"] = user_data.clone(); }
+            if let Some(cur) = p.track.as_mut() { cur["userData"] = if user_data.is_null() { json!({}) } else { user_data.clone() }; }
         }
         let start_ms = body["position"].as_i64().unwrap_or(0);
         match t.get("encoded") {
-            Some(Value::Null) => stop_track(p, &sess, "stopped"),
+            Some(Value::Null) => if !kept {
+                let paused = p.paused;
+                stop_track(p, &sess, "stopped");
+                p.paused = paused;
+            },
             Some(Value::String(enc)) => {
-                if !(no_replace && p.track.is_some()) {
+                if !kept {
                     match codec::decode(enc) {
                         Some(info) => {
                             let url = plugins::play_url(&info);
                             let tv = make_track(info, user_data);
                             // playing + crossfade on => fade into it; otherwise hard replace as before
-                            if !xfade::try_crossfade(p, &sess, &tv, start_ms, None) { start_track(p, &sess, url, tv, start_ms); }
+                            // (a track that was paused is not faded out of: that would let it be heard again)
+                            if was_paused || !xfade::try_crossfade(p, &sess, &tv, start_ms, None) { start_track(p, &sess, url, tv, start_ms); }
                             started = true;
                         }
                         None => return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid track.encoded"}))),
@@ -753,9 +776,9 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
             }
             _ => {
                 if let Some(id) = t["identifier"].as_str() {
-                    if !(no_replace && p.track.is_some()) {
+                    if !kept {
                         let tv = make_track(make_info(id), user_data);
-                        if !xfade::try_crossfade(p, &sess, &tv, start_ms, None) { start_track(p, &sess, id.to_string(), tv, start_ms); }
+                        if was_paused || !xfade::try_crossfade(p, &sess, &tv, start_ms, None) { start_track(p, &sess, id.to_string(), tv, start_ms); }
                         started = true;
                     }
                 }
@@ -766,14 +789,14 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     if body.get("nextTrack").is_some() { xfade::queue_next(p, &sess, &body["nextTrack"]); }
     queue::arm(p, &sess);
     // 3c) endTime (null clears it): of the track in this request, which may still have to fade in
-    if let Some(e) = body.get("endTime").map(Value::as_u64) {
+    if let Some(e) = body.get("endTime").filter(|_| !kept).map(Value::as_u64) {
         match p.next.as_mut().filter(|n| n.manual).or(p.incoming.as_mut().filter(|n| n.manual)).filter(|_| started) {
             Some(n) => n.end_ms = e,
             None => xfade::set_end(p, e),
         }
     }
     // 4) seek (only if no new track was started in this request)
-    if !started {
+    if !started && !kept {
         if let (Some(pos), Some(c)) = (body["position"].as_i64(), &p.ctl) { c.seek_to(pos); }
     }
     (StatusCode::OK, Json(player_json(p)))

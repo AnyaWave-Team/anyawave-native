@@ -61,7 +61,7 @@ pub fn attach(p: &Player, sess: &Arc<Session>, ctl: &Arc<aw_engine::producer::Co
 pub fn prepare(p: &mut Player, sess: &Session, n: Next) -> bool {
     let Some(nt) = next_of(&n.track, n.start_ms) else {
         emit(sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":p.gid.to_string(),"track":n.track,
-            "exception":{"message":"nextTrack has no uri","severity":"common","cause":"nextTrack has no uri"}}));
+            "exception":crate::exception("nextTrack has no uri", "nextTrack has no uri")}));
         return false;
     };
     if let Some(c) = &p.ctl {
@@ -134,7 +134,7 @@ fn make_cb(sess: &Arc<Session>, ctl: &Arc<aw_engine::producer::Control>, gid: St
                     // the current track itself cannot be opened again: trying at once would only fail over and over
                     if n.from == Some(From_::Repeat) { p.queue.gone = true; }
                     emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":n.track,
-                        "exception":{"message":msg,"severity":"common","cause":msg}}));
+                        "exception":crate::exception(msg, msg)}));
                     if n.manual {
                         // the client asked for this track, so tell it the load failed; the old track keeps playing
                         emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":n.track,"reason":"loadFailed"}));

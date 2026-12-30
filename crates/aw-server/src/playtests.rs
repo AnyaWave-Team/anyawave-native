@@ -8,7 +8,8 @@ const PASSWORD: &str = "playtests-correct-horse-battery";
 static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// `http://127.0.0.1:port/<name><seconds>.wav`, a quiet noise with range requests. In front of the name may be
-/// `wait<ms>/` (so long until the answer), `cut<ms>/` (it breaks off there and cannot be continued), `once/` (gone after the first time).
+/// `wait<ms>/` (so long until the answer), `cut<ms>/` (it breaks off there and cannot be continued), `once/` (gone after the first time),
+/// `plain/` (no ranges).
 fn server() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();
     URL.get_or_init(|| {
@@ -41,6 +42,11 @@ fn server() -> &'static str {
                 f.extend((n as u32).to_le_bytes());
                 f.extend((0..n / 2).flat_map(|i| ((i * 7919 % 2003) as i16 - 1001).to_le_bytes()));
                 let from = from.min(f.len() - 1);
+                if path.contains("/plain/") {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", f.len());
+                    let _ = s.write_all(&f[..cut.min(f.len())]);
+                    return;
+                }
                 let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", f.len() - 1, f.len(), f.len() - from);
                 let _ = s.write_all(&f[from..cut.min(f.len())]);
             });
@@ -81,8 +87,10 @@ fn head() -> HeaderMap { let mut h = HeaderMap::new(); h.insert("authorization",
 async fn ms(n: u64) { tokio::time::sleep(Duration::from_millis(n)).await }
 
 impl Rig {
-    async fn patch(&self, b: Value) -> Value {
-        let (st, j) = update_player(State(self.app.clone()), head(), Path((self.s.id.clone(), "7".into())), Query(HashMap::new()), Json(b)).await;
+    async fn patch(&self, b: Value) -> Value { self.update(b, false).await }
+    async fn update(&self, b: Value, no_replace: bool) -> Value {
+        let q = HashMap::from([("noReplace".to_string(), no_replace.to_string())]);
+        let (st, j) = update_player(State(self.app.clone()), head(), Path((self.s.id.clone(), "7".into())), Query(q), Json(b)).await;
         assert!(st.is_success(), "{st} {}", j.0);
         j.0
     }
@@ -234,4 +242,80 @@ async fn a_repeated_file_without_any_sound_ends() {
     r.silent_for(500).await;
     let n = ASKED.lock().unwrap().iter().filter(|p| p.contains("/empty0")).count();
     assert!(n <= 4, "{n} requests");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_track_is_not_paused_because_the_one_before_was() {
+    let r = rig();
+    let plays = |j: &Value| j["paused"] == false;
+    r.patch(json!({"track": {"encoded": enc("a20.wav")}, "crossfade": {"durationMs": 2000}})).await;
+    ms(500).await;
+    assert!(!plays(&r.patch(json!({"paused": true})).await));
+    let j = r.patch(json!({"track": {"encoded": enc("b20.wav")}})).await;
+    assert!(plays(&j) && j["track"]["info"]["title"] == "b20.wav", "at once, without a fade out of the paused one: {j}");
+    ms(1500).await;
+    assert!(r.pos() > 500, "{}", r.pos());
+    // userData alone is no new track
+    r.patch(json!({"paused": true})).await;
+    assert!(!plays(&r.patch(json!({"track": {"userData": {"a": 1}}})).await));
+    // after a stop, too
+    assert!(plays(&r.patch(json!({"track": {"encoded": null}})).await));
+    r.patch(json!({"paused": true})).await;
+    { let mut ps = r.s.players.lock().unwrap(); stop_track(ps.get_mut("7").unwrap(), &r.s, "stopped"); }
+    r.add("c20.wav").await;
+    ms(1500).await;
+    assert!(r.pos() > 500, "{}", r.pos());
+    // but the request may say so
+    assert!(!plays(&r.patch(json!({"track": {"encoded": enc("d20.wav")}, "paused": true})).await));
+    ms(700).await;
+    assert_eq!(r.pos(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_replace_leaves_the_playing_track_alone() {
+    let mut r = rig();
+    r.patch(json!({"track": {"encoded": enc("a20.wav")}, "position": 8000})).await;
+    r.event("TrackStartEvent a20.wav").await;
+    ms(700).await;
+    let j = r.update(json!({"track": {"encoded": enc("b20.wav")}, "position": 0, "endTime": 3000, "paused": true, "volume": 40}), true).await;
+    assert_eq!((&j["track"]["info"]["title"], &j["paused"], &j["volume"]), (&json!("a20.wav"), &json!(false), &json!(40)));
+    r.update(json!({"track": {"encoded": null}}), true).await;
+    r.silent_for(1000).await;
+    assert!(about(r.pos(), 9700), "{}", r.pos());
+    // without a track in the request they are about the one that plays
+    r.update(json!({"position": 2000}), true).await;
+    assert_eq!(r.pos(), 2000);
+    // nothing plays: it is not in the way of a new one
+    r.patch(json!({"track": {"encoded": null}})).await;
+    r.event("TrackEndEvent a20.wav stopped").await;
+    r.update(json!({"track": {"encoded": enc("b20.wav")}, "position": 4000}), true).await;
+    r.event("TrackStartEvent b20.wav").await;
+    assert_eq!(r.pos(), 4000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_breaks_is_not_the_end_of_the_song() {
+    let mut r = rig();
+    r.patch(json!({"track": {"encoded": enc("cut2000/plain/a10.wav")}})).await;
+    for e in ["TrackStartEvent a10.wav", "TrackExceptionEvent a10.wav", "TrackEndEvent a10.wav loadFailed"] { r.event(e).await; }
+    r.patch(json!({"track": {"encoded": enc("plain/a2.wav")}})).await;
+    for e in ["TrackStartEvent a2.wav", "TrackEndEvent a2.wav finished"] { r.event(e).await; }
+}
+
+/// Lavalink's protocol library (Java, Kotlin) refuses a message that lacks one of its fields, or has null where it wants a text
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_have_every_field_that_lavalink_clients_require() {
+    let mut r = rig();
+    let v = r.patch(json!({"volume": 50})).await["voice"].clone();
+    assert_eq!(v, json!({"token": "", "endpoint": "", "sessionId": "", "channelId": null}));
+    assert_eq!(load_identifier("nonsense"), json!({"loadType": "empty", "data": null}));
+    let texts = |e: &Value| ["message", "severity", "cause", "causeStackTrace"].iter().all(|k| e[*k].is_string());
+    assert!(texts(&load_error("x".into())["data"]));
+    let i = info(State(r.app.clone()), head()).await.1.0;
+    assert_eq!(i["version"].get("preRelease"), Some(&Value::Null));
+    let j = r.patch(json!({"track": {"encoded": enc("wait300/none0.wav"), "userData": null}})).await;
+    assert_eq!(j["track"]["userData"], json!({}));
+    r.rx.recv().await;
+    let e: Value = serde_json::from_str(&r.rx.recv().await.unwrap()).unwrap();
+    assert!(e["type"] == "TrackExceptionEvent" && texts(&e["exception"]), "{e}");
 }

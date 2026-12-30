@@ -150,6 +150,8 @@ impl Ahead {
     }
 }
 
+fn cut_short() -> io::Error { io::Error::new(io::ErrorKind::ConnectionAborted, "the server cut the stream short") }
+
 /// Start the download thread at byte `pos`. `first` = an already open response body for that position.
 fn spawn_ahead(url: String, len: Option<u64>, seekable: bool, mut pos: u64, first: Option<Body>) -> io::Result<Ahead> {
     let (tx, ahead) = ahead_ring(ahead_size(len, pos, cpushare::max() && !cpushare::is_background()));
@@ -176,10 +178,11 @@ fn spawn_ahead(url: String, len: Option<u64>, seekable: bool, mut pos: u64, firs
                     Some(l) if pos < l && seekable => {
                         rd = None;
                         if !wait_retry(&mut fails, &tx) {
-                            tx.fail(io::Error::new(io::ErrorKind::ConnectionAborted, "the server kept cutting the stream short"));
+                            tx.fail(cut_short());
                             return;
                         }
                     }
+                    Some(l) if pos < l => { tx.fail(cut_short()); return; }
                     _ => return,
                 },
                 Ok(n) => {
@@ -190,7 +193,12 @@ fn spawn_ahead(url: String, len: Option<u64>, seekable: bool, mut pos: u64, firs
                 Err(e) => {
                     rd = None;
                     // cannot resume a non-seekable stream; otherwise reconnect
-                    if !seekable || !wait_retry(&mut fails, &tx) { tx.fail(e); return; }
+                    if !seekable || !wait_retry(&mut fails, &tx) {
+                        // The demuxer takes this kind for the end of the file. It is not: some of the song is missing
+                        let early = e.kind() == io::ErrorKind::UnexpectedEof && len.is_some_and(|l| pos < l);
+                        tx.fail(if early { cut_short() } else { e });
+                        return;
+                    }
                 }
             }
         }
@@ -552,6 +560,21 @@ mod live_tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn a_body_that_is_cut_short_is_not_the_end_of_the_file() {
+        // without ranges, and with them but closed at the same byte each time
+        let once = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789abcdef".to_vec();
+        let mut again = vec![b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-999/1000\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789abcdef".to_vec()];
+        again.extend(vec![b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 16-999/1000\r\nContent-Length: 984\r\nConnection: close\r\n\r\n".to_vec(); 12]);
+        for r in [vec![once], again] {
+            let mut s = HttpSource::open(ureq::agent(), &format!("http://127.0.0.1:{}/a.mp3", serve(r))).unwrap();
+            let mut v = Vec::new();
+            let e = s.read_to_end(&mut v).unwrap_err();
+            assert_eq!(v, b"0123456789abcdef");
+            assert_ne!(e.kind(), io::ErrorKind::UnexpectedEof, "a demuxer takes that for the end");
+        }
     }
 
     /// ureq connects first and refuses the ICY status line, then our own client connects again
