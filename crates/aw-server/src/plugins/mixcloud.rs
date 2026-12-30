@@ -5,11 +5,11 @@
 //! not be the same mix. Mixcloud's terms only allow playing in its own players, and this can get the server's address
 //! blocked. Shows for paying subscribers cannot be played. A list shows at most 100 shows.
 use super::util::{get_json, path_segments};
-use super::ytdirect::run_with_limit;
+use super::ytdirect::run_patiently;
 use super::{Loaded, Plugin};
 use aw_engine::sources::soundcloud as sc;
 use serde_json::{json, Value};
-use std::{process::Command, time::Duration};
+use std::process::Command;
 
 pub struct Mixcloud;
 
@@ -17,7 +17,6 @@ const SRC: &str = "mixcloud";
 const API: &str = "https://api.mixcloud.com";
 const PREFIX: &str = "aw-mixcloud:";
 const SEARCH_PREFIXES: [&str; 2] = ["mcsearch:", "mixcloudsearch:"];
-const DEADLINE: Duration = Duration::from_secs(20);
 
 fn audio_enabled() -> bool {
     std::env::var("AW_MIXCLOUD_AUDIO").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -114,7 +113,7 @@ fn audio_url(key: &str) -> Result<String, String> {
     command.args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress",
         "-f", "http/bestaudio[protocol=https]", "--print", "urls", "--"])
         .arg(format!("https://www.mixcloud.com{key}"));
-    let (status, out, err) = run_with_limit(command, DEADLINE)?;
+    let (status, out, err) = run_patiently(command)?;
     if !status.success() { return Err(err.lines().last().unwrap_or("yt-dlp failed").chars().take(200).collect()); }
     out.lines().find(|l| l.starts_with("https://")).map(str::to_string).ok_or_else(|| "yt-dlp gave no address".into())
 }

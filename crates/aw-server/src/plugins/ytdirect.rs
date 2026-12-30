@@ -5,6 +5,7 @@
 //! audio is looked up in YouTube Music by name, artist and length (resolve.rs).
 //! A "not a bot" answer from YouTube starts a rest at once. The quota is kept in memory: a restart clears it. YouTube's terms do not allow this and it can get the
 //! server's address blocked.
+use super::resolve;
 use aw_engine::say;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
@@ -20,6 +21,10 @@ const COOKIES: &str = "AW_YOUTUBE_COOKIES";
 const COOKIES_FILE: &str = "AW_YOUTUBE_COOKIES_FILE";
 const MAX_COOKIE_BYTES: usize = 256 * 1024;
 const DEADLINE: Duration = Duration::from_secs(20);
+/// and so much more when nothing else has the song: a host with little CPU is slow, and YouTube lets some requests wait
+const NOTHING_ELSE: Duration = Duration::from_secs(40);
+/// yt-dlp may tidy up for so long before it is killed
+const GOODBYE: Duration = Duration::from_secs(2);
 /// opening the same video again this soon is the same play (the engine retries a failed open)
 const SAME_PLAY: Duration = Duration::from_secs(60);
 const FORMAT: &str = "bestaudio[acodec=opus][protocol=https]/bestaudio[ext=m4a][protocol=https]";
@@ -74,14 +79,37 @@ fn load_cookies() -> Result<Option<String>, String> {
     clean_cookies(&text).map(Some).map_err(|e| format!("{COOKIES_FILE}: {e}"))
 }
 
+/// a path in the temporary directory that nobody can guess
+fn secret_path(what: &str) -> Result<PathBuf, String> {
+    let mut r = [0u8; 12];
+    getrandom::getrandom(&mut r).map_err(|e| format!("no random name for {what} ({e})"))?;
+    let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(std::env::temp_dir().join(format!("aw-{what}-{name}")))
+}
+
+/// The temporary directory of one yt-dlp run, removed when dropped. The single-file yt-dlp unpacks 85 MB into it and
+/// leaves them there when it is killed.
+struct WorkDir(PathBuf);
+impl WorkDir {
+    fn create() -> Result<Self, String> {
+        let path = secret_path("ytdlp")?;
+        #[allow(unused_mut)]
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); }
+        b.create(&path).map_err(|e| format!("cannot create {} ({e})", path.display()))?;
+        Ok(WorkDir(path))
+    }
+}
+impl Drop for WorkDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
 /// a private copy for one yt-dlp run, removed when dropped
 struct CookieFile(PathBuf);
 impl CookieFile {
     fn create(text: &str) -> Result<Self, String> {
-        let mut r = [0u8; 12];
-        getrandom::getrandom(&mut r).map_err(|e| format!("no random name for the cookie file ({e})"))?;
-        let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("aw-cookies-{name}.txt"));
+        let path = secret_path("cookies")?;
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
@@ -174,9 +202,22 @@ pub fn wrap(video_id: &str, matched: String) -> String {
     if config().is_some() && valid_id(video_id) { format!("{PREFIX}{video_id}:{matched}") } else { matched }
 }
 
-/// run yt-dlp (or any program) for at most `limit`: (exit status, stdout, stderr)
-pub(super) fn run_with_limit(mut command: Command, limit: Duration) -> Result<(std::process::ExitStatus, String, String), String> {
+/// (exit status, stdout, stderr)
+type Ran = Result<(std::process::ExitStatus, String, String), String>;
+
+/// yt-dlp for a song that nothing else has
+pub(super) fn run_patiently(command: Command) -> Ran { run(command, DEADLINE, &mut || NOTHING_ELSE) }
+
+/// Run yt-dlp (or any program). `late` is asked once, when `limit` is over: how much longer may it take? The program goes on
+/// meanwhile.
+fn run(mut command: Command, limit: Duration, late: &mut dyn FnMut() -> Duration) -> Ran {
     let program = command.get_program().to_string_lossy().into_owned();
+    // without one of its own it uses the common one, as it always did
+    let dir = WorkDir::create().ok();
+    if let Some(d) = &dir { command.env("TMPDIR", &d.0); }
+    // yt-dlp starts others (itself once more, a JavaScript engine): as a group they can be ended together
+    #[cfg(unix)]
+    { use std::os::unix::process::CommandExt; command.process_group(0); }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("cannot run {program}: {e}"))?;
     // read both pipes while waiting, so a long message cannot block the program
@@ -187,23 +228,43 @@ pub(super) fn run_with_limit(mut command: Command, limit: Duration) -> Result<(s
     });
     let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let start = Instant::now();
+    let (start, mut until, mut asked) = (Instant::now(), Instant::now() + limit, false);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if !asked => (asked, until) = (true, Instant::now() + late()),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("yt-dlp took too long".into());
+                // who waits for the song does not have to wait for this too
+                let _ = std::thread::Builder::new().name("aw-ytdlp-end".into()).spawn(move || { end(child); drop(dir); });
+                return Err(format!("yt-dlp took too long ({} s)", start.elapsed().as_secs()));
             }
         }
     };
     Ok((status, out.join().unwrap_or_default(), err.join().unwrap_or_default()))
 }
 
-/// ask yt-dlp for the address of the audio stream
-fn audio_url(c: &Config, id: &str) -> Result<String, String> {
+/// End a program and all that it started. To kill only the program itself is not enough: the single-file yt-dlp is two
+/// processes, and the second one, which does the work, would go on.
+fn end(mut child: std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = -(child.id() as libc::pid_t);
+        unsafe { libc::kill(group, libc::SIGTERM); }
+        let t = Instant::now();
+        while t.elapsed() < GOODBYE && matches!(child.try_wait(), Ok(None)) { std::thread::sleep(Duration::from_millis(50)); }
+        unsafe { libc::kill(group, libc::SIGKILL); }
+        let _ = child.wait();
+        // in a container this server is process 1 and gets the children of the dead
+        std::thread::sleep(Duration::from_millis(100));
+        while unsafe { libc::waitpid(group, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+    }
+    #[cfg(not(unix))]
+    { let _ = child.kill(); let _ = child.wait(); }
+}
+
+/// ask yt-dlp for the address of the audio stream; `late`: see `run`
+fn audio_url(c: &Config, id: &str, late: &mut dyn FnMut() -> Duration) -> Result<String, String> {
     let program = &c.program;
     let held = || c.cookies.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
     let text = held().map(|g| g.clone());
@@ -214,7 +275,7 @@ fn audio_url(c: &Config, id: &str) -> Result<String, String> {
         .args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "-f", FORMAT, "--print", "urls"]);
     if let Some(f) = &file { command.arg("--cookies").arg(&f.0); }
     command.arg("--").arg(format!("https://www.youtube.com/watch?v={id}"));
-    let (status, out, err) = run_with_limit(command, DEADLINE)?;
+    let (status, out, err) = run(command, DEADLINE, late)?;
     // keep the cookies yt-dlp wrote back (not after a failure: that could replace good ones)
     if status.success() {
         if let Some(new) = file.as_ref().and_then(|f| std::fs::read_to_string(&f.0).ok()).and_then(|t| clean_cookies(&t).ok()) {
@@ -229,7 +290,7 @@ fn audio_url(c: &Config, id: &str) -> Result<String, String> {
 }
 
 /// the direct address while the quota allows it, else None
-fn direct(c: &Config, id: &str) -> Option<String> {
+fn direct(c: &Config, id: &str, late: &mut dyn FnMut() -> Duration) -> Option<String> {
     let lock = |m: &'static Mutex<Vec<(String, String, Instant)>>| m.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut last = lock(&LAST);
@@ -241,7 +302,7 @@ fn direct(c: &Config, id: &str) -> Option<String> {
         tracing::info!(easy = "", "youtube direct: resting, using the matched audio for {id}");
         return None;
     }
-    match audio_url(c, id) {
+    match audio_url(c, id, late) {
         Ok(url) => {
             tracing::info!(icon = "▶️", easy = %say!(en: "This song plays straight from YouTube", th: "เพลงนี้เล่นจาก YouTube โดยตรง", es: "Esta canción suena directamente de YouTube"), "youtube direct: playing {id} from YouTube");
             lock(&LAST).push((id.to_string(), url.clone(), Instant::now()));
@@ -265,14 +326,20 @@ pub fn ready() -> bool {
     config().is_some() && QUOTA.lock().unwrap_or_else(|e| e.into_inner()).open(Instant::now())
 }
 
-/// the address of this video's audio while the quota allows it. Blocking.
-pub fn play(id: &str) -> Option<String> { config().filter(|_| valid_id(id)).and_then(|c| direct(c, id)) }
+/// The address of this video's audio while the quota allows it. Blocking. `other`: is there something else to play? It is
+/// asked when yt-dlp is slow: if not, the song is worth a longer wait.
+pub fn play(id: &str, other: &mut dyn FnMut() -> bool) -> Option<String> {
+    config().filter(|_| valid_id(id)).and_then(|c| direct(c, id, &mut || if other() { Duration::ZERO } else { NOTHING_ELSE }))
+}
 
 /// engine hook: Some(..) for our tokens, None for every other URL
 pub fn resolve_play(u: &str) -> Option<Result<String, String>> {
     let (id, matched) = u.strip_prefix(PREFIX)?.split_once(':')?;
-    if let Some(url) = play(id) { return Some(Ok(url)); }
-    super::resolve::resolve_play_url(matched)
+    // looked for while a slow yt-dlp goes on, and not twice
+    let mut found = None;
+    let url = play(id, &mut || matches!(found.insert(resolve::resolve_play_url(matched)), Some(Ok(_))));
+    if let Some(url) = url { return Some(Ok(url)); }
+    found.unwrap_or_else(|| resolve::resolve_play_url(matched))
 }
 
 #[cfg(test)]
@@ -334,6 +401,52 @@ mod tests {
         { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
         drop(f);
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> Command { let mut c = Command::new("sh"); c.arg("-c").arg(script); c }
+
+    /// Is process `pid` still at work? One that ended and was not collected yet is not.
+    #[cfg(target_os = "linux")]
+    fn at_work(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(") ").next().unwrap_or("").starts_with(['Z', 'X']))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < limit { if done() { return true; } std::thread::sleep(Duration::from_millis(20)); }
+        done()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_program_ends_with_all_it_started_and_leaves_no_files() {
+        // as the single-file yt-dlp does: files in TMPDIR and a second process that does the work; this one ignores SIGTERM
+        let note = secret_path("test").unwrap();
+        let script = format!("echo x > $TMPDIR/unpacked; (trap '' TERM; while :; do sleep 0.1; done) & echo $! $TMPDIR > {}; wait", note.display());
+        let e = run(sh(&script), Duration::from_millis(500), &mut || Duration::ZERO).unwrap_err();
+        assert!(e.contains("took too long"), "{e}");
+        let text = std::fs::read_to_string(&note).unwrap();
+        let _ = std::fs::remove_file(&note);
+        let (pid, dir) = text.trim().split_once(' ').unwrap();
+        assert!(dir.contains("aw-ytdlp-"), "it has a directory of its own: {dir}");
+        assert!(within(GOODBYE + Duration::from_secs(3), || !at_work(pid)), "the second process goes on");
+        assert!(within(Duration::from_secs(3), || !std::path::Path::new(dir).exists()), "{dir} is still there");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_late_gets_more_time_when_nothing_else_has_the_song() {
+        let (limit, mut asked) = (Duration::from_millis(100), 0);
+        let (status, out, _) = run(sh("sleep 0.6; echo https://a"), limit, &mut || { asked += 1; Duration::from_secs(10) }).unwrap();
+        assert!(status.success() && out == "https://a\n" && asked == 1);
+        // no more time, but it was ready before the question was answered
+        let slow_answer = &mut || { std::thread::sleep(Duration::from_millis(1200)); Duration::ZERO };
+        assert_eq!(run(sh("sleep 0.6; echo b"), limit, slow_answer).unwrap().1, "b\n");
+        // in time: nobody is asked
+        assert_eq!(run(sh("echo c"), Duration::from_secs(10), &mut || panic!("asked")).unwrap().1, "c\n");
+        assert!(run(sh("sleep 5"), limit, &mut || Duration::ZERO).is_err());
     }
 
     #[test]

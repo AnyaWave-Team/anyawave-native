@@ -147,7 +147,7 @@ fn fallback_of(token: &str) -> Option<String> {
 pub fn resolve_play_url(u: &str) -> Option<Result<String, String>> {
     let token = u.strip_prefix(PREFIX)?;
     let (found, sure) = if soundcheck::mode() == Mode::Off { let r = resolve_core(u)?; (r.clone(), r.is_ok()) } else { by_sound(token) };
-    if !sure { if let Some(url) = on_youtube(token) { return Some(Ok(url)); } }
+    if !sure { if let Some(url) = on_youtube(token, found.is_ok()) { return Some(Ok(url)); } }
     match found {
         Ok(url) => Some(Ok(url)),
         Err(e) => match fallback_of(token) {
@@ -381,7 +381,8 @@ fn compare_sound(run: Running, token: &str) {
 }
 
 /// The song's own audio on YouTube, for what was found nowhere else. Only with AW_YOUTUBE_DIRECT, while its quota lasts.
-fn on_youtube(token: &str) -> Option<String> {
+/// `other`: something else could be played, so it is not worth a long wait.
+fn on_youtube(token: &str, other: bool) -> Option<String> {
     static IDS: Mutex<Option<HashMap<u64, Option<String>>>> = Mutex::new(None);
     if !ytdirect::ready() { return None; }
     let w = decode_token(token).ok()?;
@@ -404,7 +405,7 @@ fn on_youtube(token: &str) -> Option<String> {
     };
     // the comparison went on meanwhile
     if let Some((url, Verdict::TrueCopy)) = verdict(token) { return Some(url); }
-    ytdirect::play(&id)
+    ytdirect::play(&id, &mut || other)
 }
 
 /// Play time: the true copy if it is known or found in time, else the match by name. false: that may be another version,
