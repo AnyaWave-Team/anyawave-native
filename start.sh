@@ -161,4 +161,13 @@ ensure_password() {
 ensure_password
 
 if [ "${1:-}" = "--init" ]; then exit 0; fi
+
+# In the container (Dockerfile.pack) only this script is root, to read the settings. The server does not need it.
+if [ -n "${AW_RUN_AS:-}" ] && [ "$(id -u)" -eq 0 ]; then
+  set_default AW_MATCH_FILE /var/lib/anyawave/aw-matches.json
+  if [ -n "${AW_LOG_FILE:-}" ]; then
+    { [ -e "$AW_LOG_FILE" ] || : > "$AW_LOG_FILE"; } && chown -h "$AW_RUN_AS" "$AW_LOG_FILE" || true
+  fi
+  exec setpriv --reuid "$AW_RUN_AS" --regid "$(id -g "$AW_RUN_AS")" --clear-groups --no-new-privs "$BIN" "$@"
+fi
 exec "$BIN" "$@"

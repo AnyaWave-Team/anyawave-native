@@ -11,14 +11,19 @@ RUN cargo build --release --locked -p aw-server
 FROM debian:bookworm-slim
 # ffmpeg = encoder for the hi-fi output (AAC / FLAC / ALAC / WAV); curl = health check
 # yt-dlp is installed unpacked and compiled: the single file (yt-dlp_linux) unpacks 85 MB at every start. With a tenth
-# of a core that start takes 15 s, this one 4 s
+# of a core that start takes 15 s, this one 4 s. Everything from outside Debian has a fixed version and checksum. When
+# YouTube stops working, a newer yt-dlp is the first thing to try: docker/yt-dlp.in says how.
+ARG DENO_VERSION=2.9.10
+ARG DENO_SHA256=8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63
+COPY docker/yt-dlp.txt /opt/yt-dlp.txt
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libopus0 ca-certificates ffmpeg curl unzip python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/yt-dlp \
-    && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]" \
+    && /opt/yt-dlp/bin/pip install --no-cache-dir --require-hashes --only-binary :all: -r /opt/yt-dlp.txt \
     && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp \
-    && curl -fsSL -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip \
+    && curl -fsSL -o /tmp/deno.zip "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip" \
+    && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
     && unzip -q /tmp/deno.zip -d /usr/local/bin && rm /tmp/deno.zip \
     && useradd --system --no-create-home --uid 10001 aw \
     && install -d -o aw -m 700 /var/cache/aw

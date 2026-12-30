@@ -1,11 +1,11 @@
 # AnyaWave image that reads application.yml (via start.sh)
-FROM rust:1-bookworm AS build
+FROM rust:1.100-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config libopus-dev clang \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
-RUN cargo build --release -p aw-server
+RUN cargo build --release --locked -p aw-server
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -14,7 +14,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=build /app/target/release/aw-server /usr/local/bin/aw-server
 COPY start.sh /app/start.sh
-RUN chmod +x /app/start.sh
-ENV AW_CONFIG=/app/application.yml
+# start.sh begins as root, because application.yml may only be readable for its owner. The server itself runs as "aw".
+# /app stays root's: what the server could change there would run as root at the next start.
+RUN chmod +x /app/start.sh \
+    && useradd --system --no-create-home --uid 10001 aw \
+    && install -d -o aw -m 700 /var/lib/anyawave
+ENV AW_CONFIG=/app/application.yml AW_RUN_AS=aw
 EXPOSE 10000
 CMD ["/app/start.sh"]

@@ -1,0 +1,8 @@
+# yt-dlp and what it needs, for the Dockerfile. yt-dlp.txt is made from this file: the exact versions with their checksums.
+# YouTube changes often and an old yt-dlp stops working. To move to the newest one, run this and commit yt-dlp.txt:
+#
+#   docker run --rm -v "$PWD:/w" -w /w python:3.11-slim-bookworm sh -c 'pip install -q pip-tools &&
+#     pip-compile --generate-hashes --strip-extras --upgrade -o docker/yt-dlp.txt docker/yt-dlp.in'
+#
+# Python 3.11 is the one in Debian bookworm, which the image is made from.
+yt-dlp[default]
