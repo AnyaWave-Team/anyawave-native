@@ -49,6 +49,8 @@ fn digits(s: &str) -> bool { !s.is_empty() && s.len() <= 20 && s.chars().all(|c|
 fn parse_ref(url: &str) -> Option<(&'static str, String)> {
     if let Some(m) = query_param(url, "songmid").filter(|m| alnum(m)) { return Some(("song", m)); }
     let segs = path_segments(url);
+    // a playlist shared from the app
+    if segs.last().is_some_and(|s| s == "taoge.html") { return query_param(url, "id").filter(|i| digits(i)).map(|i| ("playlist", i)); }
     let i = segs.iter().position(|s| matches!(s.as_str(), "songDetail" | "song" | "albumDetail" | "album" | "playlist" | "toplist" | "singer"))?;
     let id = segs.get(i + 1)?.trim_end_matches(".html").to_string();
     let kind = match segs[i].as_str() {
@@ -243,6 +245,7 @@ mod tests {
     #[test]
     fn links_are_read() {
         let r = |u: &str| parse_ref(u).map(|(k, i)| (k.to_string(), i));
+        assert_eq!(r("https://i.y.qq.com/n2/m/share/details/taoge.html?hosteuin=x&id=7256912512&ADTAG=qfshare"), Some(("playlist".into(), "7256912512".into())));
         assert_eq!(r("https://y.qq.com/n/ryqq/songDetail/004Ti8rT003TaZ"), Some(("song".into(), "004Ti8rT003TaZ".into())));
         assert_eq!(r("https://y.qq.com/n/yqq/song/004Ti8rT003TaZ.html"), Some(("song".into(), "004Ti8rT003TaZ".into())));
         assert_eq!(r("https://i.y.qq.com/v8/playsong.html?hostUin=0&songmid=002vbWwe3ZmffT&source=x"), Some(("song".into(), "002vbWwe3ZmffT".into())));

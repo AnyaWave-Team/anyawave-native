@@ -468,6 +468,8 @@ fn prepare_next(token: &str) {
 
 /// engine hook: the audio matched for `u` could not be opened (deleted, made private, ...), so search again next time
 pub fn forget(u: &str) {
+    // it was YouTube's own address that failed: the match is not to blame
+    if super::ytdirect::forget(u) { return; }
     let Some(token) = u.find(PREFIX).map(|i| &u[i + PREFIX.len()..]) else { return };
     let gone = CACHE.lock().is_ok_and(|mut g| g.as_mut().is_some_and(|m| m.remove(&key_of(token)).is_some()));
     if gone { save_soon(); }
@@ -665,7 +667,7 @@ fn of_video(src: &str) -> bool { src == "youtube" || src == youtubemusic::VIDEO 
 /// Both ways the flag says whether the answer may be remembered: not when a network problem had a part in it.
 fn decode_and_find(token: &str, near: &mut Vec<Cand>, tell: &dyn Fn(&[Cand])) -> Result<(String, bool), (String, bool)> {
     let w = wanted(token).map_err(|e| (e, false))?;
-    find_audio(&w.pairs(), &w.full(), w.len_ms, film_of(&w.title).as_deref(), near, tell)
+    find_audio(&w.pairs(), &w.full(), w.len_ms, film_of(&w.title, of_video(&w.src)).as_deref(), near, tell)
 }
 
 // ------------------------------------------------------------------ title cleaning
@@ -683,8 +685,8 @@ const BAD: [&str; 67] = ["remixed", "versao", "free dl", "free download", "rerol
     "cover", "karaoke", "instrumental", "sped up", "slowed", "nightcore", "8d", "8bit", "reverb", "bass boosted", "live",
     "acoustic", "piano", "tribute", "reaction", "คัฟเวอร์", "คาราโอเกะ"];
 /// endings that are not part of a song name ("Song - Artist Official Music Video")
-const TAILS: [&str; 13] = ["official music video", "official lyric video", "official video", "official audio", "official visualizer", "official mv", "official m/v", "special video", "performance video",
-    "lyric video", "music video", "lyrics", "visualizer"];
+const TAILS: [&str; 15] = ["official music video", "official lyric video", "official video", "official audio", "official visualizer", "official mv", "official m/v", "special video", "performance video",
+    "lyric video", "music video", "lyrics", "visualizer", "m/v", "mv"];
 
 /// drops "(Official Video)", "[Lyrics]", "【MV】", ... but keeps "(feat. X)", "(Remix)"
 fn strip_noise(s: &str) -> String {
@@ -743,10 +745,42 @@ fn is_edition(s: &str) -> bool {
 
 /// "Song - Remastered 2011", "Song (2013 Remaster)", "Song (with X)" -> "Song"
 pub(super) fn strip_edition(s: &str) -> String {
+    let t = strip_edition_in_brackets(s);
+    match t.rsplit_once(" - ") { Some((a, b)) if is_edition(b) => a.trim().to_string(), _ => t }
+}
+
+/// The same for the title of a video or an upload. What follows its only dash is the song: "Linkin Park - With You",
+/// "Artist - Song Remastered 2011". Only a film in quotes stands there too: 'Naatu Naatu - From "RRR"'.
+fn strip_edition_of_upload(s: &str) -> String {
+    let t = strip_edition_in_brackets(s);
+    let t = match t.rsplit_once(" - ") {
+        Some((a, b)) if is_edition(b) && (a.contains(" - ") || without_remaster(b).is_empty() || from_quoted(b)) => a.trim(),
+        _ => &t,
+    };
+    let short = without_remaster(t);
+    if short.trim_end_matches(['-', ' ']).is_empty() { t.to_string() } else { short.to_string() }
+}
+
+fn from_quoted(s: &str) -> bool { s.to_ascii_lowercase().strip_prefix("from ").is_some_and(|r| r.trim_start().starts_with(['"', '\'', '\u{2018}', '\u{201c}'])) }
+
+/// "Song 2011 Remaster", "Song Remastered 2009" -> "Song"
+fn without_remaster(s: &str) -> &str {
+    let last = |t: &'_ str| t.rsplit(char::is_whitespace).next().unwrap_or("").to_ascii_lowercase();
+    let cut = |t: &str, w: &str| t[..t.len() - w.len()].trim_end().len();
+    let is_year = |w: &str| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit());
+    let mut t = s.trim();
+    let w = last(t);
+    if is_year(&w) { t = &t[..cut(t, &w)]; }
+    let w = last(t);
+    if !matches!(w.as_str(), "remaster" | "remastered") { return s.trim(); }
+    t = &t[..cut(t, &w)];
+    let w = last(t);
+    if is_year(&w) { t = &t[..cut(t, &w)]; }
+    t
+}
+
+fn strip_edition_in_brackets(s: &str) -> String {
     let mut t = s.to_string();
-    if let Some((a, b)) = t.rsplit_once(" - ") {
-        if is_edition(b) { t = a.to_string(); }
-    }
     for (open, close) in [('(', ')'), ('[', ']')] {
         let Some(i) = t.rfind(open) else { continue };
         let Some(j) = t[i..].find(close).map(|j| i + j) else { continue };
@@ -789,10 +823,31 @@ fn bracket_at_end(s: &str) -> Option<(&str, &str)> {
     (!name.is_empty() && !what.is_empty()).then_some((name, what))
 }
 
+/// what stands before the name of a work, not of a song
+const WORKS: [&str; 9] = ["アニメ", "映画", "ドラマ", "劇場版", "ゲーム", "番組", "舞台", "from", "anime"];
+
+/// Korean titles do the same with other quotes: "BTS (방탄소년단) 'Dynamite' Official MV". These also stand for left out
+/// letters ("Rock 'n' Roll") and around nicknames, so nothing but the kind of video may follow.
+fn plainly_quoted_song(t: &str) -> Option<(&str, String)> {
+    let free = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "()[]".contains(c));
+    for (i, open) in t.char_indices() {
+        let close = match open { '\'' | '"' => open, '\u{2018}' => '\u{2019}', '\u{201c}' => '\u{201d}', _ => continue };
+        let (before, inner) = (&t[..i], &t[i + open.len_utf8()..]);
+        if !free(before.chars().next_back()) || WORKS.iter().any(|w| before.trim().to_lowercase().ends_with(w)) { continue; }
+        let end = inner.char_indices().filter(|(_, c)| *c == close).map(|(j, _)| j).find(|j| {
+            let after = &inner[j + close.len_utf8()..];
+            let more = norm(after);
+            free(after.chars().next()) && (more.is_empty() || is_noise(after) || ["feat", "ft", "prod"].contains(&more.split(' ').next().unwrap_or("")))
+        });
+        let Some(song) = end.map(|j| core_song(&inner[..j])).filter(|s| !norm(s).is_empty() && !is_noise(s)) else { continue };
+        return Some((without_noise_at_end(before.trim()), song));
+    }
+    None
+}
+
 /// Japanese titles put the song in quotes: "YOASOBI「アイドル」 Official Music Video" -> ("YOASOBI", "アイドル"). The artist is
 /// empty when nothing stands in front. What the song was made for is quoted too: "TVアニメ「Name」OP Artist「Song」".
 fn quoted_song(t: &str) -> Option<(String, String)> {
-    const WORKS: [&str; 9] = ["アニメ", "映画", "ドラマ", "劇場版", "ゲーム", "番組", "舞台", "from", "anime"];
     let mut from = 0;
     while let Some((i, open)) = t[from..].char_indices().find(|(_, c)| matches!(c, '「' | '『')).map(|(i, c)| (from + i, c)) {
         let start = i + open.len_utf8();
@@ -839,13 +894,25 @@ fn unspaced_norm(s: &str) -> String { norm(s).replace(' ', "") }
 fn names_in(part: &str) -> Vec<String> {
     let Some((name, what)) = bracket_at_end(part) else { return vec![first_artist(part)] };
     let mut names = vec![first_artist(name)];
-    if unspaced(name) != unspaced(what) && !tells_version(what) { names.push(first_artist(what)); }
+    if (unspaced(name) != unspaced(what) || hangul(name) != hangul(what)) && !tells_version(what) { names.push(first_artist(what)); }
     names
 }
 
-/// Thai, Japanese and Chinese songs often carry a translation of their name, uploads often leave it out: "ติดฝน (rain)".
+/// written in the Korean alphabet, at least in part
+fn hangul(s: &str) -> bool { s.chars().any(|c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}')) }
+
+/// "aespa 에스파" -> "aespa", "에스파"
+fn names_in_both_alphabets(name: &str) -> Vec<String> {
+    let names = names_in(name);
+    let (korean, other): (Vec<&str>, Vec<&str>) = names[0].split_whitespace().partition(|w| hangul(w));
+    if names.len() > 1 || korean.is_empty() || other.is_empty() { return names; }
+    vec![other.join(" "), korean.join(" ")]
+}
+
+/// Thai, Japanese, Chinese and Korean songs often carry a translation of their name, uploads often leave it out:
+/// "ติดฝน (rain)", "GANGNAM STYLE(강남스타일)".
 fn without_translation(song: &str) -> Option<String> {
-    bracket_at_end(song).filter(|(name, what)| unspaced(name) && !unspaced(what) && !tells_version(what)).map(|(name, _)| name.to_string())
+    bracket_at_end(song).filter(|(name, what)| (unspaced(name) && !unspaced(what) || hangul(name) != hangul(what)) && !tells_version(what)).map(|(name, _)| name.to_string())
 }
 
 /// "Danza Kuduro - Version MTO", "Love (Slowed) - I Used to Think ...": uploads leave out what no other version is told apart by.
@@ -890,8 +957,10 @@ fn has_word(hay_norm: &str, w: &str) -> bool {
 /// (artist, song) guesses, best first. YouTube titles are "Artist - Song" or "Song - Artist": both are tried.
 fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
     let video = of_video(src);
-    let title = if video { title.replace(['\u{2013}', '\u{2014}', '\u{2015}'], "-") } else { title.to_string() };
-    let t = strip_edition(&cut_tail_noise(&strip_noise(&title)));
+    // Korean labels write "IU(아이유) _ Palette(팔레트)"
+    let title = if video { title.replace(['\u{2013}', '\u{2014}', '\u{2015}'], "-").replace(" _ ", " - ") } else { title.to_string() };
+    let t = cut_tail_noise(&strip_noise(&title));
+    let t = if video { strip_edition_of_upload(&t) } else { strip_edition(&t) };
     let mut pairs: Vec<(String, String)> = Vec::new();
     match (video, t.split_once(" - ")) {
         (true, Some((l, r))) => {
@@ -904,6 +973,9 @@ fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
         (true, None) => {
             let channel = clean_artist(author);
             pairs.extend(quoted_song(&t).map(|(a, s)| (if a.is_empty() { first_artist(&channel) } else { a }, s)));
+            if let Some((name, song)) = plainly_quoted_song(&t).filter(|_| pairs.is_empty()) {
+                pairs.extend(names_in_both_alphabets(name).into_iter().map(|a| (if a.is_empty() { first_artist(&channel) } else { a }, song.clone())));
+            }
             if pairs.is_empty() { pairs.extend(slashed_song(&t, &channel)); }
             pairs.push((first_artist(&channel), core_song(&t)));
         }
@@ -911,8 +983,15 @@ fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
     }
     let short: Vec<_> = pairs.iter().filter_map(|(a, s)| Some((a.clone(), without_translation(s).or_else(|| without_radio_edit(s)).or_else(|| without_subtitle(s))?))).collect();
     pairs.extend(short);
+    for (_, s) in &mut pairs { if let Some(inner) = unquoted(s) { *s = inner; } }
     pairs.retain(|(_, s)| !norm(s).is_empty());
     pairs
+}
+
+/// "'How You Like That'" -> "How You Like That": a search would take the quotes for a part of the name
+fn unquoted(s: &str) -> Option<String> {
+    [('\'', '\''), ('"', '"'), ('\u{2018}', '\u{2019}'), ('\u{201c}', '\u{201d}')].iter()
+        .find_map(|(a, b)| s.strip_prefix(*a)?.strip_suffix(*b)).filter(|i| !i.contains('"')).map(|i| i.trim().to_string())
 }
 
 /// search phrasings, most specific first, without repeats (word order does not matter for the repeat check)
@@ -991,10 +1070,36 @@ fn has_phrase(hay_norm: &str, needle_norm: &str) -> bool {
     }
 }
 
+/// Does an upload's title name this song? In text without spaces a short name is easily a part of another one: "เธอ" of
+/// "รักเธอ", "夜" of "夜に駆ける". It has to stand by itself then: something else than a letter of the same kind is beside it.
+fn names_song(title_n: &str, song_n: &str, art_n: &str) -> bool {
+    const SHORT: usize = 5;
+    /// words that say what the name is: "เพลงเธอ"
+    const LABELS: [&str; 6] = ["เพลง", "歌詞", "公式", "官方", "高音質", "完整版"];
+    if !has_phrase(title_n, song_n) { return false; }
+    let tight = |s: &str| s.chars().filter(|c| *c != ' ').collect::<Vec<char>>();
+    let (song, artist) = (tight(song_n), tight(art_n));
+    // Thai vowels above and below the letters, and the tones, are not letters of their own
+    let letters = song.iter().filter(|c| !matches!(c, '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}')).count();
+    if !unspaced(song_n) || letters > SHORT { return true; }
+    let title = tight(title_n);
+    // the places before which there was a space
+    let (mut gaps, mut n) = (vec![0, title.len()], 0);
+    for c in title_n.chars() { if c == ' ' { gaps.push(n); } else { n += 1; } }
+    let other_kind = |a: char, b: char| unspaced(a.encode_utf8(&mut [0; 4])) != unspaced(b.encode_utf8(&mut [0; 4]));
+    let mut words: Vec<Vec<char>> = LABELS.iter().map(|l| l.chars().collect()).collect();
+    if !artist.is_empty() { words.push(artist); }
+    (0..=title.len() - song.len()).filter(|i| title[*i..].starts_with(&song)).any(|i| {
+        let j = i + song.len();
+        (gaps.contains(&i) || other_kind(title[i - 1], title[i]) || words.iter().any(|w| title[..i].ends_with(w)))
+            && (gaps.contains(&j) || other_kind(title[j - 1], title[j]) || words.iter().any(|w| title[j..].starts_with(w)))
+    })
+}
+
 /// Can a candidate that does not name the artist still be the song? Many songs share a name and even a length, so its
 /// title must say nothing else (other names mean another song), or say it in another script ("Bodyslam" / "บอดี้สแลม").
 fn nameless_match(title: &str, song_n: &str, art_n: &str) -> bool {
-    let (mut t, mut song) = (norm(&strip_edition(&cut_tail_noise(&strip_noise(title)))), song_n.to_string());
+    let (mut t, mut song) = (norm(&strip_edition_of_upload(&cut_tail_noise(&strip_noise(title)))), song_n.to_string());
     // uploaders add or drop spaces freely in these scripts
     if unspaced(&song) { (t, song) = (t.replace(' ', ""), song.replace(' ', "")); }
     if !t.contains(&song) { return false; }
@@ -1042,9 +1147,23 @@ fn nearly_named(hay: &str, name: &str) -> bool {
 /// Does its title or its link name a version that the wanted track does not ("radio edit" is the normal one)?
 fn other_version(c: &Cand, full: &str) -> bool {
     /// accounts named after what they do to songs
-    const MAKERS: [&str; 7] = ["chipmunk", "chipmunks", "karaoke", "nightcore", "8d", "instrumental", "instrumentals"];
+    const MAKERS: [&str; 8] = ["chipmunk", "chipmunks", "karaoke", "nightcore", "8d", "instrumental", "instrumentals", "tribute"];
     let by = norm(&c.author);
     MAKERS.iter().any(|w| has_word(&by, w) && !has_phrase(full, w)) || other_title(c, full)
+}
+
+/// Does the wanted song name a version that this upload does not ("Someone Like You (Live)")? A plain "edit" is the song
+/// itself, somebody's own cover is known by their name, and "slowed" is mostly "slowed + reverb".
+fn lacks_version(c: &Cand, song_n: &str, by_artist: bool) -> bool {
+    let song = plain_letters(song_n);
+    let link = if c.url.starts_with("https://soundcloud.com/") { norm(c.url.rsplit('/').next().unwrap_or("")) } else { String::new() };
+    let said = plain_letters(&format!("{} | {} | {link}", norm(&c.title), norm(&c.author)));
+    BAD.iter().any(|w| has_phrase(&song, w) && !has_phrase(&said, w) && match *w {
+        "edit" => false,
+        "cover" | "คัฟเวอร์" | "tribute" => !by_artist,
+        "reverb" => !has_word(&said, "slowed"),
+        _ => true,
+    })
 }
 
 fn other_title(c: &Cand, full: &str) -> bool { names_any(c, full, &BAD) || norm(&c.title).contains("ฝึกร้อง") && !full.contains("ฝึกร้อง") }
@@ -1132,7 +1251,7 @@ fn rate(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64, by_ear: boo
     let song_n = norm(song);
     let art_n = norm(artist);
     if song_n.is_empty() { return None; }
-    let mut s = if has_phrase(&ct, &song_n) {
+    let mut s = if names_song(&ct, &song_n, &art_n) {
         40
     } else {
         // small differences ("Pt. 2" / "Part 2"): most of a longer name must still be there
@@ -1159,7 +1278,7 @@ fn rate(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64, by_ear: boo
         if !same_length || !(art_n.is_empty() || nameless_match(&c.title, &song_n, &art_n)) || renamed(c, &song_n) { return None; }
     }
     // another version of the song is the wrong audio, however well the rest agrees
-    if !c.doubtful && other_version(c, full) { return None; }
+    if !c.doubtful && other_version(c, full) || !by_ear && lacks_version(c, &song_n, artist_ok) { return None; }
     if artist_ok { s += 25; }
     // uploaded by the artist's own account
     if !art_n.is_empty() && ca == art_n { s += 10; }
@@ -1182,10 +1301,11 @@ pub(super) fn best<'a>(cands: &'a [Cand], pairs: &[(String, String)], full: &str
         .max_by_key(|(s, c)| (*s, !c.low))
 }
 
-/// 'Song (From "Film")' -> "film", normalised
-fn film_of(title: &str) -> Option<String> {
+/// 'Song (From "Film")' -> "film", normalised. In the title of a video "Hozier - From Eden" is a song.
+fn film_of(title: &str, video: bool) -> Option<String> {
     let low = title.to_lowercase();
     let (i, open) = ["(from ", "[from ", " - from "].iter().find_map(|o| Some((low.find(o)?, o)))?;
+    if video && open.starts_with(' ') && !low[..i].contains(" - ") && !from_quoted(&low[i + 3..]) { return None; }
     let rest = &low[i + open.len()..];
     const QUOTES: [char; 4] = ['"', '\u{201c}', '\u{201d}', '\u{201e}'];
     let film = norm(match rest.strip_prefix(QUOTES) { Some(r) => r.split(QUOTES).next()?, None => rest.split([')', ']']).next()? });
@@ -1684,13 +1804,13 @@ mod tests {
     #[test]
     fn the_film_or_a_long_name_stands_in_for_the_artist() {
         let c = |title: &str, author: &str, ms| Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: title.into(), doubtful: false, speed: 1.0, bytes: 0, low: 0 };
-        assert_eq!(film_of("Danza Kuduro (From \"Fast & Furious 5\")").as_deref(), Some("fast and furious 5"));
-        assert_eq!(film_of("Song - From \"Some Film\" / Soundtrack Version").as_deref(), Some("some film"));
-        assert_eq!(film_of("Song (from the film Barbie)").as_deref(), Some("the film barbie"));
-        for t in ["Song (From Up)", "Away From Home", "Song"] { assert_eq!(film_of(t), None, "{t}"); }
+        assert_eq!(film_of("Danza Kuduro (From \"Fast & Furious 5\")", false).as_deref(), Some("fast and furious 5"));
+        assert_eq!(film_of("Song - From \"Some Film\" / Soundtrack Version", false).as_deref(), Some("some film"));
+        assert_eq!(film_of("Song (from the film Barbie)", false).as_deref(), Some("the film barbie"));
+        for t in ["Song (From Up)", "Away From Home", "Song"] { assert_eq!(film_of(t, false), None, "{t}"); }
         let get = |cands: &[Cand], song: &str, artist: &str| {
             let t = strip_edition(song);
-            stand_in(cands, &[(artist.to_string(), t)], film_of(song).as_deref(), &norm(&format!("{song} {artist}")), 198_000).map(|c| c.author.clone())
+            stand_in(cands, &[(artist.to_string(), t)], film_of(song, false).as_deref(), &norm(&format!("{song} {artist}")), 198_000).map(|c| c.author.clone())
         };
         let song = "Danza Kuduro (From \"Fast & Furious 5\")";
         let all = [c("Danza Kuduro", "Somebody", 198_000), c("Danza Kuduro (Remix)", "Fast and Furious 5", 198_000), c("Don Omar - Danza Kuduro", "Fast and Furious 5 Soundtrack", 240_000), c("Don Omar Feat Lucenzo - Danza Kuduro", "Fast and Furious 5 Soundtrack", 197_000)];
@@ -1755,6 +1875,81 @@ mod tests {
         assert!(parse_pairs("spotify", "Danza Kuduro - Version MTO", "Lucenzo, Don Omar").contains(&own("Lucenzo", "Danza Kuduro")));
         assert_eq!(parse_pairs("spotify", "Old Town - Remix", "A").len(), 1, "a remix is not the song");
         assert_eq!(parse_pairs("spotify", "ติดฝน (Live)", "A").len(), 1);
+    }
+
+    fn upload(title: &str, author: &str, ms: u64) -> Cand { Cand { title: title.into(), author: author.into(), duration_ms: ms, preview_only: false, url: "u".into(), doubtful: false, speed: 1.0, bytes: 0, low: 0 } }
+    /// is the upload (title, account, length) taken for the song?
+    fn takes(src: &str, title: &str, artist: &str, ms: u64, c: (&str, &str, u64)) -> bool {
+        best(&[upload(c.0, c.1, c.2)], &parse_pairs(src, title, artist), &norm(&format!("{title} {artist}")), ms, MIN_SC).is_some()
+    }
+
+    #[test]
+    fn what_follows_the_only_dash_of_a_video_is_the_song() {
+        for (title, artist, song) in [("Linkin Park - With You", "Linkin Park", "With You"), ("The Beatles - From Me To You", "The Beatles", "From Me To You"),
+            ("U2 - With Or Without You (Official Music Video)", "U2", "With Or Without You"), ("Hozier - From Eden", "Hozier", "From Eden"),
+            ("Pink Floyd - Time (2011 Remastered)", "Pink Floyd", "Time"), ("The Beatles - Something Remastered 2009", "The Beatles", "Something"),
+            ("Queen - Radio Ga Ga - Remastered 2011", "Queen", "Radio Ga Ga"), ("Taylor Swift - 1989", "Taylor Swift", "1989")] {
+            assert_eq!(parse_pairs("youtube", title, "x")[0], (artist.to_string(), song.to_string()), "{title}");
+        }
+        assert!(takes("youtube", "Linkin Park - With You", "Linkin Park", 203_000, ("With You", "Linkin Park", 203_000)));
+        assert!(!takes("youtube", "Linkin Park - With You", "Linkin Park", 203_000, ("Linkin Park - Numb", "fan", 187_000)));
+        assert_eq!(film_of("Hozier - From Eden", true), None);
+        assert!(!takes("youtube", "U2 - With Or Without You", "U2", 298_000, ("With Or Without You", "L.A.vation-U2 Tribute", 299_000)), "a tribute band");
+        // a film in quotes, and what the services write
+        assert_eq!(strip_edition_of_upload("Naatu Naatu - From \"RRR\""), "Naatu Naatu");
+        assert_eq!(film_of("Naatu Naatu - From \"RRR Film\"", true).as_deref(), Some("rrr film"));
+        for t in ["Song - From \"Film\"", "Song - with Guest", "Song - Remastered 2011", "Song - 2011 Remaster", "Song (2011 Remaster)"] { assert_eq!(strip_edition(t), "Song", "{t}"); }
+        assert_eq!(strip_edition("Song - Live (Remastered)"), "Song - Live");
+        for t in ["Remastered", "2009", "Remaster 2009"] { assert_eq!(strip_edition_of_upload(t), t); }
+    }
+
+    #[test]
+    fn korean_titles_name_the_song_in_quotes_or_in_two_alphabets() {
+        for (title, channel, ms, c) in [("BLACKPINK - 'How You Like That' M/V", "BLACKPINK", 184_000, ("How You Like That", "BLACKPINK", 181_000)),
+            ("PSY - GANGNAM STYLE(강남스타일) M/V", "officialpsy", 252_000, ("PSY - Gangnam Style", "PSY", 219_000)),
+            ("BTS (방탄소년단) 'Dynamite' Official MV", "HYBE LABELS", 223_000, ("BTS - Dynamite", "fan", 199_000)),
+            ("BTS (방탄소년단) '봄날 (Spring Day)' Official MV", "HYBE LABELS", 285_000, ("방탄소년단 - 봄날", "fan", 274_000)),
+            ("NewJeans (뉴진스) 'Ditto' Official MV (side A)", "HYBE LABELS", 187_000, ("Ditto", "NewJeans", 185_000)),
+            ("aespa 에스파 'Supernova' MV", "SMTOWN", 187_000, ("Supernova", "aespa", 178_000)),
+            ("[MV] IU(아이유) _ Palette(팔레트) (Feat. G-DRAGON)", "1theK", 230_000, ("IU - Palette", "fan", 217_000)),
+            ("TWICE \u{201c}FANCY\u{201d} M/V", "JYP Entertainment", 215_000, ("FANCY", "TWICE", 213_000))] {
+            assert!(takes("youtube", title, channel, ms, c), "{title}: {:?}", parse_pairs("youtube", title, channel));
+        }
+        assert_eq!(queries(&parse_pairs("youtube", "BLACKPINK - 'How You Like That' M/V", "x"))[0], "BLACKPINK How You Like That");
+        // these are no song in quotes
+        for t in ["Joan Jett Rock 'n' Roll", "\"Weird Al\" Yankovic Eat It", "Ridin' 'Til the Dreamin' End", "Don't Stop 'Til You Get Enough", "Theme from \"Shaft\"", "Rockin' 'Round"] {
+            assert_eq!(plainly_quoted_song(t), None, "{t}");
+        }
+        assert_eq!(plainly_quoted_song("A 'Don't Stop' MV"), Some(("A", "Don't Stop".to_string())));
+    }
+
+    #[test]
+    fn a_version_asked_for_is_not_the_plain_song() {
+        for (title, artist, plain) in [("Just The Way You Are (Acoustic)", "Bruno Mars", "Just The Way You Are"), ("All I Want for Christmas Is You (Karaoke)", "Mariah Carey", "All I Want for Christmas Is You"),
+            ("Someone Like You (Live)", "Adele", "Someone Like You"), ("Perfect (Acoustic)", "Ed Sheeran", "Perfect"), ("Someone Like You - Live at the Royal Albert Hall", "Adele", "Someone Like You")] {
+            assert!(!takes("spotify", title, artist, 220_000, (plain, artist, 221_000)), "{title}");
+        }
+        for (title, artist, same) in [("Just The Way You Are (Acoustic)", "Bruno Mars", "Just The Way You Are [Acoustic Version]"), ("Live Forever (Remastered)", "Oasis", "Oasis - Live Forever"),
+            ("Get Lucky - Radio Edit", "Daft Punk", "Daft Punk - Get Lucky"), ("Song Of The Year - Edit", "A", "Song Of The Year"), ("Song Of The Year (slowed + reverb)", "A", "Song Of The Year (slowed)"),
+            ("Song Of The Year (cover)", "A", "Song Of The Year")] {
+            assert!(takes("spotify", title, artist, 220_000, (same, artist, 221_000)), "{title}");
+        }
+        // it may still be heard: the sound knows the version
+        let (title, artist) = ("Just The Way You Are (Acoustic)", "Bruno Mars");
+        assert_eq!(ranked(&[upload("Just The Way You Are", artist, 221_000)], &parse_pairs("spotify", title, artist), &norm(&format!("{title} {artist}")), 220_000, 9).len(), 1);
+    }
+
+    #[test]
+    fn a_short_name_is_not_a_part_of_another_one() {
+        for (song, artist, ms, c) in [("เธอ", "COCKTAIL", 240_000, ("รักเธอ", "someone", 241_000)), ("เธอ", "COCKTAIL", 240_000, ("ค็อกเทล - รักเธอ", "COCKTAIL", 241_000)),
+            ("夜", "YOASOBI", 240_000, ("夜に駆ける", "YOASOBI", 261_000)), ("คิดถึง", "A", 240_000, ("คิดถึงเธอ", "A", 241_000))] {
+            assert!(!takes("spotify", song, artist, ms, c), "{} for {song}", c.0);
+        }
+        for (song, artist, title) in [("เธอ", "COCKTAIL", "เธอ - ค็อกเทล"), ("เธอ", "COCKTAIL", "เพลงเธอ COCKTAIL"), ("เธอ", "ค็อกเทล", "ค็อกเทลเธอ"),
+            ("夜", "YOASOBI", "YOASOBI「夜」"), ("รักเธอ", "A", "A - รัก เธอ"), ("แสงสุดท้าย", "Bodyslam", "เพลงแสงสุดท้ายบอดี้สแลม")] {
+            assert!(takes("spotify", song, artist, 240_000, (title, "u", 241_000)), "{title}");
+        }
+        assert!(names_song("cocktailเธอ official mv", "เธอ", "cocktail") && names_song("yoasobiアイドル", "アイドル", "yoasobi"), "beside other letters");
     }
 
     #[test]

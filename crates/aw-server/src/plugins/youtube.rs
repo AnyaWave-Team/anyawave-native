@@ -65,7 +65,7 @@ fn video_id(url: &str) -> Option<String> {
     if host == "youtu.be" { return segs.first().cloned(); }
     if let Some(v) = query_param(url, "v") { return Some(v); }
     match segs.as_slice() {
-        [kind, id, ..] if matches!(kind.as_str(), "shorts" | "embed" | "live" | "v") => Some(id.clone()),
+        [kind, id, ..] if matches!(kind.as_str(), "shorts" | "embed" | "live" | "v") && id != "videoseries" => Some(id.clone()),
         _ => None,
     }
 }
@@ -441,6 +441,7 @@ mod tests {
         assert_eq!(video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5").as_deref(), Some("dQw4w9WgXcQ"));
         assert_eq!(video_id("https://www.youtube.com/shorts/abcDEF12345").as_deref(), Some("abcDEF12345"));
         assert_eq!(video_id("https://www.youtube.com/playlist?list=PLabc12345"), None);
+        assert_eq!(video_id("https://www.youtube.com/embed/videoseries?list=PLabc12345"), None, "a playlist in a page");
     }
 
     #[test]

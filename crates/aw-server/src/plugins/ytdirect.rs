@@ -323,6 +323,15 @@ fn direct(c: &Config, id: &str, late: &mut dyn FnMut() -> Duration) -> Option<St
     }
 }
 
+/// The address that YouTube gave for this play cannot be opened: it is not used again. false: there was none.
+pub fn forget(u: &str) -> bool {
+    let Some((id, _)) = u.strip_prefix(PREFIX).and_then(|r| r.split_once(':')) else { return false };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let before = last.len();
+    last.retain(|(i, _, _)| i != id);
+    last.len() < before
+}
+
 /// Would `play` ask YouTube now? false: the feature is off or resting.
 pub fn ready() -> bool {
     config().is_some() && QUOTA.lock().unwrap_or_else(|e| e.into_inner()).open(Instant::now())
@@ -347,6 +356,19 @@ pub fn resolve_play(u: &str) -> Option<Result<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_that_does_not_open_is_not_used_again() {
+        let (id, other) = ("deadAddress", "goodAddress");
+        for i in [id, other] { LAST.lock().unwrap().push((i.into(), format!("https://rr1.googlevideo.com/{i}"), Instant::now())); }
+        let u = format!("{PREFIX}{id}:{}x", resolve::PREFIX);
+        resolve::forget(&u);
+        let kept = |i: &str| LAST.lock().unwrap().iter().any(|(k, _, _)| k == i);
+        assert!(!kept(id) && kept(other));
+        // next time it was the match that failed
+        assert!(!forget(&u));
+        assert!(forget(&format!("{PREFIX}{other}:x")));
+    }
 
     #[test]
     fn three_plays_then_two_hours_of_rest() {

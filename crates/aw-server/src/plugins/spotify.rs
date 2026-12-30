@@ -32,17 +32,40 @@ fn ok_ref(t: &str, i: &str) -> Option<(String, String)> {
     }
 }
 
-/// (type, id) from an open.spotify.com link or a spotify:type:id URI
+/// what the app shares: it redirects to the real page
+fn is_short(id: &str) -> bool { sc::host_of(id).is_some_and(|h| h == "spotify.link" || h == "spotify.app.link") }
+
+fn resolve_short(a: &ureq::Agent, url: &str) -> Result<String, String> {
+    let u = if url.starts_with("http://") || url.starts_with("https://") { url.to_string() } else { format!("https://{url}") };
+    let r = a.get(&u).call().map_err(|e| match e {
+        ureq::Error::Status(c, _) => format!("spotify: the share link answered HTTP {c}"),
+        ureq::Error::Transport(t) => format!("spotify: the share link could not be opened ({})", t.kind()),
+    })?;
+    let to = r.get_url().to_string();
+    if parse_ref(&to).is_some() { return Ok(to); }
+    sc::body_text(r).ok().and_then(|page| link_in(&page)).ok_or_else(|| "spotify: the share link does not lead to a track, album, playlist or artist".to_string())
+}
+
+/// Not everybody is redirected: some get a page with the real link in it.
+fn link_in(page: &str) -> Option<String> {
+    page.match_indices("https://open.spotify.com/").find_map(|(i, _)| {
+        let u = page[i..].split(['"', '\'', '<', '>', '?', '&', '\\', ' ']).next()?;
+        parse_ref(u).map(|_| u.to_string())
+    })
+}
+
+/// (type, id) from an open.spotify.com link or a spotify:type:id URI. Old playlists have their owner in front:
+/// ".../user/<name>/playlist/<id>", "spotify:user:<name>:playlist:<id>"
 fn parse_ref(id: &str) -> Option<(String, String)> {
     if let Some(rest) = id.strip_prefix("spotify:") {
-        let mut it = rest.split(':');
-        let t = it.next()?;
-        let i = it.next()?;
-        return ok_ref(t, i);
+        let parts: Vec<&str> = rest.split(':').collect();
+        let parts = if parts[0] == "user" && parts.len() > 3 { &parts[2..] } else { &parts[..] };
+        return ok_ref(parts[0], parts.get(1)?);
     }
     if sc::host_of(id)? != "open.spotify.com" { return None; }
     let segs = path_segments(id);
     let segs: Vec<&String> = segs.iter().filter(|s| !s.starts_with("intl-") && s.as_str() != "embed").collect();
+    let segs = if segs.len() > 3 && segs[0] == "user" { &segs[2..] } else { &segs[..] };
     ok_ref(segs.first()?.as_str(), segs.get(1)?.as_str())
 }
 
@@ -175,14 +198,15 @@ impl Plugin for Spotify {
     fn describes(&self) -> &'static str { "metadata only (track / album / playlist / artist links, spsearch: through Deezer, or Spotify itself with API keys), audio from SoundCloud" }
     fn source_name(&self) -> &'static str { "spotify" }
     fn handles(&self, id: &str) -> bool {
-        id.starts_with("spsearch:") || id.starts_with("spotify:") || sc::host_of(id).map(|h| h == "open.spotify.com").unwrap_or(false)
+        id.starts_with("spsearch:") || id.starts_with("spotify:") || is_short(id) || sc::host_of(id).map(|h| h == "open.spotify.com").unwrap_or(false)
     }
     fn load(&self, id: &str) -> Result<Loaded, String> {
         if let Some(q) = id.strip_prefix("spsearch:") {
             if !has_keys() && search_fallback() { return super::deezer::search(&sc::agent(), q.trim()); }
             return search(&sc::new_agent(20), q.trim());
         }
-        let (kind, sid) = parse_ref(id).ok_or("spotify: unsupported link (tracks, albums, playlists and artists only)")?;
+        let long = if is_short(id) { resolve_short(&sc::agent(), id)? } else { id.to_string() };
+        let (kind, sid) = parse_ref(&long).ok_or("spotify: unsupported link (tracks, albums, playlists and artists only)")?;
         let a = sc::new_agent(20);   // it also posts
         let html = get(&a, &format!("https://open.spotify.com/embed/{kind}/{sid}"), &[("Accept-Language", "en-US,en;q=0.9")])?;
         let data = next_data(&html).ok_or("spotify: embed page not readable (layout changed or blocked)")?;
@@ -218,6 +242,14 @@ mod tests {
         assert_eq!(parse_ref("https://open.spotify.com/intl-th/track/4uLU6hMCjMI75M1A2tKUQC?si=x"), want);
         assert_eq!(parse_ref("spotify:track:4uLU6hMCjMI75M1A2tKUQC"), want);
         assert_eq!(parse_ref("https://open.spotify.com/show/abc"), None);
+        let list = Some(("playlist".to_string(), "37i9dQZF1DXcBWIGoYBM5M".to_string()));
+        assert_eq!(parse_ref("https://open.spotify.com/user/spotify/playlist/37i9dQZF1DXcBWIGoYBM5M?si=x"), list);
+        assert_eq!(parse_ref("spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"), list);
+        for u in ["https://open.spotify.com/user/spotify", "spotify:user:spotify", "spotify:", "https://spotify.link/AbCdEf"] { assert_eq!(parse_ref(u), None, "{u}"); }
+        let page = "<a href=\"https://open.spotify.com/\">x</a> <meta content='https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=x&amp;y'>";
+        assert_eq!(link_in(page).as_deref(), Some("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"));
+        assert_eq!(link_in("<p>https://open.spotify.com/show/abc</p>"), None);
+        assert!(Spotify.handles("https://spotify.link/AbCdEf") && !Spotify.handles("https://spotify.link.evil.example/AbCdEf"));
         assert_eq!(parse_ref("https://example.com/track/abc"), None);
     }
 

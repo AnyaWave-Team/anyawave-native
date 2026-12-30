@@ -15,16 +15,23 @@ const ARTIST_SONGS: usize = 25;
 
 fn is_apple(id: &str) -> bool {
     match sc::host_of(id) {
-        Some(h) => h == "music.apple.com" || h == "itunes.apple.com" || h == "embed.music.apple.com",
+        Some(h) => h == "music.apple.com" || h == "itunes.apple.com" || h == "embed.music.apple.com" || h == "geo.music.apple.com",
         None => false,
     }
 }
 
 fn numeric(s: &str) -> bool { !s.is_empty() && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit()) }
 
-/// a URL path part we are willing to put into a request (letters, digits, - . _ ~ and %XX escapes)
+/// Apple's own limit; without it an album ends after 50 songs
+const ALBUM_SONGS: usize = 200;
+
+/// the number at the end of a link; iTunes links write "id617154241"
+fn id_of(last: &str) -> &str { last.strip_prefix("id").filter(|n| numeric(n)).unwrap_or(last) }
+
+/// a URL path part we are willing to put into a request (letters, digits, - . _ ~ and %XX escapes). A Thai letter takes
+/// nine characters there, and names have up to 255.
 fn safe_segment(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '%'))
+    !s.is_empty() && s.len() <= 2400 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '%'))
 }
 
 /// two-letter storefront code, lowercase; anything else becomes "us"
@@ -53,7 +60,7 @@ fn tracks_from(v: &Value) -> Vec<Value> {
 
 fn lookup(a: &ureq::Agent, ids: &str, cc: &str, songs: bool) -> Result<Value, String> {
     if !ids.split(',').all(numeric) { return Err("apple music: bad id".into()); }
-    let extra = if songs { "&entity=song" } else { "" };
+    let extra = if songs { format!("&entity=song&limit={ALBUM_SONGS}") } else { String::new() };
     get_json(a, &format!("https://itunes.apple.com/lookup?id={ids}&country={cc}{extra}"))
 }
 
@@ -210,7 +217,7 @@ impl Plugin for AppleMusic {
         let pos = segs.iter().position(|s| matches!(s.as_str(), "album" | "song" | "playlist" | "music-video" | "artist"))
             .ok_or("apple music: unsupported link (songs, albums, playlists and artists only)")?;
         let cc = if pos >= 1 && segs[0].len() == 2 && segs[0].chars().all(|c| c.is_ascii_alphabetic()) { segs[0].to_ascii_lowercase() } else { "us".to_string() };
-        let last = segs.last().cloned().unwrap_or_default();
+        let last = segs.last().map(|s| id_of(s).to_string()).unwrap_or_default();
         match segs[pos].as_str() {
             "song" => track_by_id(&a, &last, &cc),
             "album" => match query_param(id, "i") {
@@ -232,9 +239,16 @@ mod tests {
     fn only_plain_path_parts_are_allowed() {
         assert!(safe_segment("pl.u-8aAVXv3tVxpX"));
         assert!(safe_segment("my%20playlist"));
+        assert!(safe_segment(&"%E0%B8%81".repeat(255)), "a long Thai name");
         assert!(!safe_segment("a@evil.example"));
         assert!(!safe_segment("a b"));
         assert!(!safe_segment(""));
+    }
+
+    #[test]
+    fn links_of_itunes_and_of_websites() {
+        assert_eq!([id_of("id617154241"), id_of("617154241"), id_of("idol"), id_of("id")], ["617154241", "617154241", "idol", "id"]);
+        for u in ["https://geo.music.apple.com/us/album/_/1440857781", "https://itunes.apple.com/us/album/id617154241"] { assert!(AppleMusic.handles(u), "{u}"); }
     }
 
     #[test]
