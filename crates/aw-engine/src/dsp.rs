@@ -15,14 +15,14 @@ extern "C" {
     fn aw_dsp_timescale(p: *mut c_void, input: *const f32, frames: u32, out: *mut f32, cap: u32) -> u32;
 }
 
-pub struct FilterChain { p: *mut c_void, volume: f64, more: bool }
+pub struct FilterChain { p: *mut c_void, sr: u32, volume: f64, more: bool }
 unsafe impl Send for FilterChain {}
 
 impl FilterChain {
     pub fn new(sr: u32) -> Self {
         let p = unsafe { aw_dsp_new(sr) };
         assert!(!p.is_null(), "dsp allocation failed");
-        Self { p, volume: 1.0, more: false }
+        Self { p, sr, volume: 1.0, more: false }
     }
     /// back to "no filters" (delay lines / biquad memory are kept, so changes do not click)
     pub fn reset_params(&mut self) { (self.volume, self.more) = (1.0, false); unsafe { aw_dsp_reset_params(self.p) } }
@@ -53,6 +53,15 @@ impl FilterChain {
         out.resize(cap * 2, 0.0);
         let n = unsafe { aw_dsp_timescale(self.p, input.as_ptr(), frames as u32, out.as_mut_ptr(), cap as u32) };
         out.truncate(n as usize * 2);
+        true
+    }
+    /// The end of the song: what the pre-stage still holds (up to a tenth of a second). Returns false when it is inactive.
+    pub fn timescale_rest(&mut self, out: &mut Vec<f32>) -> bool {
+        // it lets go of a moment only when enough follows. The silence behind it is cut off again
+        let silence = vec![0f32; self.sr as usize / 4 * 2];
+        if !self.timescale(&silence, out) { return false; }
+        let end = out.iter().rposition(|x| x.abs() > 1e-6).map_or(0, |i| (i / 2 + 1) * 2);
+        out.truncate(end);
         true
     }
 }

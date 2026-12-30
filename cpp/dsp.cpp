@@ -316,7 +316,11 @@ struct TimeScale {
     void process(const float* x, int frames, std::vector<float>& out) {
         in.insert(in.end(), x, x + (size_t)frames * 2);
         if (std::fabs(Ts - 1.0) > 1e-3) wsola();
-        else { w.insert(w.end(), in.begin(), in.end()); in.clear(); base = 0; first = true; }
+        else {
+            // the speed was changed a moment ago: what lies before `cont` was played already
+            const size_t from = first ? 0 : (size_t)clampv((double)(cont - base), 0.0, (double)(in.size() / 2));
+            w.insert(w.end(), in.begin() + from * 2, in.end()); in.clear(); base = 0; first = true;
+        }
         resample(out);
     }
 };
@@ -624,8 +628,9 @@ struct Dsp {
             if (lpOn) { lpY[0] += (l - lpY[0]) / p.lpSmooth; lpY[1] += (r - lpY[1]) / p.lpSmooth; l = lpY[0]; r = lpY[1]; }
             if (p.dOn) {
                 auto d = [&](double x) {
-                    double tn = std::tan(x + p.dTanO); tn = clampv(tn, -8.0, 8.0);
-                    return p.dOff + p.dScale * (p.dSinS * std::sin(x + p.dSinO) + p.dCosS * std::cos(x + p.dCosO) + p.dTanS * tn) * 0.3333;
+                    // as lavadsp does it, which Lavalink uses
+                    const double s = p.dSinO + std::sin(x * p.dSinS), c = p.dCosO + std::cos(x * p.dCosS), t = p.dTanO + std::tan(x * p.dTanS);
+                    return clampv(p.dOff + p.dScale * s * c * t, -1.0, 1.0);
                 };
                 l = d(l); r = d(r);
             }

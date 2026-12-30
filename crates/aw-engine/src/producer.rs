@@ -22,16 +22,16 @@
 //! * Hand-offs are reported through `Control::on_handoff`, and `Control::track_seq` counts them.
 use crate::say;
 use crate::cpushare;
+use crate::downmix;
 use crate::framemode;
 use crate::lightenc::{self, LightEnc};
-use crate::resample::Care;
+use crate::resample::{AnyRate, Care};
 use crate::songs;
 use crate::sources::Part;
 use crate::vlog;
 use crate::crossfade::{self, apply_fade_in, leading_silence_frames, mix_block, plan, rms_db, Level, PlanIn, Silence};
 use audiopus_sys as opus;
 use rtrb::{Consumer, Producer, RingBuffer};
-use rubato::{FftFixedIn, Resampler};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release, SeqCst}};
@@ -422,42 +422,16 @@ impl Drop for OpusDec { fn drop(&mut self) { if !self.0.is_null() { unsafe { opu
 enum Resamp { Usual(crate::resample::To48), Other(Box<AnyRate>) }
 impl Resamp {
     fn new(rate: u32) -> Result<Self, String> {
-        Ok(if rate == 44_100 { Resamp::Usual(crate::resample::To48::with(if cfg().own { Care::Light } else if cpushare::max() { Care::Max } else { Care::Usual })) } else { Resamp::Other(Box::new(AnyRate::new(rate)?)) })
+        Ok(if rate == 44_100 { Resamp::Usual(crate::resample::To48::with(if cfg().own { Care::Light } else if cpushare::max() { Care::Max } else { Care::Usual })) } else { Resamp::Other(Box::new(AnyRate::new(rate, 48_000)?)) })
     }
     fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process(left, right), Resamp::Other(r) => r.process(left, right) } }
     fn process_mono(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> { match self { Resamp::Usual(r) => r.process_mono(left, right), Resamp::Other(r) => r.process(left, right) } }
+    fn rest(&mut self) -> Vec<f32> { match self { Resamp::Usual(r) => r.rest(), Resamp::Other(r) => r.rest() } }
     fn reset(&mut self) { match self { Resamp::Usual(r) => r.reset(), Resamp::Other(r) => r.reset() } }
 }
 /// The rate to play audio of `rate` at so that it is `speed` times as fast. In steps of 60 Hz (one cent at most): the
 /// conversion to 48 kHz works in pieces, and those are short when both rates have a large common divisor.
 fn played_rate(rate: u32, speed: f64) -> u32 { if speed == 1.0 { rate } else { (rate as f64 * speed / 60.0).round().max(1.0) as u32 * 60 } }
-struct AnyRate { r: FftFixedIn<f32>, planar: [Vec<f32>; 2], out: Vec<Vec<f32>> }
-impl AnyRate {
-    fn new(rate: u32) -> Result<Self, String> {
-        let r = FftFixedIn::<f32>::new(rate as usize, 48000, 1024, 2, 2).map_err(|e| e.to_string())?;
-        let out = r.output_buffer_allocate(true);
-        Ok(Self { r, planar: [Vec::new(), Vec::new()], out })
-    }
-    fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> {
-        self.planar[0].extend_from_slice(left);
-        self.planar[1].extend_from_slice(right);
-        let mut out = Vec::new();
-        let mut used = 0;
-        loop {
-            let need = self.r.input_frames_next();
-            if self.planar[0].len() - used < need { break; }
-            let chunk = [&self.planar[0][used..used + need], &self.planar[1][used..used + need]];
-            if let Ok((_, n)) = self.r.process_into_buffer(&chunk, &mut self.out, None) {
-                out.reserve_exact(n * 2);
-                out.extend(self.out[0][..n].iter().zip(&self.out[1][..n]).flat_map(|(l, r)| [*l, *r]));
-            }
-            used += need;
-        }
-        for p in &mut self.planar { p.drain(..used); }
-        out
-    }
-    fn reset(&mut self) { self.planar[0].clear(); self.planar[1].clear(); self.r.reset(); }
-}
 
 // ---------------------------------------------------------------- pipeline core
 struct Pipe {
@@ -473,6 +447,7 @@ struct Pipe {
     stats: Stats,
     cx: i32,        // current Opus complexity (adaptive)
     tsbuf: Vec<f32>,   // scratch for the time-scale pre-stage
+    owed: bool,        // the time-scale pre-stage still holds the last sound of the song
     tempo: f64,        // media seconds per output second (speed*rate)
     pos_frac: f64,
     healthy: u32,   // consecutive frames with a full buffer
@@ -524,7 +499,8 @@ impl Pipe {
         let p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, mixed: self.mixed, samples: samples as u16, track: self.ctl.track_seq.load(Relaxed), pos_ms: self.ctl.position_ms.load(Relaxed), data };
         self.stats.frames += 1;
         if passthrough { self.stats.passthrough_frames += 1; }
-        self.pos_frac += (samples as f64 / 48.0) * self.tempo;
+        // what is forwarded as it came has the speed of the song, whatever a filter did before
+        self.pos_frac += (samples as f64 / 48.0) * if passthrough { 1.0 } else { self.tempo };
         let whole = self.pos_frac as u64;
         self.pos_frac -= whole as f64;
         self.ctl.position_ms.fetch_add(whole, Relaxed);
@@ -584,7 +560,14 @@ impl Pipe {
             Ok(mut c) => { let u = c.timescale(stereo48, &mut tmp); self.tempo = c.tempo(); u }
             Err(_) => false,
         };
-        let mut rest: &[f32] = if used { &tmp } else { stereo48 };
+        self.owed = used;
+        let ok = self.encode(if used { &tmp } else { stereo48 });
+        self.tsbuf = tmp;
+        ok
+    }
+
+    /// what comes out of the pre-stage. false => stop requested
+    fn encode(&mut self, mut rest: &[f32]) -> bool {
         let n = self.fs * 2;
         let mut ok = true;
         // what was left over the last time comes first
@@ -603,7 +586,6 @@ impl Pipe {
             ok = self.frame(Some(pcm));
         }
         if ok { self.acc.extend_from_slice(rest); }
-        self.tsbuf = tmp;
         ok
     }
 
@@ -639,12 +621,24 @@ impl Pipe {
         last.is_empty() || self.write(Some(&last))
     }
 
+    /// the last sound of what is played
     fn flush_tail(&mut self) {
+        if std::mem::take(&mut self.owed) {
+            let mut tmp = std::mem::take(&mut self.tsbuf);
+            let some = self.chain.lock().is_ok_and(|mut c| c.timescale_rest(&mut tmp));
+            let ok = !some || self.encode(&tmp);
+            self.tsbuf = tmp;
+            if !ok { return; }
+        }
+        self.fill_packet();
+    }
+
+    /// Less than one packet is left: it is filled up with silence, and the one that is held back goes out.
+    fn fill_packet(&mut self) {
         if !self.acc.is_empty() {
-            let n = self.fs * 2;
-            self.acc.resize(n, 0.0);
-            let tail = std::mem::take(&mut self.acc);
-            if !self.feed(&tail) { return; }
+            let mut tail = std::mem::take(&mut self.acc);
+            tail.resize(self.fs * 2, 0.0);
+            if !self.encode(&tail) { return; }
         }
         self.let_go();
     }
@@ -862,15 +856,6 @@ fn probe_failure(e: &SymError, head: &Arc<Mutex<Head>>) -> (String, bool) {
 /// takes a volume out again that a song was written with: the room has another one now, or a filter
 fn without(gain: f32, pcm: &mut [f32]) { if gain != 1.0 { for s in pcm { *s /= gain; } } }
 
-fn to_stereo(inter: &[f32], ch: usize, out: &mut Vec<f32>) {
-    match ch {
-        0 => {}
-        1 => for &s in inter { out.push(s); out.push(s); },
-        2 => out.extend_from_slice(inter),
-        n => for f in inter.chunks_exact(n) { out.push(f[0]); out.push(f[1]); },
-    }
-}
-
 // ---------------------------------------------------------------- one track (decoder state)
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -890,7 +875,9 @@ struct Track {
     track_id: u32,
     sym_dec: Option<Box<dyn Decoder>>,
     opus_dec: Option<OpusDec>,
-    resamp: Option<Resamp>,
+    resamp: Option<Resamp>,   // to 48 kHz, when the sound has another rate
+    rate: u32,                // which one it has now
+    over: bool,               // all of it is decoded
     sbuf: Option<SampleBuffer<f32>>,
     pcm_opus: Vec<f32>,
     codec: String,
@@ -983,7 +970,7 @@ impl Track {
         let label = Track::shown(&alone);
         tracing::debug!("track ready: {label}: from the song store, at {start_ms} ms");
         Track {
-            len_ms: r.len_ms().or(len_hint), format: Box::new(r), track_id: 0, sym_dec: None, opus_dec: Some(OpusDec(std::ptr::null_mut())), resamp: None, sbuf: None,
+            len_ms: r.len_ms().or(len_hint), format: Box::new(r), track_id: 0, sym_dec: None, opus_dec: Some(OpusDec(std::ptr::null_mut())), resamp: None, rate: 48_000, over: false, sbuf: None,
             pcm_opus: Vec::new(), codec: "opus".into(), source_rate: 48_000, skip_ms: 0, end_ms: None, speed: 1.0, start_ms, frames: 0, pre: Vec::new(), pre_pos: 0, eof: false,
             rms_in_db: -120.0, warm_frames: 0, force_decode: false, label, decode_errors: 0, inelig_logged: false, mono: false, gain, alone: Some(alone),
         }
@@ -1036,7 +1023,7 @@ impl Track {
         // a part cannot be longer than the file
         let len_ms = match (len_ms, end_ms) { (Some(l), Some(e)) => Some(l.min(e)), (None, Some(e)) => Some(e), (l, None) => l.or(len_hint) };
         let mut t = Track {
-            format, track_id: track.id, sym_dec, opus_dec, resamp: None, sbuf: None,
+            format, track_id: track.id, sym_dec, opus_dec, resamp: None, rate: 48_000, over: false, sbuf: None,
             pcm_opus: Vec::new(),
             codec: if is_opus { "opus".into() } else { format!("{:?}", track.codec_params.codec) },
             source_rate: track.codec_params.sample_rate.unwrap_or(0),
@@ -1080,7 +1067,7 @@ impl Track {
         self.frames = 0;
         self.pre.clear();
         self.pre_pos = 0;
-        self.eof = false;
+        (self.eof, self.over) = (false, false);
         if let Some(r) = self.resamp.as_mut() { r.reset(); }
         if let Some(d) = self.sym_dec.as_mut() { d.reset(); }
         Ok(())
@@ -1108,6 +1095,15 @@ impl Track {
         self.start_ms + (self.frames.saturating_sub(pending)) * 1000 / 48_000
     }
 
+    /// The file is at its end: what the resampler still holds. Of a short sound at a low rate that is most of it.
+    fn last(&mut self) -> Item {
+        self.over = true;
+        let v = self.resamp.as_mut().map(|r| r.rest()).unwrap_or_default();
+        if v.is_empty() { return Item::Eof; }
+        self.frames += v.len() as u64 / 2;
+        Item::Pcm(v)
+    }
+
     /// next chunk of audio of the track
     fn next(&mut self, mode: Mode) -> Result<Item, String> {
         let Some(end_ms) = self.end_ms else { return self.next_of_file(mode) };
@@ -1130,11 +1126,12 @@ impl Track {
             if end == self.pre.len() { self.pre = Vec::new(); self.pre_pos = 0; }
             return Ok(Item::Pcm(v));
         }
+        if self.over { return Ok(Item::Eof); }
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
-                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => { if self.goes_on_without_original() { continue; } return Ok(Item::Eof) }
-                Err(SymError::ResetRequired) => return Ok(Item::Eof),
+                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => { if self.goes_on_without_original() { continue; } return Ok(self.last()) }
+                Err(SymError::ResetRequired) => return Ok(self.last()),
                 Err(e) => {
                     tracing::debug!("track {}: demux error at {} ms ({} frames): {e}", self.label, self.pos_ms(), self.frames);
                     if self.goes_on_without_original() { continue; }
@@ -1180,9 +1177,23 @@ impl Track {
                         if need == 0 { continue; }
                         let n = decoded.frames();
                         let rate = played_rate(spec.rate, self.speed);
-                        if rate != 48000 && self.resamp.is_none() { self.resamp = Some(Resamp::new(rate)?); }
+                        // files that were put together can go on at another rate
+                        let mut out = Vec::new();
+                        if rate != self.rate {
+                            if let Some(mut r) = self.resamp.take() { out = r.rest(); }
+                            if rate != 48000 { self.resamp = Some(Resamp::new(rate)?); }
+                            self.rate = rate;
+                        }
                         let sb = self.sbuf.as_mut().unwrap();
-                        let out = if let (Some(r), AudioBufferRef::F32(b)) = (self.resamp.as_mut().filter(|_| rate != 48000), &decoded) {
+                        let now = if ch > 2 {
+                            sb.copy_interleaved_ref(decoded);
+                            let mut st = Vec::with_capacity(n * 2);
+                            downmix::to_stereo(sb.samples(), spec.channels, &mut st);
+                            match self.resamp.as_mut() {
+                                Some(r) => { let (l, right): (Vec<f32>, Vec<f32>) = st.as_chunks::<2>().0.iter().map(|f| (f[0], f[1])).unzip(); r.process(&l, &right) }
+                                None => st,
+                            }
+                        } else if let (Some(r), AudioBufferRef::F32(b)) = (self.resamp.as_mut().filter(|_| rate != 48000), &decoded) {
                             // MP3, AAC: straight from the decoder's own buffer
                             let (l, right) = (b.chan(0), b.chan(if ch > 1 { 1 } else { 0 }));
                             if self.mono { r.process_mono(l, right) } else { r.process(l, right) }
@@ -1193,10 +1204,11 @@ impl Track {
                             self.resamp.as_mut().unwrap().process(&sb.samples()[..n], &sb.samples()[right..right + n])
                         } else {
                             sb.copy_interleaved_ref(decoded);
-                            let mut out = Vec::with_capacity(n * 2);
-                            to_stereo(sb.samples(), ch, &mut out);
-                            out
+                            let mut st = Vec::with_capacity(n * 2);
+                            downmix::to_stereo(sb.samples(), spec.channels, &mut st);
+                            st
                         };
+                        if out.is_empty() { out = now; } else { out.extend(now); }
                         if out.is_empty() { continue; }
                         self.frames += (out.len() / 2) as u64;
                         return Ok(Item::Pcm(out));
@@ -1520,7 +1532,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
 
     let mut pipe = Pipe {
         chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fs: framemode::frame_samples(), fbuf: [0.0; FRAME_SAMPLES * 2],
-        tx, ctl: ctl.clone(), throttle, peaks: cpushare::max().then(crossfade::Ceiling::of_songs), stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, mixed: false, primed: false, cx_log: vlog::Throttle::new(),
+        tx, ctl: ctl.clone(), throttle, peaks: cpushare::max().then(crossfade::Ceiling::of_songs), stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), owed: false, tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, mixed: false, primed: false, cx_log: vlog::Throttle::new(),
     };
     pipe.stats.codec = cur.codec.clone();
     pipe.stats.source_rate = cur.source_rate;
@@ -1760,7 +1772,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                         last_mode = None;
                         // less than one packet of the old track is left: fill it up, or the encoder would hold samples
                         // for ever and the packets of the new track could never be forwarded
-                        if t.opus_dec.is_some() && framemode::allow_passthrough() { pipe.flush_tail(); }
+                        if t.opus_dec.is_some() && framemode::allow_passthrough() { pipe.fill_packet(); }
                         cur = t;
                         ran_out = false;
                         pipe.stats.handoffs += 1;
@@ -1833,7 +1845,7 @@ mod skip_tests {
         let (tx, mut rx) = packet_ring();
         let mut pipe = Pipe {
             chain: Arc::new(Mutex::new(crate::dsp::FilterChain::new(48000))), enc: OpusEnc::new().unwrap(), acc: Vec::new(), fs: FRAME_SAMPLES, fbuf: [0.0; FRAME_SAMPLES * 2],
-            tx, ctl: ctl.clone(), throttle: false, peaks: None, stats: Stats::default(), cx: 0, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, mixed: true, primed: false, cx_log: vlog::Throttle::new(),
+            tx, ctl: ctl.clone(), throttle: false, peaks: None, stats: Stats::default(), cx: 0, healthy: 0, tsbuf: Vec::new(), owed: false, tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, mixed: true, primed: false, cx_log: vlog::Throttle::new(),
         };
         let done = Arc::new(AtomicBool::new(false));
         let d = done.clone();

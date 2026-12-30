@@ -296,7 +296,7 @@ fn station(uuid: &str) -> Result<Loaded, String> {
 fn first_stream_in_playlist(text: &str) -> Option<String> {
     for line in text.lines() {
         let l = line.trim();
-        let cand = if l.len() > 5 && l[..4].eq_ignore_ascii_case("file") && l.contains('=') { l.split_once('=').map(|(_, v)| v.trim()) } else { Some(l) };
+        let cand = if l.get(..4).is_some_and(|k| k.eq_ignore_ascii_case("file")) && l.contains('=') { l.split_once('=').map(|(_, v)| v.trim()) } else { Some(l) };
         if let Some(u) = cand.and_then(|c| http_url(Some(c))) { return Some(u); }
     }
     None
@@ -312,9 +312,10 @@ fn finish_address(a: &ureq::Agent, url: &str) -> Result<String, String> {
             ureq::Error::Status(c, _) => format!("radio: the station's playlist answered HTTP {c}"),
             ureq::Error::Transport(t) => format!("radio: the station's playlist could not be opened ({})", t.kind()),
         })?;
-        let mut text = String::new();
-        r.into_reader().take(MAX_PLAYLIST).read_to_string(&mut text).map_err(|_| "radio: the station's playlist is not text".to_string())?;
-        let inner = first_stream_in_playlist(&text).ok_or("radio: the station's playlist has no stream address")?;
+        // the names in it may be in any encoding, only the address is needed
+        let mut text = Vec::new();
+        r.into_reader().take(MAX_PLAYLIST).read_to_end(&mut text).map_err(|e| format!("radio: the station's playlist broke off ({e})"))?;
+        let inner = first_stream_in_playlist(&String::from_utf8_lossy(&text)).ok_or("radio: the station's playlist has no stream address")?;
         let ipath = inner.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
         if ipath.ends_with(".m3u8") { return Err("radio: this station is HLS (a live .m3u8 playlist), which is not supported yet".to_string()); }
         return Ok(format!("{inner}{LIVE_MARK}"));
@@ -361,6 +362,14 @@ impl Plugin for Radio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playlist_may_have_names_in_any_language() {
+        for t in ["เพลงไทย\nhttp://s.example/live\n", "ไฟล์1=x\nFile1=http://s.example/live", "é\nhttp://s.example/live"] {
+            assert_eq!(first_stream_in_playlist(t).as_deref(), Some("http://s.example/live"), "{t}");
+        }
+        assert_eq!(first_stream_in_playlist(&String::from_utf8_lossy(b"#EXTINF:-1,Caf\xe9\nhttp://s.example/live")).as_deref(), Some("http://s.example/live"));
+    }
 
     const UUID: &str = "960e57c5-0601-11e8-ae97-52543be04c81";
 

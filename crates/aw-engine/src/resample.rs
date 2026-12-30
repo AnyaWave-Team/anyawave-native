@@ -6,7 +6,8 @@
 //! The light mode's encoder writes only the loudness of what is above 15.6 kHz: there 16 values do, flat to 16.5 kHz, and
 //! what would fold back below 15.6 kHz is 80 dB down.
 //! The max mode has CPU time for 96 values: flat to 20 kHz, and nothing at all folds back, wherever it lands (120 dB down).
-//! Other rates go through rubato (see producer.rs).
+//! Other rates go through rubato (`AnyRate`).
+use rubato::{FftFixedIn, Resampler};
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
@@ -89,6 +90,13 @@ impl To48 {
         self.right.extend_from_slice(&self.left[from..]);
         self.run(true)
     }
+    /// The end of the song: what was held back. After that it is as new.
+    pub fn rest(&mut self) -> Vec<f32> {
+        let silence = vec![0f32; self.taps() / 2];
+        let out = self.process(&silence, &silence);
+        self.reset();
+        out
+    }
     fn run(&mut self, mono: bool) -> Vec<f32> {
         let n = self.left.len().min(self.right.len());
         // so many come out: one for each place from `phase` on that still has all its values
@@ -107,6 +115,63 @@ impl To48 {
         self.left.drain(..end / UP);
         self.right.drain(..end / UP);
         out
+    }
+}
+
+/// Between any two rates, in blocks. As much comes out as goes in: neither the delay of the conversion before the first
+/// sample, nor a part of the last block missing.
+pub(crate) struct AnyRate { r: FftFixedIn<f32>, planar: [Vec<f32>; 2], out: Vec<Vec<f32>>, from: u64, to: u64, taken: u64, given: u64, delay: usize }
+
+impl AnyRate {
+    pub fn new(from: u32, to: u32) -> Result<Self, String> {
+        let r = FftFixedIn::<f32>::new(from as usize, to as usize, 1024, 2, 2).map_err(|e| e.to_string())?;
+        let (out, delay) = (r.output_buffer_allocate(true), r.output_delay());
+        Ok(Self { r, planar: [Vec::new(), Vec::new()], out, from: from as u64, to: to as u64, taken: 0, given: 0, delay })
+    }
+    /// interleaved stereo
+    pub fn process(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> {
+        self.taken += left.len() as u64;
+        self.run(left, right)
+    }
+    fn run(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> {
+        self.planar[0].extend_from_slice(left);
+        self.planar[1].extend_from_slice(right);
+        let mut out = Vec::new();
+        let mut used = 0;
+        loop {
+            let need = self.r.input_frames_next();
+            if self.planar[0].len() - used < need { break; }
+            let chunk = [&self.planar[0][used..used + need], &self.planar[1][used..used + need]];
+            if let Ok((_, n)) = self.r.process_into_buffer(&chunk, &mut self.out, None) {
+                let early = self.delay.min(n);
+                self.delay -= early;
+                out.reserve_exact((n - early) * 2);
+                out.extend(self.out[0][early..n].iter().zip(&self.out[1][early..n]).flat_map(|(l, r)| [*l, *r]));
+                self.given += (n - early) as u64;
+            }
+            used += need;
+        }
+        for p in &mut self.planar { p.drain(..used); }
+        out
+    }
+    /// The end of the song: what was held back. After that it is as new.
+    pub fn rest(&mut self) -> Vec<f32> {
+        let all = (self.taken * self.to).div_ceil(self.from);
+        let mut out = Vec::new();
+        while self.given < all {
+            let silence = vec![0f32; self.r.input_frames_next().saturating_sub(self.planar[0].len()).max(1)];
+            let before = self.given;
+            out.extend(self.run(&silence, &silence));
+            if self.given == before && self.delay == 0 { break; }
+        }
+        out.truncate(out.len().saturating_sub(self.given.saturating_sub(all) as usize * 2));
+        self.reset();
+        out
+    }
+    pub fn reset(&mut self) {
+        for p in &mut self.planar { p.clear(); }
+        self.r.reset();
+        (self.taken, self.given, self.delay) = (0, 0, self.r.output_delay());
     }
 }
 

@@ -82,6 +82,7 @@ pub struct VoiceSender {
     silence_left: u8,
     stall: u32,   // consecutive ticks with an empty buffer mid-track
     loading: u32, // the same while a source is being opened
+    waits_for: Weak<Control>, // the producer that these two are about
     enc_fail: u64, // consecutive frames dropped because DAVE encryption failed
     // ---- logging only
     label: String,          // e.g. the guild id, set by the connection
@@ -109,7 +110,7 @@ impl VoiceSender {
         let tick_ms = tick_ms.clamp(1, 20);
         Self { sock, transport, rtp, dave, slot, events, stats, closed,
                buf: Vec::with_capacity(1500), kept: Vec::new(), in_pairs: aw_engine::scheduler::ticks_at_once() == 2, enc: Vec::with_capacity(1500), joined: Vec::new(), at_once: (aw_engine::framemode::packet_ms() / 20) as usize, first_tick: 0, tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
-               playing: false, silence_left: 0, stall: 0, loading: 0, enc_fail: 0,
+               playing: false, silence_left: 0, stall: 0, loading: 0, waits_for: Weak::new(), enc_fail: 0,
                label: String::new(), ticks: 0,
                stat_ticks: aw_engine::vlog::stats_interval().map(|d| (d.as_millis() as u64 / tick_ms as u64).max(1)).unwrap_or(0),
                under_ticks: 0, was_paused: false, last_fill: 0, last_pos: 0, long_under: aw_engine::vlog::Throttle::new(), heard: Weak::new() }
@@ -184,6 +185,11 @@ impl Tickable for VoiceSender {
         {
             let mut g = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(a) = g.as_mut() {
+                // another track: it has all of the time for itself
+                if !std::ptr::eq(self.waits_for.as_ptr(), Arc::as_ptr(&a.ctl)) {
+                    self.waits_for = Arc::downgrade(&a.ctl);
+                    (stall, loading) = (0, 0);
+                }
                 let paused = a.ctl.paused.load(Relaxed);
                 paused_now = Some(paused);
                 fill_now = Some(a.cons.slots());
@@ -541,6 +547,20 @@ mod tests {
         assert_eq!(r.stats.deficit.load(Relaxed), 1);
         prod.push(pkt(960)).ok().unwrap();
         assert_eq!(tick(&mut r), 1);
+    }
+
+    #[test]
+    fn every_track_has_the_whole_time_to_load() {
+        // three are skipped while they load, 40 s each: that is more than one may take
+        let mut r = rig(20);
+        for n in 0..3 {
+            let (_prod, cons) = packet_ring();
+            *r.sender.slot.inner.lock().unwrap() = Some(Active { cons, ctl: Control::new() });
+            for t in 0..40 * 50 {
+                assert!(r.sender.tick(Instant::now()));
+                if let Ok(VoiceEvent::TrackEnded { error, .. }) = r.events.try_recv() { panic!("track {n} given up after {} s: {error:?}", t / 50); }
+            }
+        }
     }
 
     #[test]

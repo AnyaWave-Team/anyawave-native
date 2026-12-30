@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use symphonia_core::audio::{AsAudioBufferRef, AudioBuffer, AudioBufferRef, Signal};
+use symphonia_core::audio::{AsAudioBufferRef, AudioBuffer, AudioBufferRef, Signal, SignalSpec};
 use symphonia_core::codecs::{CodecDescriptor, CodecParameters, CodecType};
 use symphonia_core::codecs::{Decoder, DecoderOptions, FinalizeResult};
 use symphonia_core::errors::{decode_error, unsupported_error, Result};
@@ -57,6 +57,8 @@ pub struct MpaDecoder {
     params: CodecParameters,
     state: State,
     buf: AudioBuffer<f32>,
+    /// AnyaWave: the packet before had this other signal specification
+    other: Option<SignalSpec>,
 }
 
 impl MpaDecoder {
@@ -75,11 +77,18 @@ impl MpaDecoder {
             self.buf = AudioBuffer::new(1152, header.spec());
         }
         else {
-            // Ensure the packet contains an audio frame with the same signal specification as the
-            // buffer.
-            //
-            // TODO: Is it worth it to support changing signal specifications?
-            if self.buf.spec() != &header.spec() {
+            // AnyaWave: files that were put together go on with another number of channels or another rate. A single
+            // packet of another kind is a broken one, the second in a row is not.
+            let spec = header.spec();
+            if self.buf.spec() == &spec {
+                self.other = None;
+            }
+            else if self.other.replace(spec) == Some(spec) {
+                self.other = None;
+                self.state = State::new(self.params.codec);
+                self.buf = AudioBuffer::new(1152, spec);
+            }
+            else {
                 return decode_error("mpa: invalid audio buffer signal spec for packet");
             }
         }
@@ -126,7 +135,7 @@ impl Decoder for MpaDecoder {
         // Create decoder state.
         let state = State::new(params.codec);
 
-        Ok(MpaDecoder { params: params.clone(), state, buf: AudioBuffer::unused() })
+        Ok(MpaDecoder { params: params.clone(), state, buf: AudioBuffer::unused(), other: None })
     }
 
     fn supported_codecs() -> &'static [CodecDescriptor] {

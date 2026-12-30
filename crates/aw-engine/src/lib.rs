@@ -1,6 +1,7 @@
 pub mod bench;
 pub mod cpushare;
 pub mod crossfade;
+mod downmix;
 pub mod dsp;
 pub mod framemode;
 pub mod hifi;

@@ -132,19 +132,18 @@ pub fn apply(chain: &mut FilterChain, f: &Value, volume_pct: u32) {
     if let Some(t) = f.get("timescale").filter(|v| v.is_object()) {
         for k in ["speed", "pitch", "rate"] { if let Some(v) = t.get(k).and_then(num) { put(&mut kv, &format!("timescale.{k}"), v); } }
     }
-    if let Some(t) = f.get("tremolo").filter(|v| v.is_object()) {
-        if let Some(v) = t.get("frequency").and_then(num) { put(&mut kv, "tremolo.freq", v); }
-        if let Some(v) = t.get("depth").and_then(num) { put(&mut kv, "tremolo.depth", v); }
-    }
-    if let Some(t) = f.get("vibrato").filter(|v| v.is_object()) {
-        if let Some(v) = t.get("frequency").and_then(num) { put(&mut kv, "vibrato.freq", v); }
-        if let Some(v) = t.get("depth").and_then(num) { put(&mut kv, "vibrato.depth", v); }
+    // what is not said is as in Lavalink
+    for name in ["tremolo", "vibrato"] {
+        if let Some(t) = f.get(name).filter(|v| v.is_object()) {
+            put(&mut kv, &format!("{name}.freq"), t.get("frequency").and_then(num).unwrap_or(2.0));
+            put(&mut kv, &format!("{name}.depth"), t.get("depth").and_then(num).unwrap_or(0.5));
+        }
     }
     if let Some(d) = f.get("distortion").filter(|v| v.is_object()) {
-        put(&mut kv, "distortion.on", 1.0);
-        for k in ["sinOffset", "sinScale", "cosOffset", "cosScale", "tanOffset", "tanScale", "offset", "scale"] {
-            if let Some(v) = d.get(k).and_then(num) { put(&mut kv, &format!("distortion.{}", k.to_lowercase()), v); }
-        }
+        let all = [("sinOffset", 0.0), ("sinScale", 1.0), ("cosOffset", 0.0), ("cosScale", 1.0), ("tanOffset", 0.0), ("tanScale", 1.0), ("offset", 0.0), ("scale", 1.0)]
+            .map(|(k, usual)| (k, usual, d.get(k).and_then(num).unwrap_or(usual)));
+        // also as there: with nothing but the usual values it is off
+        if all.iter().any(|(_, usual, v)| usual != v) { for (k, _, v) in all { put(&mut kv, &format!("distortion.{}", k.to_lowercase()), v); } }
     }
     if let Some(v) = f.get("rotation").and_then(|r| r.get("rotationHz")).and_then(num) { put(&mut kv, "rotation.hz", v); }
     if let Some(m) = f.get("channelMix").filter(|v| v.is_object()) {
@@ -152,7 +151,7 @@ pub fn apply(chain: &mut FilterChain, f: &Value, volume_pct: u32) {
             if let Some(v) = m.get(jk).and_then(num) { put(&mut kv, &format!("mix.{ck}"), v); }
         }
     }
-    if let Some(v) = f.get("lowPass").and_then(|l| l.get("smoothing")).and_then(num) { put(&mut kv, "lowpass.smoothing", v); }
+    if let Some(l) = f.get("lowPass").filter(|v| v.is_object()) { put(&mut kv, "lowpass.smoothing", l.get("smoothing").and_then(num).unwrap_or(20.0)); }
 
     // ---- AnyaWave extensions
     if let Some(v) = ext(f, "preamp").and_then(num) { put(&mut kv, "gain.preamp", v); }
@@ -204,7 +203,7 @@ pub fn schema() -> Value {
         "karaoke": "{level, monoLevel, filterBand(Hz), filterWidth(Hz)} centre-channel vocal reduction (approximation)",
         "timescale": "{speed, pitch, rate} 0.1..8 (WSOLA time-stretch + resampler)",
         "tremolo": "{frequency Hz, depth 0..1}", "vibrato": "{frequency Hz, depth 0..1}",
-        "distortion": "{sinOffset, sinScale, cosOffset, cosScale, tanOffset, tanScale, offset, scale} (approximation)",
+        "distortion": "{sinOffset, sinScale, cosOffset, cosScale, tanOffset, tanScale, offset, scale}",
         "rotation": "{rotationHz} 8D audio", "channelMix": "{leftToLeft, leftToRight, rightToLeft, rightToRight}",
         "lowPass": "{smoothing > 1}"
       },
@@ -233,5 +232,16 @@ mod range_tests {
         put(&mut kv, "timescale.speed", 0.0);
         put(&mut kv, "gain.volume", f64::NAN);
         assert_eq!(kv, vec![("echo.feedback".to_string(), 0.95), ("timescale.speed".to_string(), 0.1)]);
+    }
+
+    #[test]
+    fn what_a_filter_does_not_say_is_as_in_lavalink() {
+        let on = |f: Value| { let mut c = FilterChain::new(48_000); apply(&mut c, &f, 100); !c.is_identity() };
+        for f in [json!({"tremolo": {"depth": 0.5}}), json!({"tremolo": {"frequency": 4}}), json!({"vibrato": {"frequency": 4}}), json!({"vibrato": {"depth": null}}), json!({"lowPass": {}}), json!({"distortion": {"scale": 2}})] {
+            assert!(on(f.clone()), "{f}");
+        }
+        for f in [json!({"tremolo": null}), json!({"tremolo": {"depth": 0}}), json!({"vibrato": {"depth": 0, "frequency": 4}}), json!({"lowPass": {"smoothing": 1}}), json!({"lowPass": null}), json!({"distortion": {}}), json!({"distortion": {"sinScale": 1}})] {
+            assert!(!on(f.clone()), "{f}");
+        }
     }
 }

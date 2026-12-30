@@ -14,8 +14,10 @@
 //!
 //! MQA: sources are checked for the MQA sync word (see `mqa.rs`). Detection only - an MQA file is passed through as
 //! the ordinary 24-bit "core" it contains; there is no MQA unfold/render.
+use crate::downmix;
 use crate::dsp::FilterChain;
 use crate::mqa;
+use crate::resample::AnyRate;
 use crate::sources::{open_found, open_original, open_track, open_url, Opened, Part};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -168,19 +170,53 @@ impl Wave {
     fn f32(&self) -> Cow<'_, [f32]> { match self { Wave::Usual(v) => Cow::Borrowed(v), Wave::Wide(v) => Cow::Owned(v.iter().map(|x| *x as f32).collect()) } }
 }
 
-struct Reader { format: Box<dyn FormatReader>, dec: Box<dyn Decoder>, track_id: u32, usual: Option<SampleBuffer<f32>>, wide: Option<SampleBuffer<f64>>, is_wide: bool }
+struct Reader { format: Box<dyn FormatReader>, dec: Box<dyn Decoder>, track_id: u32, usual: Option<SampleBuffer<f32>>, wide: Option<SampleBuffer<f64>>, is_wide: bool,
+    /// how the sound is at the start: (rate, channels). ffmpeg was told so, all that follows is brought to it
+    first: Option<(u32, usize)>,
+    /// what does that, and the rate it is for
+    other: Option<(u32, AnyRate)> }
 
 impl Reader {
+    /// One block after the other, all of the same rate and number of channels (one or two)
     fn next(&mut self) -> Result<Option<(Wave, u32, usize)>, String> {
+        loop {
+            let Some((wave, rate, ch)) = self.block()? else {
+                let v = self.other.take().map(|(_, mut r)| r.rest()).unwrap_or_default();
+                return Ok(if v.is_empty() { None } else { self.as_first(v) });
+            };
+            let (first_rate, first_ch) = *self.first.get_or_insert((rate, ch));
+            if (rate, ch) == (first_rate, first_ch) && self.other.is_none() { return Ok(Some((wave, rate, ch))); }
+            // files that were put together can go on in another way
+            let mut out = Vec::new();
+            if let Some((_, mut r)) = self.other.take_if(|(r, _)| *r != rate) { out = r.rest(); }
+            let st = stereo(&wave.f32(), ch);
+            if rate == first_rate { out.extend(st); } else {
+                let (l, r): (Vec<f32>, Vec<f32>) = st.as_chunks::<2>().0.iter().map(|f| (f[0], f[1])).unzip();
+                if self.other.is_none() { self.other = Some((rate, AnyRate::new(rate, first_rate)?)); }
+                if let Some((_, c)) = self.other.as_mut() { out.extend(c.process(&l, &r)); }
+            }
+            if !out.is_empty() { return Ok(self.as_first(out)); }
+        }
+    }
+    fn as_first(&self, stereo: Vec<f32>) -> Option<(Wave, u32, usize)> {
+        let (rate, ch) = self.first?;
+        let v = if ch == 1 { stereo.as_chunks::<2>().0.iter().map(|f| (f[0] + f[1]) * 0.5).collect() } else { stereo };
+        Some((if self.is_wide { Wave::Wide(v.into_iter().map(f64::from).collect()) } else { Wave::Usual(v) }, rate, ch))
+    }
+    fn block(&mut self) -> Result<Option<(Wave, u32, usize)>, String> {
         Ok(if self.is_wide { next_block(&mut self.format, &mut self.dec, self.track_id, &mut self.wide)?.map(|(v, r, c)| (Wave::Wide(v), r, c)) }
            else { next_block(&mut self.format, &mut self.dec, self.track_id, &mut self.usual)?.map(|(v, r, c)| (Wave::Usual(v), r, c)) })
     }
 }
 
+/// surround comes as stereo
 pub(crate) fn next_block<S: ConvertibleSample>(format: &mut Box<dyn FormatReader>, dec: &mut Box<dyn Decoder>, track_id: u32, sbuf: &mut Option<SampleBuffer<S>>) -> Result<Option<Block<S>>, String> {
     next_decoded(format, dec, track_id, |decoded| {
-        let (rate, ch) = (decoded.spec().rate, decoded.spec().channels.count());
-        (interleaved(decoded, sbuf).to_vec(), rate, ch)
+        let (rate, channels) = (decoded.spec().rate, decoded.spec().channels);
+        if channels.count() <= 2 { return (interleaved(decoded, sbuf).to_vec(), rate, channels.count()); }
+        let mut st = Vec::new();
+        downmix::to_stereo(interleaved::<f64>(decoded, &mut None), channels, &mut st);
+        (st.into_iter().map(S::from_sample).collect(), rate, 2)
     })
 }
 
@@ -213,27 +249,11 @@ pub(crate) fn next_decoded<R>(format: &mut Box<dyn FormatReader>, dec: &mut Box<
     }
 }
 
-fn to_stereo<S: Copy>(inter: &[S], ch: usize, out: &mut Vec<S>) {
-    match ch {
-        0 => {}
-        1 => for &x in inter { out.push(x); out.push(x); },
-        2 => out.extend_from_slice(inter),
-        n => for f in inter.chunks_exact(n) { out.push(f[0]); out.push(f[1]); },
-    }
-}
-
-/// the first two channels; mono stays mono
-fn two_channels<S: Copy>(samples: &[S], ch: usize) -> Vec<S> {
-    if ch <= 2 { return samples.to_vec(); }
-    let mut v = Vec::with_capacity(samples.len() / ch * 2);
-    to_stereo(samples, ch, &mut v);
-    v
-}
+fn stereo(samples: &[f32], ch: usize) -> Vec<f32> { if ch == 1 { samples.iter().flat_map(|x| [*x; 2]).collect() } else { samples.to_vec() } }
 
 fn process_block(samples: &[f32], ch: usize, filtered: bool, chain: &mut FilterChain, tmp: &mut Vec<f32>) -> Vec<f32> {
-    if !filtered { return two_channels(samples, ch); }
-    let mut st = Vec::with_capacity(samples.len() + 8);
-    to_stereo(samples, ch, &mut st);
+    if !filtered { return samples.to_vec(); }
+    let mut st = stereo(samples, ch);
     tmp.clear();
     if chain.timescale(&st, tmp) { chain.process(tmp); tmp.clone() } else { chain.process(&mut st); st }
 }
@@ -267,7 +287,7 @@ fn begin(Probed { format, track, from_ms, part }: Probed, opts: &Opts) -> Result
         .map_err(|e| format!("decoder: {e}"))?;
 
     // decode one block first: gives the real sample rate / channel count before ffmpeg is configured
-    let mut reader = Reader { format, dec, track_id: track.id, usual: None, wide: None, is_wide: opts.tier == Tier::Studio };
+    let mut reader = Reader { format, dec, track_id: track.id, usual: None, wide: None, is_wide: opts.tier == Tier::Studio, first: None, other: None };
     let (first, rate, ch) = reader.next()?.ok_or("empty audio")?;
     Ok(Started { reader, first, rate, ch, codec: track.codec_params.codec, from_ms, part })
 }
@@ -547,10 +567,16 @@ pub fn stream(url: &str, mut opts: Opts, mut sink: Box<dyn Write + Send>) -> Res
         if dead.load(Relaxed) || seen > max_samples { break; }
         bytes.clear();
         match &samples {
-            Wave::Wide(v) if !filtered => for f in two_channels(v, ch) { bytes.extend_from_slice(&f.to_le_bytes()); },
+            Wave::Wide(v) if !filtered => for f in v { bytes.extend_from_slice(&f.to_le_bytes()); },
             v => for f in process_block(&v.f32(), ch, filtered, &mut chain, &mut tmp) { bytes.extend_from_slice(&f.to_le_bytes()); },
         }
         if stdin.write_all(&bytes).is_err() { ffmpeg_died = true; break; }
+    }
+    // the end of the song that the speed filter still holds
+    if filtered && failure.is_none() && !ffmpeg_died && !dead.load(Relaxed) && chain.timescale_rest(&mut tmp) {
+        chain.process(&mut tmp);
+        let bytes: Vec<u8> = tmp.iter().flat_map(|f| f.to_le_bytes()).collect();
+        ffmpeg_died = stdin.write_all(&bytes).is_err();
     }
     drop(stdin);
     if dead.load(Relaxed) || failure.is_some() { let _ = child.kill(); }
@@ -688,6 +714,29 @@ mod tests {
             let (t, r, bits, got) = parts(&out);
             assert_eq!((t, r, bits), (tag, rate, bytes * 8));
             assert!(got == &data[..], "{rate} Hz, {} bit: samples differ", bytes * 8);
+        }
+    }
+
+    #[test]
+    fn a_song_in_two_parts_of_another_kind_keeps_its_length() {
+        if !capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
+        let part = |rate: &str, ch: &str| Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &format!("sine=440:r={rate}:d=2"), "-ac", ch, "-c:a", "libmp3lame", "-b:a", "64k", "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "-"]).output().unwrap().stdout;
+        for (first, then) in [(("44100", "2"), ("44100", "1")), (("44100", "1"), ("48000", "2")), (("48000", "2"), ("32000", "1"))] {
+            let (a, b) = (part(first.0, first.1), part(then.0, then.1));
+            if a.is_empty() { eprintln!("no MP3 encoder here: not tested"); return; }
+            for tier in [Tier::Lossless, Tier::Studio] {
+                let (i, out) = played([a.clone(), b.clone()].concat(), tier, Fmt::Wav);
+                let (tag, rate, bits, got) = parts(&out);
+                assert_eq!((rate.to_string().as_str(), i.channels.to_string().as_str()), first);
+                let ms = got.len() as u64 * 8 / bits as u64 / i.channels as u64 * 1000 / rate as u64;
+                assert!((3_950..4_150).contains(&ms), "{first:?} then {then:?}: {ms} ms");
+                // the tone goes on in the second part, as high as before
+                if (tag, bits) != (1, 16) { continue; }
+                let v: Vec<i16> = got.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).step_by(i.channels).collect();
+                let sec = &v[rate as usize * 5 / 2..rate as usize * 7 / 2];
+                let waves = sec.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+                assert!((435..=445).contains(&waves), "{first:?} then {then:?}: {waves} Hz");
+            }
         }
     }
 
