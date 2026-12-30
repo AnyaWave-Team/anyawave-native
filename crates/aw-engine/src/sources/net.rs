@@ -25,10 +25,16 @@ pub fn is_public(ip: IpAddr) -> bool {
 }
 
 /// YouTube often refuses the IPv6 addresses of hosting companies (HTTP 403 after some seconds) and answers the IPv4
-/// address of the same server, so IPv4 is tried first there. IPv6 stays as the second choice.
+/// address of the same server, so IPv4 is tried first there. IPv6 stays as the second choice. The addresses of the audio
+/// (googlevideo.com) are only good for the IP address that asked for them, so yt-dlp and this have to go the same way.
 fn wants_v4_first(netloc: &str) -> bool {
     let host = netloc.rsplit_once(':').map_or(netloc, |(h, _)| h).to_ascii_lowercase();
-    host == "youtube.com" || host.ends_with(".youtube.com")
+    ["youtube.com", "googlevideo.com"].iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|h| h.ends_with('.')))
+}
+
+/// Is there a way out over IPv4? Only looks at the routes, nothing is sent.
+pub fn has_ipv4() -> bool {
+    std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9")).is_ok()
 }
 
 pub fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
@@ -47,8 +53,8 @@ mod tests {
     use super::*;
     #[test]
     fn only_youtube_is_asked_over_ipv4_first() {
-        for h in ["music.youtube.com:443", "www.YouTube.com:443", "youtube.com:443"] { assert!(wants_v4_first(h), "{h}"); }
-        for h in ["notyoutube.com:443", "youtube.com.example.org:443", "api-v2.soundcloud.com:443"] { assert!(!wants_v4_first(h), "{h}"); }
+        for h in ["music.youtube.com:443", "www.YouTube.com:443", "youtube.com:443", "rr3---sn-abc.googlevideo.com:443"] { assert!(wants_v4_first(h), "{h}"); }
+        for h in ["notyoutube.com:443", "notgooglevideo.com:443", "youtube.com.example.org:443", "api-v2.soundcloud.com:443"] { assert!(!wants_v4_first(h), "{h}"); }
     }
 
     #[test]

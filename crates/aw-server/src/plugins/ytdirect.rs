@@ -273,6 +273,8 @@ fn audio_url(c: &Config, id: &str, late: &mut dyn FnMut() -> Duration) -> Result
     // the program gets the cookies as a file only, never through its environment
     command.env_remove(COOKIES).env_remove(COOKIES_FILE)
         .args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "-f", FORMAT, "--print", "urls"]);
+    // YouTube lets the IPv6 addresses of hosting companies wait for some seconds, then refuses them (see net.rs)
+    if aw_engine::sources::net::has_ipv4() { command.arg("--force-ipv4"); }
     if let Some(f) = &file { command.arg("--cookies").arg(&f.0); }
     command.arg("--").arg(format!("https://www.youtube.com/watch?v={id}"));
     let (status, out, err) = run(command, DEADLINE, late)?;
