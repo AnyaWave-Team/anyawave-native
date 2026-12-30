@@ -32,7 +32,10 @@ pub struct Queue {
     pub items: VecDeque<Value>,
     pub history: VecDeque<Value>,
     pub repeat: Repeat,
-    pub armed: Option<From_>,
+    /// this player has used the queue: only then does the server go on by itself and send QueueEndEvent
+    pub used: bool,
+    /// the current track could not be opened again to repeat it: the next try is when it has ended
+    pub gone: bool,
     /// v5 undo: (the queue before an edit, fingerprint of the queue that edit left behind)
     pub undo: Vec<(VecDeque<Value>, String)>,
 }
@@ -73,83 +76,115 @@ impl Queue {
     }
 }
 
-/// A track the producer has claimed (it is fading in) after which something else was queued: the producer's next
-/// hand-off is about this one, not about `next_track`.
-pub struct Incoming { pub track: Value, pub from: Option<From_>, pub manual: bool }
+/// A track that is to follow the current one
+#[derive(Clone)]
+pub struct Next {
+    pub track: Value,
+    /// None = the client named it (`track` or `nextTrack`)
+    pub from: Option<From_>,
+    /// it was asked for now (a skip, a new `track`), not for when the current one is over
+    pub manual: bool,
+    pub start_ms: i64,
+    pub end_ms: Option<u64>,
+}
+impl Next {
+    pub fn new(track: Value, from: Option<From_>) -> Self { Next { track, from, manual: false, start_ms: 0, end_ms: None } }
+    fn queued(&self) -> bool { self.from == Some(From_::Items) }
+}
 
-/// Free the "next" place. The track in it goes back to the queue, or becomes `incoming` when it cannot be taken back.
+/// Free the "next" place. The track in it goes back to the queue, or becomes `incoming` when it cannot be taken back: the
+/// producer has claimed it (it is fading in), so its next hand-off is about this one, whatever is queued after it.
 pub fn detach(p: &mut Player) {
-    let (from, manual) = (p.queue.armed.take(), std::mem::take(&mut p.next_manual));
-    let Some(track) = p.next_track.take() else { return };
+    let Some(n) = p.next.take() else { return };
     if p.ctl.as_ref().is_none_or(|c| c.take_back()) {
-        if from == Some(From_::Items) { p.queue.items.push_front(track); }
+        if n.queued() { p.queue.items.push_front(n.track); }
     } else {
-        p.incoming = Some(Incoming { track, from, manual });
+        p.incoming = Some(n);
     }
 }
 
-/// take back the prepared track (before anything that changes what comes next)
-pub fn disarm(p: &mut Player) { if p.queue.armed.is_some() { detach(p); } }
+/// Take back the prepared track (before anything that changes what comes next). A track that was skipped to has left the
+/// queue: it stays on its way.
+pub fn disarm(p: &mut Player) { if p.next.as_ref().is_some_and(|n| n.from.is_some() && !n.manual) { detach(p); } }
 
 /// the producer is gone: what it had not made the current track yet goes back to the queue
 pub fn release(p: &mut Player) {
-    let next = p.next_track.take().map(|t| (t, p.queue.armed.take()));
-    let incoming = p.incoming.take().map(|i| (i.track, i.from));
-    (p.queue.armed, p.next_manual) = (None, false);
-    for (t, from) in next.into_iter().chain(incoming) { if from == Some(From_::Items) { p.queue.items.push_front(t); } }
+    p.then = None;
+    for n in p.next.take().into_iter().chain(p.incoming.take()) { if n.queued() { p.queue.items.push_front(n.track); } }
 }
 
-/// the prepared track while it can still be taken back: it counts as queued
+/// the prepared track of the queue while it can still be taken back: it counts as queued
 pub fn waiting(p: &Player) -> Option<&Value> {
-    p.next_track.as_ref().filter(|_| p.ctl.as_ref().is_none_or(|c| c.has_next()))
+    p.next.as_ref().filter(|n| n.queued() && !n.manual && p.ctl.as_ref().is_none_or(|c| c.has_next())).map(|n| &n.track)
 }
 
-/// the track that is fading in but is not the current one yet
-pub fn leaving(p: &Player) -> Option<&Value> {
-    p.incoming.as_ref().map(|i| &i.track).or_else(|| if waiting(p).is_none() { p.next_track.as_ref() } else { None })
+/// the tracks that have left the queue but are not the current one yet
+pub fn leaving(p: &Player) -> impl Iterator<Item = &Value> {
+    let next = p.next.as_ref().filter(|n| n.manual || p.ctl.as_ref().is_some_and(|c| !c.has_next()));
+    p.incoming.iter().chain(next).map(|n| &n.track)
 }
 
 /// prepare the following track in the producer; does nothing if the client set its own `nextTrack`, or while another
 /// track is still fading in (what follows that one is decided when it has become the current track)
 pub fn arm(p: &mut Player, sess: &Session) {
-    if p.ctl.is_none() || p.next_track.is_some() || p.next_manual || p.incoming.is_some() { return; }
+    if p.ctl.is_none() || p.next.is_some() || p.incoming.is_some() { return; }
     let current = p.track.clone();
     while let Some((t, from)) = p.queue.take_next(current.as_ref()) {
-        xfade::queue_next(p, sess, &json!({"encoded": t["encoded"], "userData": t["userData"]}));
-        if p.next_track.is_some() { p.queue.armed = Some(from); return; }
-        if from == From_::Repeat { return; }   // unplayable: dropped, try the one after it
+        if from == From_::Repeat && p.queue.gone { return; }
+        if xfade::prepare(p, sess, Next::new(t, Some(from))) || from == From_::Repeat { return; }   // unplayable: dropped, try the one after it
+    }
+}
+
+/// prepare what comes after a hand-off: what the client has named for it, or the queue
+pub fn follow(p: &mut Player, sess: &Session) {
+    if p.next.is_none() && p.incoming.is_none() { if let Some(n) = p.then.take() { xfade::prepare(p, sess, n); } }
+    arm(p, sess);
+}
+
+/// A seek ended the fade into `n`, and something else was queued after it meanwhile.
+pub fn dropped(p: &mut Player, sess: &Session, n: Next) {
+    if p.next.as_ref().is_some_and(|m| m.manual) {
+        // skipped, too
+        if n.queued() { if !n.manual { p.queue.items.push_front(n.track) } else if p.queue.repeat == Repeat::Queue { p.queue.items.push_back(n.track) } }
+    } else if n.manual {
+        // it is still what was asked for, the other one comes after it
+        let after = p.next.take();
+        if let Some(c) = &p.ctl { c.take_back(); }
+        match after { Some(a) if a.queued() => p.queue.items.push_front(a.track), Some(a) if a.from.is_none() => p.then = Some(a), _ => {} }
+        xfade::prepare(p, sess, n);
+    } else if n.queued() {
+        p.queue.items.push_front(n.track);
     }
 }
 
 /// Run a queue edit without disturbing the producer unless the following track really changes:
-/// re-sending the same track in the middle of a crossfade would play it twice.
+/// re-sending the same track in the middle of a crossfade would play it twice. A skip that is on its way is not touched.
 pub fn edit<T>(p: &mut Player, sess: &Session, f: impl FnOnce(&mut Player) -> T) -> T {
     let ctl = p.ctl.clone();
     let mut held = None;
-    if p.queue.armed.is_some() && ctl.as_ref().is_some_and(|c| c.hold_next()) {
-        if let (Some(from), Some(t)) = (p.queue.armed.take(), p.next_track.take()) {
-            if from == From_::Items { p.queue.items.push_front(t.clone()); }
-            held = Some((t, from, std::mem::take(&mut p.next_manual), p.track.clone()));
+    if p.next.as_ref().is_some_and(|n| n.from.is_some() && !n.manual) && ctl.as_ref().is_some_and(|c| c.hold_next()) {
+        if let Some(n) = p.next.take() {
+            if n.queued() { p.queue.items.push_front(n.track.clone()); }
+            held = Some((n, p.track.clone()));
         }
     } else {
         disarm(p);   // claimed already: the edit is about what comes after it
     }
     let out = f(p);
-    if let Some((t, from, manual, playing)) = held {
+    if let Some((n, playing)) = held {
         let same_ctl = matches!((&ctl, &p.ctl), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
-        if same_ctl && p.next_track.is_none() {
+        if same_ctl && p.next.is_none() {
             let q = &mut p.queue;
-            let keep = p.track == playing && match from {
-                From_::Items => q.repeat != Repeat::Track && q.items.front() == Some(&t),
-                From_::Repeat => q.repeat == Repeat::Track || (q.repeat == Repeat::Queue && q.items.is_empty()),
-            };
+            let keep = p.track == playing && if n.queued() { q.repeat != Repeat::Track && q.items.front() == Some(&n.track) }
+                else { q.repeat == Repeat::Track || (q.repeat == Repeat::Queue && q.items.is_empty()) };
             if keep {
-                if from == From_::Items { q.items.pop_front(); }
-                (p.next_track, q.armed, p.next_manual) = (Some(t), Some(from), manual);
+                if n.queued() { q.items.pop_front(); }
+                p.next = Some(n);
             } else if let Some(c) = &ctl { c.take_back(); }
         }
         if let Some(c) = &ctl { c.release_next(); }
     }
+    p.queue.used |= !p.queue.items.is_empty() || p.queue.repeat != Repeat::Off;
     arm(p, sess);
     out
 }
@@ -159,14 +194,32 @@ fn play_now(p: &mut Player, sess: &Arc<Session>, t: Value) {
     start_track(p, sess, url, t, 0);
 }
 
-/// the current track ran out without a hand-off (nothing was prepared, or it failed)
-pub fn advance(p: &mut Player, sess: &Arc<Session>, old: Value, failed: bool) {
-    release(p);
+/// The current track ran out without a hand-off (nothing was prepared, it failed, or it was too late for that).
+pub fn after_end(p: &mut Player, sess: &Arc<Session>, old: Value, failed: bool) {
+    // what the client has named plays now, what came from the queue goes back there
+    let mut left: VecDeque<Next> = p.incoming.take().into_iter().chain(p.next.take()).chain(p.then.take()).collect();
+    let named_first = left.front().is_some_and(|n| n.from.is_none());
+    for n in left.iter().rev().filter(|n| n.queued()) { p.queue.items.push_front(n.track.clone()); }
+    left.retain(|n| n.from.is_none());
+    if let Some(n) = left.pop_front_if(|_| named_first) {
+        if failed { p.queue.remember(old); } else { p.queue.retire(old, None); }
+        let url = crate::plugins::play_url_of_track(&n.track);
+        start_track(p, sess, url, n.track, n.start_ms);
+        xfade::set_end(p, n.end_ms);
+    } else if p.queue.used {
+        advance(p, sess, old, failed);
+    }
+    if p.ctl.is_none() { return; }
+    if let Some(n) = left.pop_front() { detach(p); xfade::prepare(p, sess, n); }
+    arm(p, sess);
+}
+
+fn advance(p: &mut Player, sess: &Arc<Session>, old: Value, failed: bool) {
     // never repeat a broken track
     let next = p.queue.take_next(if failed { None } else { Some(&old) });
     if failed { p.queue.remember(old); } else { p.queue.retire(old, next.as_ref().map(|n| n.1)); }
     match next {
-        Some((t, _)) => { play_now(p, sess, t); arm(p, sess); }
+        Some((t, _)) => play_now(p, sess, t),
         None => emit(sess, json!({"op":"event","type":"QueueEndEvent","guildId":p.gid.to_string()})),
     }
 }
@@ -174,14 +227,27 @@ pub fn advance(p: &mut Player, sess: &Arc<Session>, old: Value, failed: bool) {
 /// leave the current track for the head of the queue
 fn skip(p: &mut Player, sess: &Arc<Session>) -> Result<(), Reply> {
     let Some(cur) = p.track.clone() else { return Err(fail(StatusCode::CONFLICT, "nothing is playing")) };
+    // The track that was skipped to a moment ago is passed over as well. If it is fading in already, the next fade follows on it.
+    let mut passed = None;
+    if let Some(n) = p.next.take_if(|n| n.manual) {
+        if p.ctl.as_ref().is_none_or(|c| c.take_back()) { passed = Some(n) } else { p.incoming = Some(n) }
+    }
     // skip leaves a repeated track behind
     let next = p.queue.items.pop_front();
+    let circle = p.queue.repeat == Repeat::Queue;
+    if next.as_ref().is_some_and(|t| xfade::try_crossfade(p, sess, t, 0, Some(From_::Items))) {
+        // bookkeeping about the current track happens at the hand-off
+        if circle { p.queue.items.extend(passed.filter(Next::queued).map(|n| n.track)); }
+        return Ok(());
+    }
+    let passed = p.incoming.take_if(|n| n.manual).into_iter().chain(passed);
+    if circle {
+        if next.is_some() { p.queue.items.push_back(cur.clone()); }
+        p.queue.items.extend(passed.filter(Next::queued).map(|n| n.track));
+    }
     match next {
-        Some(t) => {
-            if xfade::try_crossfade(p, &t, 0) { p.queue.armed = Some(From_::Items); }   // bookkeeping happens at the hand-off
-            else { if p.queue.repeat == Repeat::Queue { p.queue.items.push_back(cur); } play_now(p, sess, t); }
-        }
-        None if p.queue.repeat == Repeat::Queue => play_now(p, sess, cur),
+        Some(t) => play_now(p, sess, t),
+        None if circle => play_now(p, sess, cur),
         None => stop_track(p, sess, "stopped"),
     }
     Ok(())
@@ -202,8 +268,7 @@ fn pass_over(q: &mut Queue, n: usize) {
 
 pub fn view(q: &Queue, next: Option<&Value>) -> Value {
     // the prepared track is still "queued" from the caller's point of view
-    let head = next.filter(|_| q.armed == Some(From_::Items));
-    let tracks: Vec<&Value> = head.into_iter().chain(q.items.iter()).collect();
+    let tracks: Vec<&Value> = next.into_iter().chain(q.items.iter()).collect();
     json!({"tracks": tracks, "history": q.history, "repeat": q.repeat.name()})
 }
 
@@ -268,6 +333,7 @@ pub fn insert(p: &mut Player, sess: &Arc<Session>, tracks: Vec<Value>, position:
     if p.queue.items.len() + tracks.len() > MAX_QUEUE { return Err(fail(StatusCode::BAD_REQUEST, "queue is full (1000)")); }
     let at = position.map_or(p.queue.items.len(), |i| (i as usize).min(p.queue.items.len()));
     for (i, t) in tracks.into_iter().enumerate() { p.queue.items.insert(at + i, t); }
+    p.queue.used = true;
     if p.track.is_none() { if let Some(t) = p.queue.items.pop_front() { play_now(p, sess, t); } }
     Ok(())
 }
@@ -300,9 +366,11 @@ pub async fn action(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid, w
                 _ => Err(fail(StatusCode::BAD_REQUEST, "from and to must be indexes inside the queue")),
             }
         }
-        // fading into the next track already: that is what a skip asks for
-        "skip" if p.incoming.is_some() => Ok(()),
-        "skip" => skip(p, sess),
+        "skip" => match p.incoming.as_mut() {
+            // fading into the next track already: that is what a skip asks for (the first one)
+            Some(i) if !i.manual && p.next.as_ref().is_none_or(|n| !n.manual) => { i.manual = true; Ok(()) }
+            _ => skip(p, sess),
+        },
         "previous" => {
             let current = p.track.clone();
             let Some((prev, keep)) = p.queue.go_back(current.as_ref()) else { return Err(fail(StatusCode::CONFLICT, "no previous track")) };
@@ -403,6 +471,7 @@ mod handoff_tests {
 
     fn t(name: &str) -> Value { make_track(crate::make_info(&format!("http://127.0.0.1:1/{name}")), json!({})) }
     fn name(t: Option<&Value>) -> &str { t.and_then(|t| t["info"]["title"].as_str()).unwrap_or("-") }
+    fn next(p: &Player) -> &str { name(p.next.as_ref().map(|n| &n.track)) }
     fn names(p: &Player) -> Vec<&str> { p.queue.items.iter().map(|t| name(Some(t))).collect() }
     fn play(p: &mut Player, s: &Arc<Session>, n: &str) { start_track(p, s, format!("http://127.0.0.1:1/{n}"), t(n), 0); }
 
@@ -453,8 +522,8 @@ mod handoff_tests {
         with(&s, |p| {
             assert_eq!(view(&p.queue, waiting(p))["tracks"].as_array().unwrap().len(), 1, "X has left the queue");
             edit(p, &s, |p| p.queue.items.clear());
-            assert!(p.queue.items.is_empty() && p.next_track.is_none());
-            assert_eq!(name(leaving(p)), "X");
+            assert!(p.queue.items.is_empty() && p.next.is_none());
+            assert_eq!(leaving(p).map(|t| name(Some(t))).collect::<Vec<_>>(), ["X"]);
         });
         report(&s, Handoff::Natural);
         with(&s, |p| { assert_eq!(name(p.track.as_ref()), "X"); assert!(p.queue.items.is_empty() && p.incoming.is_none()); });
@@ -466,10 +535,10 @@ mod handoff_tests {
         claim(&s);
         with(&s, |p| edit(p, &s, |p| p.queue.items.swap(0, 1)));
         report(&s, Handoff::Natural);
-        with(&s, |p| assert_eq!((name(p.track.as_ref()), name(p.next_track.as_ref()), names(p)), ("X", "Z", vec!["Y"])));
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("X", "Z", vec!["Y"])));
         claim(&s);
         report(&s, Handoff::Natural);
-        with(&s, |p| assert_eq!((name(p.track.as_ref()), name(p.next_track.as_ref()), names(p)), ("Z", "Y", vec![])));
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("Z", "Y", vec![])));
     }
 
     #[tokio::test]
@@ -481,7 +550,7 @@ mod handoff_tests {
         claim(&s);
         with(&s, |p| edit(p, &s, |_| ()));
         report(&s, Handoff::Dropped);
-        with(&s, |p| assert_eq!((name(p.track.as_ref()), name(p.next_track.as_ref()), names(p)), ("A", "X", vec!["Y"])));
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("A", "X", vec!["Y"])));
     }
 
     #[tokio::test]
@@ -491,7 +560,7 @@ mod handoff_tests {
         claim(&s);
         with(&s, |p| edit(p, &s, |p| p.queue.shuffle()));
         report(&s, Handoff::Natural);
-        with(&s, |p| assert_eq!((name(p.track.as_ref()), name(p.next_track.as_ref()), names(p)), ("X", "A", vec![])));
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("X", "A", vec![])));
     }
 
     #[tokio::test]
@@ -500,7 +569,7 @@ mod handoff_tests {
         claim(&s);
         with(&s, |p| edit(p, &s, |_| ()));
         report(&s, Handoff::Failed("gone".into()));
-        with(&s, |p| assert_eq!((name(p.track.as_ref()), name(p.next_track.as_ref()), names(p)), ("A", "Y", vec![])));
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("A", "Y", vec![])));
     }
 
     #[tokio::test]
@@ -510,6 +579,128 @@ mod handoff_tests {
         with(&s, |p| edit(p, &s, |p| p.queue.items.push_back(t("Z"))));
         with(&s, |p| assert_eq!(p.ctl.as_ref().unwrap().next_id.load(SeqCst), id));
         claim(&s);
-        with(&s, |p| assert_eq!((name(p.next_track.as_ref()), names(p)), ("X", vec!["Y", "Z"])));
+        with(&s, |p| assert_eq!((next(p), names(p)), ("X", vec!["Y", "Z"])));
+    }
+
+    fn fading(queued: &[&str]) -> Arc<Session> {
+        let s = setup(queued);
+        with(&s, |p| p.xfade_ms = 2000);
+        s
+    }
+    fn press_skip(s: &Arc<Session>) { with(s, |p| edit(p, s, |p| assert!(skip(p, s).is_ok()))) }
+    fn skipping(p: &Player) -> bool { p.ctl.as_ref().unwrap().skip_fade.load(SeqCst) }
+
+    #[tokio::test]
+    async fn a_skip_survives_changes_to_the_queue() {
+        let s = fading(&["X", "Y"]);
+        press_skip(&s);
+        with(&s, |p| {
+            assert_eq!((next(p), names(p), waiting(p)), ("X", vec!["Y"], None));
+            edit(p, &s, |p| p.queue.items.push_front(t("W")));
+            edit(p, &s, |p| p.queue.items.remove(1));
+            xfade::queue_next(p, &s, &Value::Null);
+            assert_eq!((next(p), names(p), skipping(p)), ("X", vec!["W"], true));
+        });
+        claim(&s);
+        report(&s, Handoff::Manual);
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("X", "W", vec![])));
+    }
+
+    #[tokio::test]
+    async fn two_skips_go_two_tracks_on() {
+        for claimed in [false, true] {
+            let s = fading(&["X", "Y", "Z"]);
+            press_skip(&s);
+            if claimed { claim(&s); }
+            press_skip(&s);
+            with(&s, |p| assert_eq!((next(p), names(p), skipping(p)), ("Y", vec!["Z"], true)));
+            if claimed {
+                report(&s, Handoff::Manual);
+                with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p)), ("X", "Y")));
+            }
+            claim(&s);
+            report(&s, Handoff::Manual);
+            with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("Y", "Z", vec![])));
+        }
+        // nothing is lost from a circle, whether the next track fades in or not
+        for paused in [false, true] {
+            let s = fading(&["X", "Y"]);
+            with(&s, |p| edit(p, &s, |p| p.queue.repeat = Repeat::Queue));
+            press_skip(&s);
+            with(&s, |p| p.paused = paused);
+            press_skip(&s);
+            if !paused { claim(&s); report(&s, Handoff::Manual); }
+            with(&s, |p| {
+                let mut rest = names(p);
+                rest.push(next(p));
+                rest.sort();
+                assert_eq!((name(p.track.as_ref()), rest), ("Y", vec!["A", "X"]), "paused: {paused}");
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_next_track_sent_along_with_a_new_one_follows_it() {
+        let named = |n: &str| json!({"encoded": t(n)["encoded"]});
+        let s = fading(&["Q"]);
+        let play_and_name = |p: &mut Player| {
+            disarm(p);
+            assert!(xfade::try_crossfade(p, &s, &t("B"), 0, None));
+            xfade::queue_next(p, &s, &named("C"));
+            arm(p, &s);
+        };
+        with(&s, play_and_name);
+        claim(&s);
+        report(&s, Handoff::Manual);
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p)), ("B", "C", vec!["Q"])));
+        // named only when B is fading in, and then a seek ends that fade: B is still what was asked for
+        let s = fading(&[]);
+        with(&s, |p| assert!(xfade::try_crossfade(p, &s, &t("B"), 0, None)));
+        claim(&s);
+        with(&s, |p| xfade::queue_next(p, &s, &named("C")));
+        report(&s, Handoff::Dropped);
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), skipping(p)), ("A", "B", true)));
+        claim(&s);
+        report(&s, Handoff::Manual);
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p)), ("B", "C")));
+    }
+
+    #[tokio::test]
+    async fn a_track_that_cannot_be_repeated_is_not_tried_over_and_over() {
+        let s = setup(&[]);
+        with(&s, |p| edit(p, &s, |p| p.queue.repeat = Repeat::Track));
+        with(&s, |p| assert_eq!(next(p), "A"));
+        claim(&s);
+        report(&s, Handoff::Failed("gone".into()));
+        with(&s, |p| { arm(p, &s); assert_eq!(next(p), "-"); });
+        // once more when it has ended: it may be back
+        let (ctl, vtx) = with(&s, |p| (p.ctl.clone().unwrap(), p.vtx.clone()));
+        let _ = vtx.send(VoiceEvent::TrackEnded { ctl, error: None });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p)), ("A", "A")));
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_for_plays_when_the_old_track_ends_first() {
+        let end = |s: &Arc<Session>, error: Option<&str>| with(s, |p| p.vtx.send(VoiceEvent::TrackEnded { ctl: p.ctl.clone().unwrap(), error: error.map(String::from) }).unwrap());
+        for claimed in [false, true] {
+            let s = fading(&["Q"]);
+            with(&s, |p| {
+                disarm(p);
+                assert!(xfade::try_crossfade(p, &s, &t("B"), 0, None));
+                p.next.as_mut().unwrap().end_ms = Some(9_000);
+                xfade::queue_next(p, &s, &json!({"encoded": t("C")["encoded"]}));
+            });
+            if claimed { claim(&s); }
+            end(&s, Some("connection reset"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p), names(p), p.end_time), ("B", "C", vec!["Q"], Some(9_000)), "claimed: {claimed}"));
+        }
+        // the same for a track that was skipped to
+        let s = fading(&["X", "Y"]);
+        press_skip(&s);
+        end(&s, Some("connection reset"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        with(&s, |p| assert_eq!((name(p.track.as_ref()), next(p)), ("X", "Y")));
     }
 }

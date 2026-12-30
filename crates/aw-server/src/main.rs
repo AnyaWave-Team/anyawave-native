@@ -52,6 +52,8 @@ mod logging;
 mod plugins;
 mod serve;
 mod xfade;
+#[cfg(test)]
+mod playtests;
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[global_allocator]
@@ -155,9 +157,10 @@ struct Player {
     filters: Value,
     vtx: UnboundedSender<VoiceEvent>,
     // crossfade
-    next_track: Option<Value>,   // queued track (sent to the producer via Control::set_next)
-    next_manual: bool,           // the queued track comes from a "replace" request (skip), not from nextTrack
-    incoming: Option<queue::Incoming>,   // the producer is already fading into this one, whatever `next_track` became since
+    next: Option<queue::Next>,       // what follows (sent to the producer via Control::set_next)
+    incoming: Option<queue::Next>,   // the producer is already fading into this one, whatever `next` became since
+    then: Option<queue::Next>,       // the client's nextTrack while `next` is a track that it asked for right now
+    track_no: u32,               // which of the tracks its producer has played `track` is (Control::track_seq)
     xfade_ms: u32,               // 0 = off
     xfade_smart: bool,
     end_time: Option<u64>,        // Lavalink endTime (ms)
@@ -535,14 +538,17 @@ fn playable(result: &Value) -> Result<Value, String> {
     match &track["encoded"] { Value::String(e) => Ok(Value::String(e.clone())), _ => Err("nothing found for this identifier".into()) }
 }
 
+/// where the listener is in the current track, in ms
+fn position(p: &Player) -> u64 { p.ctl.as_ref().map_or(0, |c| c.position_of(p.track_no)) }
+
 fn player_json(p: &Player) -> Value {
     let (connected, ping) = p.voice.as_ref().map(|v| (v.connected.load(Relaxed), v.ping_ms.load(Relaxed))).unwrap_or((false, -1));
-    let pos = p.ctl.as_ref().map(|c| c.played_ms.load(Relaxed)).unwrap_or(0);
+    let pos = position(p);
     let vi = p.voice_info.clone().unwrap_or(json!({}));
     json!({"guildId":p.gid.to_string(),"track":p.track,"volume":p.volume,"paused":p.paused,
         "state":{"time":now_ms(),"position":pos,"connected":connected,"ping":ping},
         "voice":{"token":"","endpoint":vi["endpoint"],"sessionId":vi["sessionId"],"channelId":vi["channelId"]},"filters":p.filters,
-        "crossfade":{"durationMs":p.xfade_ms,"mode":xfade::mode_name(p)},"nextTrack":p.incoming.as_ref().map(|i| &i.track).or(p.next_track.as_ref())})
+        "crossfade":{"durationMs":p.xfade_ms,"mode":xfade::mode_name(p)},"nextTrack":p.incoming.as_ref().or(p.next.as_ref()).map(|n| &n.track)})
 }
 
 fn new_player(sess: &Arc<Session>, gid: u64) -> Player {
@@ -551,7 +557,7 @@ fn new_player(sess: &Arc<Session>, gid: u64) -> Player {
     Player { gid, voice: None, voice_info: None, slot: Arc::new(PlayerSlot::default()),
         chain: Arc::new(Mutex::new(FilterChain::new(48000))), ctl: None, track: None, volume: 100, paused: false,
         filters: json!({}), vtx,
-        next_track: None, next_manual: false, incoming: None, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart(),
+        next: None, incoming: None, then: None, track_no: 0, xfade_ms: xfade::default_ms(), xfade_smart: xfade::default_smart(),
         end_time: None, queue: Default::default(), sleep: None, last_pos: 0, last_move: Instant::now(), stuck_sent: false }
 }
 
@@ -567,18 +573,15 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
                     // a request replaced or stopped that track before this event was read
                     if !p.ctl.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctl)) { continue; }
                     p.ctl = None;
-                    queue::release(p);
-                    let Some(t) = p.track.take() else { continue };
+                    p.end_time = None;
+                    let Some(t) = p.track.take() else { queue::release(p); continue };
                     let reason = if error.is_some() { "loadFailed" } else { "finished" };
                     if let Some(e) = &error {
                         emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
                             "exception":{"message":e,"severity":"common","cause":e}}));
                     }
                     emit(&sess, json!({"op":"event","type":"TrackEndEvent","guildId":gid,"track":t,"reason":reason}));
-                    // only players that use the server queue get auto-advance and QueueEndEvent
-                    if !p.queue.items.is_empty() || p.queue.repeat != queue::Repeat::Off || !p.queue.history.is_empty() {
-                        queue::advance(p, &sess, t, error.is_some());
-                    }
+                    queue::after_end(p, &sess, t, error.is_some());
                 }
                 VoiceEvent::Closed { code, reason } => {
                     emit(&sess, json!({"op":"event","type":"WebSocketClosedEvent","guildId":gid,"code":code,"reason":reason,"byRemote":true}));
@@ -604,6 +607,8 @@ fn start_track(p: &mut Player, sess: &Arc<Session>, url: String, track: Value, s
     let (tx, rx) = packet_ring();
     let ctl = Control::new();
     ctl.paused.store(p.paused, Relaxed);
+    ctl.begin_at(start_ms.max(0) as u64);
+    (p.track_no, p.queue.gone) = (0, false);
     xfade::attach(p, sess, &ctl, &track);   // crossfade settings + hand-off events, BEFORE the producer starts
     producer::spawn(Input::Url(url), p.chain.clone(), tx, ctl.clone(), start_ms);
     *p.slot.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active { cons: rx, ctl: ctl.clone() });
@@ -739,7 +744,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
                             let url = plugins::play_url(&info);
                             let tv = make_track(info, user_data);
                             // playing + crossfade on => fade into it; otherwise hard replace as before
-                            if !xfade::try_crossfade(p, &tv, start_ms) { start_track(p, &sess, url, tv, start_ms); }
+                            if !xfade::try_crossfade(p, &sess, &tv, start_ms, None) { start_track(p, &sess, url, tv, start_ms); }
                             started = true;
                         }
                         None => return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid track.encoded"}))),
@@ -750,7 +755,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
                 if let Some(id) = t["identifier"].as_str() {
                     if !(no_replace && p.track.is_some()) {
                         let tv = make_track(make_info(id), user_data);
-                        if !xfade::try_crossfade(p, &tv, start_ms) { start_track(p, &sess, id.to_string(), tv, start_ms); }
+                        if !xfade::try_crossfade(p, &sess, &tv, start_ms, None) { start_track(p, &sess, id.to_string(), tv, start_ms); }
                         started = true;
                     }
                 }
@@ -760,11 +765,11 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     // 3b) queue / clear the track that follows the current one (after `track`, which clears the queue)
     if body.get("nextTrack").is_some() { xfade::queue_next(p, &sess, &body["nextTrack"]); }
     queue::arm(p, &sess);
-    // 3c) endTime (null clears it)
-    if let Some(e) = body.get("endTime") {
-        p.end_time = e.as_u64();
-        if let (Some(end), Some(c), Some(t)) = (p.end_time, p.ctl.clone(), p.track.as_ref()) {
-            watch_end(sess.clone(), gid.clone(), c, t["encoded"].clone(), end);
+    // 3c) endTime (null clears it): of the track in this request, which may still have to fade in
+    if let Some(e) = body.get("endTime").map(Value::as_u64) {
+        match p.next.as_mut().filter(|n| n.manual).or(p.incoming.as_mut().filter(|n| n.manual)).filter(|_| started) {
+            Some(n) => n.end_ms = e,
+            None => xfade::set_end(p, e),
         }
     }
     // 4) seek (only if no new track was started in this request)
@@ -774,28 +779,9 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     (StatusCode::OK, Json(player_json(p)))
 }
 
-/// stops the track when it reaches `end`; exits as soon as the track or the endTime changes
-fn watch_end(sess: Arc<Session>, gid: String, ctl: Arc<Control>, encoded: Value, end: u64) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            let mut ps = sess.players.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(p) = ps.get_mut(&gid) else { return };
-            let same = p.ctl.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctl)) && p.end_time == Some(end)
-                && p.track.as_ref().is_some_and(|t| t["encoded"] == encoded);
-            if !same { return; }
-            if ctl.played_ms.load(Relaxed) >= end {
-                p.end_time = None;
-                if p.next_track.is_some() { ctl.request_skip(); } else { stop_track(p, &sess, "finished"); }
-                return;
-            }
-        }
-    });
-}
-
 /// TrackStuckEvent: connected, not paused, but the position stopped moving
 fn check_stuck(sess: &Session, p: &mut Player) {
-    let pos = p.ctl.as_ref().map(|c| c.played_ms.load(Relaxed)).unwrap_or(0);
+    let pos = position(p);
     let listening = !p.paused && p.voice.as_ref().is_some_and(|v| v.connected.load(Relaxed));
     let Some(track) = p.track.clone() else { return };
     if !listening || pos != p.last_pos {

@@ -41,7 +41,7 @@ mod tests {
     use super::*;
     use audiopus_sys as opus;
 
-    fn packet(data: &[u8], samples: u16) -> Packet { Packet { epoch: 0, len: data.len() as u16, passthrough: true, samples, pos_ms: 0, data: data.into() } }
+    fn packet(data: &[u8], samples: u16) -> Packet { Packet { epoch: 0, len: data.len() as u16, passthrough: true, mixed: false, track: 0, samples, pos_ms: 0, data: data.into() } }
 
     #[test]
     fn joined_packets_decode_to_the_same_audio() {

@@ -384,7 +384,7 @@ fn seek(p: &mut Player, position_ms: Option<u64>, by_ms: Option<i64>) -> Result<
     if t["info"]["isStream"] == json!(true) || t["info"]["isSeekable"] == json!(false) {
         return Err(fail(StatusCode::CONFLICT, "this track cannot be seeked"));
     }
-    let to = seek_target(c.played_ms.load(Relaxed), position_ms, by_ms).map_err(bad)?;
+    let to = seek_target(v4::position(p), position_ms, by_ms).map_err(bad)?;
     c.seek_to(to);
     Ok(())
 }

@@ -129,7 +129,7 @@ fn starts(mut at: Option<u64>, tracks: &[Value]) -> (Vec<Option<u64>>, Option<u6
 
 async fn timeline(State(app): State<Arc<App>>, Path((sid, gid)): Ids) -> Response {
     answer(read(&app, &sid, &gid, |p| {
-        let played = p.ctl.as_ref().map(|c| c.played_ms.load(Relaxed)).unwrap_or(0);
+        let played = v4::position(p);
         let left = match &p.track {
             None => Some(0),
             Some(_) if p.queue.repeat == queue::Repeat::Track => None,
@@ -166,8 +166,8 @@ async fn snapshot_get(State(app): State<Arc<App>>, Path((sid, gid)): Ids) -> Res
         let entry = |t: &Value| json!({"encoded": t["encoded"], "userData": t["userData"]});
         let v = player_view(p);
         json!({"version": 1, "current": p.track.as_ref().map(entry), "positionMs": v["positionMs"],
-            // in the middle of a fade the next track has left the queue but is not the current one yet
-            "queue": queue::leaving(p).into_iter().chain(v["queue"]["tracks"].as_array().into_iter().flatten()).map(entry).collect::<Vec<_>>(),
+            // in the middle of a skip or a fade the next track has left the queue but is not the current one yet
+            "queue": queue::leaving(p).chain(v["queue"]["tracks"].as_array().into_iter().flatten()).map(entry).collect::<Vec<_>>(),
             "repeat": v["queue"]["repeat"], "volume": p.volume, "paused": p.paused, "filters": p.filters, "crossfade": v["crossfade"]})
     }))
 }

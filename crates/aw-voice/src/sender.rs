@@ -10,7 +10,8 @@
 //! Stall watchdog: if the producer delivers NO audio for AW_STALL_SECS seconds in a row while the player is
 //! playing (network hang, crashed decoder thread, ...), the track is ended with an error instead of leaving the
 //! player frozen forever. The client then gets TrackExceptionEvent + TrackEndEvent and can move on.
-//! AW_STALL_SECS default 30, 0 = off (counted in real seconds, whatever the tick length).
+//! AW_STALL_SECS default 30, 0 = off (counted in real seconds, whatever the tick length). While a source is being opened
+//! the limit is LOADING_SECS: looking for a song may take a minute on a slow host.
 //!
 //! Logging (see aw_engine::vlog): an empty buffer of 250 ms or more (audible stutter) always warns, with how long it lasted;
 //! with AW_LOG_VERBOSE every underrun, pause/resume, seek-drop, first packet of a track and the end of a track is logged,
@@ -22,12 +23,14 @@ use aw_engine::producer::{Control, Packet};
 use aw_engine::scheduler::Tickable;
 use rtrb::Consumer;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 const SAMPLES_20MS: u32 = 960;
+/// a source has this long to open (the slowest lookup, yt-dlp when nothing else has the song, gives up after about 60)
+const LOADING_SECS: u32 = 90;
 
 pub enum VoiceEvent {
     Connected,
@@ -78,6 +81,7 @@ pub struct VoiceSender {
     playing: bool,
     silence_left: u8,
     stall: u32,   // consecutive ticks with an empty buffer mid-track
+    loading: u32, // the same while a source is being opened
     enc_fail: u64, // consecutive frames dropped because DAVE encryption failed
     // ---- logging only
     label: String,          // e.g. the guild id, set by the connection
@@ -105,7 +109,7 @@ impl VoiceSender {
         let tick_ms = tick_ms.clamp(1, 20);
         Self { sock, transport, rtp, dave, slot, events, stats, closed,
                buf: Vec::with_capacity(1500), kept: Vec::new(), in_pairs: aw_engine::scheduler::ticks_at_once() == 2, enc: Vec::with_capacity(1500), joined: Vec::new(), at_once: (aw_engine::framemode::packet_ms() / 20) as usize, first_tick: 0, tick_ms, stall_limit: stall_limit_ticks(tick_ms), wait: 0,
-               playing: false, silence_left: 0, stall: 0, enc_fail: 0,
+               playing: false, silence_left: 0, stall: 0, loading: 0, enc_fail: 0,
                label: String::new(), ticks: 0,
                stat_ticks: aw_engine::vlog::stats_interval().map(|d| (d.as_millis() as u64 / tick_ms as u64).max(1)).unwrap_or(0),
                under_ticks: 0, was_paused: false, last_fill: 0, last_pos: 0, long_under: aw_engine::vlog::Throttle::new(), heard: Weak::new() }
@@ -167,11 +171,12 @@ impl Tickable for VoiceSender {
         if self.wait > 0 { self.wait -= 1; return true; }
 
         let limit = self.stall_limit;
-        let mut stall = self.stall;
+        let (mut stall, mut loading) = (self.stall, self.loading);
+        let mut gave_up = 0;   // after so many seconds without audio
         let mut frame: Option<Packet> = None;
         let mut more: [Option<Packet>; 2] = [None, None];   // what goes out together with `frame`
         let mut ended: Option<(Arc<Control>, Option<String>)> = None;
-        let mut started = true;   // false = still waiting for the first packet of this track
+        let mut started = true;   // false = still waiting for the first packet of this track, or of the next one
         let mut underrun = false;
         let mut stale = 0u32;
         let mut paused_now: Option<bool> = None;
@@ -186,11 +191,11 @@ impl Tickable for VoiceSender {
                     started = std::ptr::eq(self.heard.as_ptr(), Arc::as_ptr(&a.ctl));
                     let ep = a.ctl.epoch.load(Relaxed);
                     while let Ok(p) = a.cons.pop() {
-                        if p.epoch == ep {
-                            a.ctl.played_ms.store(p.pos_ms, Relaxed);
+                        if p.epoch == ep && !a.ctl.is_past_end(&p) {
+                            a.ctl.hear(&p);
                             frame = Some(p);
                             break;
-                        } // else: stale packet from before a seek -> drop
+                        } // else: stale packet from before a seek, or behind the end that was set since -> drop
                         stale += 1;
                     }
                     // all senders of a shard send at the same tick (every third for 60 ms): one that is out of step
@@ -199,30 +204,36 @@ impl Tickable for VoiceSender {
                     if let Some(first) = frame.as_ref().filter(|_| self.at_once > 1) {
                         let mut have = first.len as usize;
                         for (i, slot) in more.iter_mut().enumerate().take(self.at_once - 1 - phase as usize) {
-                            if !a.cons.peek().is_ok_and(|p| pack::fits(first, have, i + 1, p)) { break; }
+                            if !a.cons.peek().is_ok_and(|p| pack::fits(first, have, i + 1, p) && !a.ctl.is_past_end(p)) { break; }
                             *slot = a.cons.pop().ok();
                             have += slot.as_ref().map_or(0, |p| p.len as usize);
                         }
                     }
                     if frame.is_some() && !started { self.heard = Arc::downgrade(&a.ctl); }
                     if frame.is_none() {
-                        if a.ctl.finished.load(Acquire) && a.cons.is_empty() {
+                        if a.cons.is_empty() && a.ctl.is_over() && a.cons.is_empty() {
                             ended = Some((a.ctl.clone(), a.ctl.error.lock().ok().and_then(|e| e.clone())));
                         } else {
                             underrun = true;
-                            stall += 1;
-                            if limit > 0 && stall >= limit {
+                            // opening a source has its own, longer limit: it ends by itself, with a better reason than this one
+                            let (n, limit) = if a.ctl.is_opening() { started = false; loading += 1; (loading, limit.max(LOADING_SECS * 1000 / self.tick_ms)) } else { stall += 1; (stall, limit) };
+                            if self.stall_limit > 0 && n >= limit {
                                 // nothing arrived for too long: give up on this track and tell the producer to stop
                                 a.ctl.stop_now();
-                                ended = Some((a.ctl.clone(), Some(format!("stream stalled: no audio data for {} seconds", limit * self.tick_ms / 1000))));
+                                gave_up = limit * self.tick_ms / 1000;
+                                ended = Some((a.ctl.clone(), Some(format!("stream stalled: no audio data for {gave_up} seconds"))));
                             }
                         }
                     }
+                } else {
+                    // a seek while paused: what was before it makes room, or the producer could not go there (nor to the next place)
+                    let ep = a.ctl.epoch.load(Relaxed);
+                    while a.cons.peek().is_ok_and(|p| p.epoch != ep) { stale += a.cons.pop().is_ok() as u32; }
                 }
             }
             if ended.is_some() { *g = None; }
         }
-        self.stall = if underrun && ended.is_none() { stall } else { 0 };
+        (self.stall, self.loading) = if underrun && ended.is_none() { (stall, loading) } else { (0, 0) };
 
         // ---- logging only: state changes the operator wants to see
         if let Some(f) = fill_now { self.last_fill = f; }
@@ -252,8 +263,8 @@ impl Tickable for VoiceSender {
                 }
             }
         }
-        if limit > 0 && underrun && stall >= limit {
-            tracing::warn!(easy = %say!(en: "{room}: no sound came for {s} seconds, this song ends here", th: "{room}: ไม่มีเสียงมา {s} วินาที จบเพลงนี้", es: "{room}: no llegó audio en {s} segundos, la canción termina aquí", room = say::room(self.who()), s = limit * self.tick_ms / 1000), "voice sender: no audio for {} s, ending the track (AW_STALL_SECS changes this, 0 = off)", limit * self.tick_ms / 1000);
+        if gave_up > 0 {
+            tracing::warn!(easy = %say!(en: "{room}: no sound came for {s} seconds, this song ends here", th: "{room}: ไม่มีเสียงมา {s} วินาที จบเพลงนี้", es: "{room}: no llegó audio en {s} segundos, la canción termina aquí", room = say::room(self.who()), s = gave_up), "voice sender: no audio for {gave_up} s, ending the track (AW_STALL_SECS changes this, 0 = off)");
         }
 
         if let Some(p) = frame {
@@ -341,7 +352,7 @@ mod tests {
     fn pkt(samples: u16) -> Packet {
         let mut data = [0u8; MAX_PACKET];
         data[..3].copy_from_slice(&[0xF0, 0x01, 0x02]);
-        Packet { epoch: 0, len: 3, passthrough: false, samples, pos_ms: 0, data: data.into() }
+        Packet { epoch: 0, len: 3, passthrough: false, mixed: false, track: 0, samples, pos_ms: 0, data: data.into() }
     }
 
     /// (sequence, timestamp) of every datagram that arrived since the last call
@@ -366,7 +377,7 @@ mod tests {
         let mut r = rig(20);
         r.sender.in_pairs = true;
         for (i, len) in [100usize, 100, 100, 90, 90, 120, 100].into_iter().enumerate() {
-            let p = Packet { epoch: 0, len: len as u16, passthrough: false, samples: 960, pos_ms: i as u64 * 20, data: vec![i as u8 + 1; len].into() };
+            let p = Packet { epoch: 0, len: len as u16, passthrough: false, mixed: false, track: 0, samples: 960, pos_ms: i as u64 * 20, data: vec![i as u8 + 1; len].into() };
             assert!(r.prod.push(p).is_ok());
         }
         let mut buf = [0u8; 2000];
@@ -501,6 +512,7 @@ mod tests {
     #[test]
     fn underrun_keeps_rtp_time_moving_one_tick_at_a_time() {
         let mut r = rig(10);
+        r.ctl.open_with(|| ());   // the source is open
         r.prod.push(pkt(480)).ok().unwrap();
         assert_eq!(tick(&mut r), 1);
         for _ in 0..3 { assert_eq!(tick(&mut r), 0); }          // nothing to send: 3 underrun ticks
@@ -517,6 +529,7 @@ mod tests {
         let mut r = rig(20);
         for _ in 0..5 { tick(&mut r); }
         assert_eq!(r.stats.deficit.load(Relaxed), 0, "nothing was playing yet");
+        r.ctl.open_with(|| ());
         r.prod.push(pkt(960)).ok().unwrap();
         assert_eq!(tick(&mut r), 1);
         tick(&mut r);
@@ -538,5 +551,64 @@ mod tests {
         assert_eq!(ticks_for(960, 10), 2);
         assert_eq!(ticks_for(480, 10), 1);
         assert_eq!(ticks_for(480, 20), 1); // never less than one tick
+    }
+
+    fn ended(r: &mut Rig) -> Option<String> {
+        match r.events.try_recv() { Ok(VoiceEvent::TrackEnded { error, .. }) => Some(error.unwrap_or_default()), _ => None }
+    }
+
+    #[test]
+    fn a_source_may_take_longer_to_open_than_audio_may_stay_away() {
+        let mut r = rig(20);
+        for _ in 0..80 * 50 { tick(&mut r); }
+        assert_eq!((ended(&mut r), r.stats.deficit.load(Relaxed)), (None, 0), "80 s, the source is still being opened");
+        r.ctl.open_with(|| ());
+        r.prod.push(pkt(960)).ok().unwrap();
+        tick(&mut r);
+        for _ in 0..29 * 50 { tick(&mut r); }
+        assert_eq!(ended(&mut r), None);
+        for _ in 0..2 * 50 { tick(&mut r); }
+        assert_eq!(ended(&mut r).as_deref(), Some("stream stalled: no audio data for 30 seconds"));
+        // but not for ever
+        let mut r = rig(20);
+        for _ in 0..91 * 50 { tick(&mut r); }
+        assert_eq!(ended(&mut r).as_deref(), Some("stream stalled: no audio data for 90 seconds"));
+    }
+
+    #[test]
+    fn what_lies_behind_the_end_of_a_track_is_not_sent() {
+        let mut r = rig(20);
+        for i in 0..10u32 {
+            let mut p = pkt(960);
+            (p.track, p.pos_ms) = if i < 6 { (0, i as u64 * 20) } else { (1, (i as u64 - 6) * 20) };
+            r.prod.push(p).ok().unwrap();
+        }
+        tick(&mut r);
+        assert_eq!((r.ctl.position_of(0), r.ctl.position_of(1)), (0, 0));
+        r.ctl.set_end(0, Some(60));
+        for _ in 0..2 { assert_eq!(tick(&mut r), 1); }
+        assert_eq!(r.ctl.position_of(0), 40);
+        r.ctl.set_end(1, None);   // the producer is there already: the end of the one before still counts
+        for i in 0..4 { assert_eq!(tick(&mut r), 1); assert_eq!(r.ctl.position_of(1), i * 20); }
+        assert_eq!(tick(&mut r), 0);
+    }
+
+    #[test]
+    fn a_seek_while_paused_makes_room_for_what_comes_after_it() {
+        let mut r = rig(20);
+        r.ctl.paused.store(true, Relaxed);
+        while r.prod.push(pkt(960)).is_ok() {}
+        tick(&mut r);
+        assert_eq!(r.prod.slots(), 0, "a pause alone drops nothing");
+        r.ctl.epoch.store(1, Relaxed);
+        tick(&mut r);
+        assert!(r.prod.slots() > 40);
+        let mut p = pkt(960);
+        (p.epoch, p.pos_ms) = (1, 5_000);
+        r.prod.push(p).ok().unwrap();
+        for _ in 0..10 { tick(&mut r); }
+        r.ctl.paused.store(false, Relaxed);
+        assert_eq!(tick(&mut r), 1);
+        assert_eq!(r.ctl.position_of(0), 5_000);
     }
 }

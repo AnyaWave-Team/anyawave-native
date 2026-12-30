@@ -34,7 +34,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::{FftFixedIn, Resampler};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
@@ -143,7 +143,9 @@ pub struct Packet {
     pub epoch: u32,
     pub len: u16,
     pub passthrough: bool,
+    pub mixed: bool,             // two tracks are in it (a crossfade)
     pub samples: u16,            // length of this packet in samples per channel @ 48 kHz: 960 = 20 ms, 480 = 10 ms, 240 = 5 ms
+    pub track: u32,              // `Control::track_seq` when it was made: which track this is
     pub pos_ms: u64,             // media position of this packet (for playerUpdate)
     pub data: Box<[u8]>,         // at most MAX_PACKET bytes; a quarter of that is usual
 }
@@ -184,6 +186,11 @@ pub struct Control {
     pub position_ms: AtomicU64,  // producer-side position (ahead of playback by the buffer)
     pub played_ms: AtomicU64,    // consumer-side position (what listeners actually hear)
     pub finished: AtomicBool,
+    tail: AtomicU8,              // OPEN, or all is written and only the buffer is left (DRAINING), or that is over too (OVER)
+    opening: AtomicBool,         // a source is being opened: that may take much longer than audio may stay away later
+    from_ms: AtomicU64,          // where the track began, or was moved to: its position until something of it is heard
+    heard: AtomicU64,            // (track, epoch) of the packet that `played_ms` is about
+    ends: [AtomicU64; 2],        // (track, position) where the owner wants a track to end, 0 = nowhere. Even and odd tracks: the one before counts until it was heard
     pub error: Mutex<Option<String>>,
     // ---- crossfade / gapless
     pub next: Mutex<Option<NextTrack>>,
@@ -198,6 +205,11 @@ pub struct Control {
     pub on_handoff: Mutex<Option<HandoffCb>>,
     worker: OnceLock<std::thread::Thread>,   // the producer: it sleeps while the buffer is full
 }
+const OPEN: u8 = 0;
+const DRAINING: u8 = 1;
+const OVER: u8 = 2;
+const END_BITS: u32 = 48;   // of `Control::ends` for the position, the rest says which track
+
 impl Control {
     pub fn new() -> Arc<Self> {
         let ms = env_i("AW_CROSSFADE_MS", 0).clamp(0, crossfade::MAX_FADE_MS as i64) as u32;
@@ -205,6 +217,7 @@ impl Control {
         Arc::new(Self {
             stop: AtomicBool::new(false), paused: AtomicBool::new(false), seek_ms: AtomicI64::new(-1),
             epoch: AtomicU32::new(0), position_ms: AtomicU64::new(0), played_ms: AtomicU64::new(0), finished: AtomicBool::new(false),
+            tail: AtomicU8::new(OPEN), opening: AtomicBool::new(true), from_ms: AtomicU64::new(0), heard: AtomicU64::new(u64::MAX), ends: Default::default(),
             error: Mutex::new(None),
             next: Mutex::new(None), next_id: AtomicU32::new(0), held: AtomicBool::new(false), xfade_ms: AtomicU32::new(ms), xfade_smart: AtomicBool::new(smart),
             skip_fade: AtomicBool::new(false), track_seq: AtomicU32::new(0), len_hint_ms: AtomicU64::new(0),
@@ -217,6 +230,48 @@ impl Control {
     pub fn seek_to(&self, ms: i64) { self.seek_ms.store(ms.max(0), SeqCst); self.wake(); }
     pub fn set_paused(&self, on: bool) { self.paused.store(on, SeqCst); self.wake(); }
 
+    // ---- what is heard. The producer is about a second ahead of it, so after a hand-off or a seek the packets that go
+    // out are still those from before it for a while.
+    fn mark(track: u32, epoch: u32) -> u64 { (track as u64) << 32 | epoch as u64 }
+    /// consumer: this packet goes out now
+    pub fn hear(&self, p: &Packet) {
+        self.played_ms.store(p.pos_ms, Relaxed);
+        self.heard.store(Self::mark(p.track, p.epoch), Release);
+    }
+    /// Position of track number `track` (see `track_seq`) as the listener has it. While nothing of it was heard, or nothing
+    /// since a seek: where it is going to go on.
+    pub fn position_of(&self, track: u32) -> u64 {
+        let asked = self.seek_ms.load(SeqCst);
+        if asked >= 0 { return asked as u64; }
+        if self.heard.load(Acquire) == Self::mark(track, self.epoch.load(SeqCst)) { self.played_ms.load(Relaxed) } else { self.from_ms.load(Relaxed) }
+    }
+    /// the track begins there (call it before the producer starts)
+    pub fn begin_at(&self, ms: u64) { self.from_ms.store(ms, Relaxed); }
+    /// End track number `track` at this position, as if it were no longer than that. None = play all of it.
+    pub fn set_end(&self, track: u32, ms: Option<u64>) {
+        let most = (1u64 << END_BITS) - 1;
+        self.ends[track as usize & 1].store(ms.map_or(0, |ms| ((track & 0xFFFF) as u64) << END_BITS | ms.clamp(1, most)), SeqCst);
+        self.wake();
+    }
+    fn end_of(&self, track: u32) -> Option<u64> {
+        let e = self.ends[track as usize & 1].load(Relaxed);
+        (e != 0 && (e >> END_BITS) as u32 == track & 0xFFFF).then_some(e & ((1u64 << END_BITS) - 1))
+    }
+    /// consumer: the packet was made before the owner said where the track ends, and lies behind that
+    pub fn is_past_end(&self, p: &Packet) -> bool { !p.mixed && self.end_of(p.track).is_some_and(|e| p.pos_ms >= e) }
+    pub fn is_opening(&self) -> bool { self.opening.load(Relaxed) }
+    /// a source is being opened for as long as `f` runs
+    pub fn open_with<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.opening.store(true, Relaxed);
+        let r = f();
+        self.opening.store(false, Relaxed);
+        r
+    }
+    /// everything is written, what is left is in the buffer
+    pub fn is_draining(&self) -> bool { self.tail.load(SeqCst) != OPEN }
+    /// consumer: the buffer is empty. true = that was all of it: from now on the producer cannot go on any more
+    pub fn is_over(&self) -> bool { self.finished.load(Acquire) || matches!(self.tail.compare_exchange(DRAINING, OVER, SeqCst, SeqCst), Ok(_) | Err(OVER)) }
+
     /// queue (Some) or clear (None) the track that follows the current one
     pub fn set_next(&self, n: Option<NextTrack>) {
         let mut g = self.next_slot();
@@ -224,6 +279,8 @@ impl Control {
         *g = n;
         self.held.store(false, SeqCst);
         self.next_id.fetch_add(1, SeqCst);
+        drop(g);
+        self.wake();
     }
     fn next_slot(&self) -> std::sync::MutexGuard<'_, Option<NextTrack>> { self.next.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -422,6 +479,7 @@ struct Pipe {
     primed: bool,   // buffer has been full since the last start/seek
     idle: bool,     // buffer was full: refill only after `burst` frames have drained
     fresh: usize,   // packets since the start or the last seek
+    mixed: bool,    // a crossfade is going on
     cx_log: vlog::Throttle,   // complexity changes can come in bursts: log at most one per second
 }
 
@@ -463,7 +521,7 @@ impl Pipe {
 
     /// `samples` = length of this packet per channel: 960 (20 ms), 480 (10 ms) or 240 (5 ms)
     fn emit(&mut self, data: Box<[u8]>, passthrough: bool, samples: usize) -> bool {
-        let p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, samples: samples as u16, pos_ms: self.ctl.position_ms.load(Relaxed), data };
+        let p = Packet { epoch: self.ctl.epoch.load(Relaxed), len: data.len() as u16, passthrough, mixed: self.mixed, samples: samples as u16, track: self.ctl.track_seq.load(Relaxed), pos_ms: self.ctl.position_ms.load(Relaxed), data };
         self.stats.frames += 1;
         if passthrough { self.stats.passthrough_frames += 1; }
         self.pos_frac += (samples as f64 / 48.0) * self.tempo;
@@ -589,6 +647,26 @@ impl Pipe {
             if !self.feed(&tail) { return; }
         }
         self.let_go();
+    }
+
+    /// The track is over and nothing follows, but the listener has up to a second of it left: who asks for something in that
+    /// time (another place, a next track, a later end) is not too late. true = go on, false = it was heard to its end.
+    fn wait_for_more(&mut self, next_id: u32) -> bool {
+        self.flush_tail();
+        if !self.throttle { return false; }
+        let track = self.ctl.track_seq.load(Relaxed);
+        let end = self.ctl.end_of(track);
+        self.ctl.tail.store(DRAINING, SeqCst);
+        loop {
+            if self.ctl.stop.load(Relaxed) { return false; }
+            if self.ctl.seek_ms.load(SeqCst) >= 0 || self.ctl.next_id.load(SeqCst) != next_id || self.ctl.end_of(track) != end {
+                return self.ctl.tail.compare_exchange(DRAINING, OPEN, SeqCst, SeqCst).is_ok();
+            }
+            let left = framemode::ring_frames() - self.tx.slots();
+            if left == 0 || self.tx.is_abandoned() { return false; }
+            let nap = if self.ctl.paused.load(Relaxed) { 500 } else { (left as u64 * framemode::frame_ms() as u64).clamp(5, 500) };
+            std::thread::park_timeout(Duration::from_millis(nap));
+        }
     }
 }
 
@@ -1340,6 +1418,7 @@ enum FadeEnd {
     Done(Track),   // the incoming track, ready to continue
     Stopped,
     Aborted,       // a seek arrived in the first half: abandon the fade, the current track carries on
+    Broken(String),   // the incoming track cannot be read any more, and it was not the current one yet: that one carries on
 }
 
 fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, pipe: &mut Pipe, ctl: &Arc<Control>) -> Result<FadeEnd, String> {
@@ -1360,8 +1439,23 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
         // past the halfway point the new track is the one being played, so the seek is meant for that one
         if ctl.seek_ms.load(Relaxed) >= 0 { return Ok(if switched { FadeEnd::Done(inc) } else { FadeEnd::Aborted }); }
         let n = FRAME_SAMPLES.min(total - done);
-        if !o_eof && qo.len() < n * 2 { o_eof = out.fill(&mut qo, n)?; }
-        if !i_eof && qi.len() < n * 2 { i_eof = inc.fill(&mut qi, n)?; }
+        if !o_eof && qo.len() < n * 2 {
+            // it is on its way out: the new track does not end because the old one breaks off
+            o_eof = out.fill(&mut qo, n).unwrap_or_else(|e| {
+                tracing::warn!(easy = "", "crossfade: the old track broke off, the new one goes on: {e}");
+                true
+            });
+        }
+        if !i_eof && qi.len() < n * 2 {
+            i_eof = match inc.fill(&mut qi, n) {
+                Ok(end) => end,
+                Err(e) if switched => return Err(e),
+                Err(e) => {
+                    let rest: Vec<f32> = ceiling.end().into_iter().chain(qo).collect();
+                    return Ok(if pipe.feed(&rest) { FadeEnd::Broken(e) } else { FadeEnd::Stopped });
+                }
+            };
+        }
         take(&mut qo, &mut bo[..n * 2]);
         take(&mut qi, &mut bi[..n * 2]);
         mix_block(&bo[..n * 2], &bi[..n * 2], &mut bm[..n * 2], done, total, pl.in_gain);
@@ -1372,7 +1466,9 @@ fn run_fade(out: &mut Track, mut inc: Track, pl: crossfade::Plan, manual: bool, 
         if !switched && done * 2 >= total {
             switched = true;
             let ahead_ms = (qi.len() / 2 + ceiling.held_frames()) as u64 * 1000 / 48_000;
-            ctl.position_ms.store(inc.pos_ms().saturating_sub(ahead_ms), Relaxed);
+            let at = inc.pos_ms().saturating_sub(ahead_ms);
+            ctl.position_ms.store(at, Relaxed);
+            ctl.from_ms.store(at, Relaxed);
             ctl.cur_len_ms.store(inc.len_ms.unwrap_or(0), Relaxed);
             pipe.pos_frac = 0.0;
             ctl.track_seq.fetch_add(1, SeqCst);
@@ -1419,12 +1515,12 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
     let hint0 = ctl.len_hint_ms.load(Relaxed);
     let hint0 = (hint0 > 0).then_some(hint0);
     // as fast as possible = a benchmark: that measures the encoder
-    let mut cur = if throttle { Track::open_shared(&input, start_ms, hint0, chain.lock().unwrap_or_else(|e| e.into_inner()).only_volume()) } else { Track::open(&input, start_ms, hint0) }?;
+    let mut cur = ctl.open_with(|| if throttle { Track::open_shared(&input, start_ms, hint0, chain.lock().unwrap_or_else(|e| e.into_inner()).only_volume()) } else { Track::open(&input, start_ms, hint0) })?;
     ctl.cur_len_ms.store(cur.len_ms.unwrap_or(0), Relaxed);
 
     let mut pipe = Pipe {
         chain, enc: OpusEnc::new()?, acc: Vec::with_capacity(FRAME_SAMPLES * 8), fs: framemode::frame_samples(), fbuf: [0.0; FRAME_SAMPLES * 2],
-        tx, ctl: ctl.clone(), throttle, peaks: cpushare::max().then(crossfade::Ceiling::of_songs), stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, primed: false, cx_log: vlog::Throttle::new(),
+        tx, ctl: ctl.clone(), throttle, peaks: cpushare::max().then(crossfade::Ceiling::of_songs), stats: Stats::default(), cx: cfg().complexity, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, mixed: false, primed: false, cx_log: vlog::Throttle::new(),
     };
     pipe.stats.codec = cur.codec.clone();
     pipe.stats.source_rate = cur.source_rate;
@@ -1442,6 +1538,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
     let stat_every = vlog::stats_interval();
     let mut stat_at = Instant::now();
     let mut last_mode: Option<Mode> = None;
+    let mut ran_out = false;   // `cur` has nothing more to read
 
     'play: loop {
         if ctl.stop.load(Relaxed) { break; }
@@ -1455,13 +1552,15 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     cached_next.is_some(), pref.is_some(), ready.is_some());
             }
         }
-        let s = ctl.seek_ms.swap(-1, SeqCst);
+        let s = ctl.seek_ms.load(SeqCst);
         if s >= 0 {
             let t_seek = Instant::now();
             tracing::debug!("seek requested: {} ms -> {s} ms", ctl.position_ms.load(Relaxed));
-            match cur.seek(s) {
+            match ctl.open_with(|| cur.seek(s)) {
                 Ok(()) => {
                     tracing::debug!("seek to {s} ms done in {} ms", t_seek.elapsed().as_millis());
+                    ran_out = false;
+                    ctl.from_ms.store(s as u64, Relaxed);
                     ctl.epoch.fetch_add(1, SeqCst);
                     ctl.position_ms.store(s as u64, Relaxed);
                     pipe.acc.clear();
@@ -1473,6 +1572,9 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                 }
                 Err(e) => tracing::warn!(easy = %say!(en: "Cannot jump to {to} in this song, it plays on", th: "เลื่อนไปที่ {to} ไม่ได้ จะเล่นต่อจากเดิม", es: "No se puede saltar a {to}, la canción sigue donde estaba", to = crate::say::length(s.max(0) as u64)), "seek to {s} ms refused, still playing from the old position: {e}"),
             }
+            // only now: until here the player says that it is on its way there. Asked for another place meanwhile: that is next
+            let _ = ctl.seek_ms.compare_exchange(s, -1, SeqCst, SeqCst);
+            continue;
         }
 
         // ---- what is queued next?
@@ -1493,7 +1595,10 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         let xf_eff = if manual { xf.max(crossfade::MIN_FADE_MS) } else { xf };
         // on a small host and in the light mode the first seconds are not decoded only to cut off some silence
         let analyse = smart && (xf_eff > 0 || !cpushare::thrifty());
-        let remaining_ms = cur.len_ms.map(|l| l.saturating_sub(cur.pos_ms()));
+        // the owner may want it to end sooner (`set_end`)
+        let end_ms = ctl.end_of(ctl.track_seq.load(Relaxed));
+        let len_ms = match (cur.len_ms, end_ms) { (Some(l), Some(e)) => Some(l.min(e)), (l, e) => l.or(e) };
+        let remaining_ms = len_ms.map(|l| l.saturating_sub(cur.pos_ms()));
 
         // ---- start the loader shortly before it is needed
         if let Some(nt) = cached_next.as_ref() {
@@ -1529,7 +1634,7 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         let mut warm = false;
         if tracking {
             let len_in = ready.as_ref().and_then(|r| r.len_ms).or(cached_next.as_ref().and_then(|n| n.len_ms));
-            let pl = plan(&PlanIn { requested_ms: xf_eff, smart, manual: false, silence_cut: false, len_out_ms: cur.len_ms, len_in_ms: len_in,
+            let pl = plan(&PlanIn { requested_ms: xf_eff, smart, manual: false, silence_cut: false, len_out_ms: len_ms, len_in_ms: len_in,
                                     rms_out_db: level.db(), rms_in_db: ready.as_ref().map(|r| r.rms_in_db).unwrap_or(-120.0) });
             pl_ms = pl.frames as u64 / 48;
             warm = remaining_ms.map(|r| r <= pl_ms + WARM_MS).unwrap_or(false);
@@ -1543,13 +1648,17 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
         if let Some((man, sil)) = go {
             if let (Some(inc), Some(nt)) = (ready.take(), cached_next.clone()) {
                 let Some(claimed) = ctl.claim_next(cached_id) else { continue };   // replaced just now: look again
-                let pl = plan(&PlanIn { requested_ms: xf_eff, smart, manual: man, silence_cut: sil, len_out_ms: cur.len_ms, len_in_ms: inc.len_ms,
+                let pl = plan(&PlanIn { requested_ms: xf_eff, smart, manual: man, silence_cut: sil, len_out_ms: len_ms, len_in_ms: inc.len_ms,
                                         rms_out_db: level.db(), rms_in_db: inc.rms_in_db });
                 tracing::debug!("crossfade: {} -> {}: {} ms (manual={man}, silence cut={sil}), {:?} ms of the old track left, levels old {:.1} dB / new {:.1} dB, new track gain {:.2}",
                     cur.label, inc.label, pl.frames / 48, remaining_ms, level.db(), inc.rms_in_db, pl.in_gain);
                 let t_fade = Instant::now();
-                match run_fade(&mut cur, inc, pl, man, &mut pipe, &ctl)? {
+                pipe.mixed = true;
+                let ended = run_fade(&mut cur, inc, pl, man, &mut pipe, &ctl);
+                pipe.mixed = false;
+                match ended? {
                     FadeEnd::Done(mut t) => {
+                        ran_out = false;
                         tracing::debug!("crossfade finished in {} ms, now playing {}", t_fade.elapsed().as_millis(), t.label);
                         last_mode = None;
                         pipe.stats.crossfades += 1;
@@ -1562,6 +1671,11 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     FadeEnd::Aborted => {
                         tracing::debug!("crossfade: aborted after {} ms by a seek", t_fade.elapsed().as_millis());
                         if !ctl.unclaim_next(nt, claimed, man) { if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Dropped); } }
+                    }
+                    FadeEnd::Broken(e) => {
+                        tracing::warn!(easy = "", "crossfade: the next track broke off after {} ms, the current one goes on: {e}", t_fade.elapsed().as_millis());
+                        last_mode = None;
+                        if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); }
                     }
                 }
                 continue;
@@ -1584,7 +1698,10 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
             };
             tracing::debug!("track {}: opus {}: {why}", cur.label, match mode { Mode::Pass => "PASSTHROUGH", Mode::Warm => "WARM passthrough", Mode::Decode => "DECODE + re-encode" });
         }
-        match cur.next(mode)? {
+        let at = cur.pos_ms();
+        let mut item = if ran_out || end_ms.is_some_and(|e| at >= e) { Item::Eof } else { cur.next(mode)? };
+        if let (Item::Pcm(v), Some(e)) = (&mut item, end_ms) { v.truncate((e - at).saturating_mul(96) as usize); }
+        match item {
             Item::Pcm(v) => {
                 if tracking { level.push(&v); quiet.push(&v); }
                 if !pipe.feed(&v) { break; }
@@ -1600,13 +1717,21 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
             Item::Eof => {
                 // end of this track: gapless hand-off if something is queued, otherwise we are done
                 tracing::debug!("end of {} at {} ms ({} frames decoded), next queued={}, next ready={}", cur.label, cur.pos_ms(), cur.frames, cached_next.is_some(), ready.is_some());
+                // Not a moment of sound came out of it. That is a broken track, not one that was played: as one to repeat it would
+                // go round without a pause, asking its host again each time
+                if cur.frames == 0 && cur.start_ms == 0 && end_ms.is_none() { return Err("there is no sound in this file".into()); }
+                // an end that the owner has set can still be moved
+                ran_out = !end_ms.is_some_and(|e| cur.pos_ms() >= e);
                 let loaded = loop {
-                    let Some(nt) = cached_next.clone() else { break 'play };
+                    let Some(nt) = cached_next.clone() else { if pipe.wait_for_more(cached_id) { continue 'play } else { break 'play } };
+                    // what is heard is still this track: a seek is meant for it
+                    if ctl.seek_ms.load(SeqCst) >= 0 { continue 'play; }
+                    ctl.opening.store(true, Relaxed);
                     let loaded = match (ready.take(), pref.take()) {
                         (Some(t), _) => Ok(t),
                         // it is being loaded already: that is done sooner than to begin again
                         (None, Some(rx)) => {
-                            let current = || !ctl.stop.load(Relaxed) && ctl.next_id.load(SeqCst) == cached_id;
+                            let current = || !ctl.stop.load(Relaxed) && ctl.next_id.load(SeqCst) == cached_id && ctl.seek_ms.load(SeqCst) < 0;
                             loop {
                                 match rx.recv_timeout(Duration::from_millis(50)) {
                                     Ok(r) => break r,
@@ -1621,6 +1746,8 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                             Ok(t)
                         }),
                     };
+                    ctl.opening.store(false, Relaxed);
+                    if ctl.seek_ms.load(SeqCst) >= 0 { continue 'play; }
                     if ctl.claim_next(cached_id).is_some() { break loaded; }
                     // opening takes a while: the owner stopped us or queued something else meanwhile
                     if ctl.stop.load(Relaxed) { break 'play; }
@@ -1635,9 +1762,11 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                         // for ever and the packets of the new track could never be forwarded
                         if t.opus_dec.is_some() && framemode::allow_passthrough() { pipe.flush_tail(); }
                         cur = t;
+                        ran_out = false;
                         pipe.stats.handoffs += 1;
                         pipe.pos_frac = 0.0;
                         ctl.position_ms.store(cur.pos_ms(), Relaxed);
+                        ctl.from_ms.store(cur.pos_ms(), Relaxed);
                         ctl.cur_len_ms.store(cur.len_ms.unwrap_or(0), Relaxed);
                         ctl.track_seq.fetch_add(1, SeqCst);
                         if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Natural); }
@@ -1646,7 +1775,8 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
                     Err(e) => {
                         tracing::warn!(easy = "", "hand-off to the next track failed: {e}");
                         if let Some(cb) = ctl.handoff_cb() { cb(Handoff::Failed(e)); }
-                        break;
+                        // the owner may have put another one in its place
+                        continue;
                     }
                 }
             }
@@ -1672,6 +1802,63 @@ pub fn spawn(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
 mod skip_tests {
     use super::*;
     use std::io::{Read, Write};
+
+    /// a file that cannot be read any further after so many packets
+    struct Breaks(Box<dyn FormatReader>, u32);
+    impl FormatReader for Breaks {
+        fn try_new(_: MediaSourceStream, _: &FormatOptions) -> symphonia::core::errors::Result<Self> { unimplemented!() }
+        fn cues(&self) -> &[symphonia::core::formats::Cue] { self.0.cues() }
+        fn metadata(&mut self) -> symphonia::core::meta::Metadata<'_> { self.0.metadata() }
+        fn seek(&mut self, m: SeekMode, to: SeekTo) -> symphonia::core::errors::Result<symphonia::core::formats::SeekedTo> { self.0.seek(m, to) }
+        fn tracks(&self) -> &[symphonia::core::formats::Track] { self.0.tracks() }
+        fn next_packet(&mut self) -> symphonia::core::errors::Result<symphonia::core::formats::Packet> {
+            if self.1 == 0 { return Err(SymError::IoError(std::io::Error::other("reset by peer"))); }
+            self.1 -= 1;
+            self.0.next_packet()
+        }
+        fn into_inner(self: Box<Self>) -> MediaSourceStream { unimplemented!() }
+    }
+
+    /// A 2 s fade from one track into another. One of them breaks off after so many ms. (how the fade ended, ms of sound, hand-offs)
+    fn fade_with_a_break(old_ms: Option<u32>, new_ms: Option<u32>) -> (String, u64, u32) {
+        let url = serve(4);
+        let open = |breaks: Option<u32>| {
+            let mut t = Track::open(&Input::Url(url.clone()), 0, None).unwrap();
+            let frames = match t.format.next_packet() { Ok(p) => p.dur() as u32, Err(e) => panic!("{e}") };
+            if let Some(ms) = breaks { t.format = Box::new(Breaks(std::mem::replace(&mut t.format, Box::new(Breaks(Track::open(&Input::Url(url.clone()), 0, None).unwrap().format, 0))), ms * 48 / frames)); }
+            t
+        };
+        let (mut a, b) = (open(old_ms), open(new_ms));
+        let ctl = Control::new();
+        let (tx, mut rx) = packet_ring();
+        let mut pipe = Pipe {
+            chain: Arc::new(Mutex::new(crate::dsp::FilterChain::new(48000))), enc: OpusEnc::new().unwrap(), acc: Vec::new(), fs: FRAME_SAMPLES, fbuf: [0.0; FRAME_SAMPLES * 2],
+            tx, ctl: ctl.clone(), throttle: false, peaks: None, stats: Stats::default(), cx: 0, healthy: 0, tsbuf: Vec::new(), tempo: 1.0, pos_frac: 0.0, idle: false, fresh: 0, mixed: true, primed: false, cx_log: vlog::Throttle::new(),
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        let sound = std::thread::spawn(move || {
+            let mut ms = 0;
+            loop { match rx.pop() { Ok(p) => ms += p.samples as u64 / 48, Err(_) if d.load(SeqCst) => return ms, Err(_) => std::thread::sleep(Duration::from_millis(1)) } }
+        });
+        let pl = plan(&PlanIn { requested_ms: 2_000, smart: false, manual: false, silence_cut: false, len_out_ms: None, len_in_ms: None, rms_out_db: -20.0, rms_in_db: -20.0 });
+        let end = match run_fade(&mut a, b, pl, false, &mut pipe, &ctl) {
+            Ok(FadeEnd::Done(_)) => "done".to_string(), Ok(FadeEnd::Broken(e)) => format!("new one broken: {e}"), Err(e) => format!("error: {e}"), Ok(_) => "stopped".into(),
+        };
+        done.store(true, SeqCst);
+        (end, sound.join().unwrap(), ctl.track_seq.load(SeqCst))
+    }
+
+    #[test]
+    fn a_track_that_breaks_off_in_a_fade_takes_only_itself_along() {
+        // the old one is on its way out: before and after the hand-off the new one goes on
+        for ms in [500, 1_500] { assert_eq!(fade_with_a_break(Some(ms), None), ("done".into(), 2_000, 1), "the old one after {ms} ms"); }
+        // the new one before it is the current one: that stays what it is
+        let (end, ms, n) = fade_with_a_break(None, Some(500));
+        assert!(end.starts_with("new one broken: demux") && (400..=600).contains(&ms) && n == 0, "{end} {ms} {n}");
+        let (end, _, n) = fade_with_a_break(None, Some(1_500));
+        assert!(end.starts_with("error: demux") && n == 1, "{end} {n}");
+    }
 
     /// a mono WAV whose sample value says in which second it lies, served with range requests
     fn serve(seconds: u32) -> String {
