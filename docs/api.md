@@ -13,7 +13,11 @@ ends all links. A link that does not work any more answers `403`.
 The password in the URL (`?key=<password>`) is not accepted: URLs end up in proxy logs and browser histories.
 `AW_HIFI_URL_KEY=on` allows it again for `/hifi/stream`, for a client that cannot be changed.
 
-Too many wrong passwords from one address: `429` with `Retry-After`.
+Too many wrong passwords from one address: `429` with `Retry-After`. An IPv6 address counts together with its whole /64.
+Too many logins at once right after a start: `503` with `Retry-After`. It says nothing about the password, just try again.
+
+A connection has to send its first request within 20 seconds, and is closed after 150 seconds without another one (a
+WebSocket is not). When all `/hifi/stream` slots are taken, a listener who has stopped taking data loses its slot.
 
 ## Errors
 Every 4xx / 5xx answer (except answers passed through from remote plugins):

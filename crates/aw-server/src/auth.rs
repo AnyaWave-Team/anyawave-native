@@ -39,7 +39,7 @@ use argon2::{password_hash::PasswordHash, Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}, Mutex, OnceLock};
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 
@@ -90,7 +90,33 @@ enum Method {
         phc: String,
         fast: OnceLock<[u8; 32]>,
         slow_gate: Mutex<()>,
+        /// logins at the gate, the one inside too
+        waiting: AtomicUsize,
     },
+}
+
+/// Logins that may wait for the slow check. It takes 0.1 s and more each, one after the other: with more of them the right
+/// password would wait for minutes behind the wrong ones.
+const MAX_WAITING: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Login {
+    Right,
+    Wrong,
+    /// not looked at: too many are waiting. It says nothing about the password.
+    Busy,
+}
+
+/// one of the places at the gate, free again when dropped
+struct Place<'a>(&'a AtomicUsize);
+impl<'a> Place<'a> {
+    fn take(n: &'a AtomicUsize) -> Option<Self> {
+        let p = Place(n);
+        (n.fetch_add(1, SeqCst) < MAX_WAITING).then_some(p)
+    }
+}
+impl Drop for Place<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
 }
 
 pub struct Auth {
@@ -194,7 +220,7 @@ impl Auth {
     fn build_hash(pepper: Vec<u8>, phc: String) -> Self {
         Self {
             session_key: new_session_key(),
-            method: Method::Argon2 { pepper, phc, fast: OnceLock::new(), slow_gate: Mutex::new(()) },
+            method: Method::Argon2 { pepper, phc, fast: OnceLock::new(), slow_gate: Mutex::new(()), waiting: AtomicUsize::new(0) },
         }
     }
 
@@ -206,32 +232,33 @@ impl Auth {
 
     /// Check a presented password (constant-time compare).
     /// Plain mode: one HMAC. Hash mode: Argon2id on the first correct login only, then one HMAC.
-    pub fn check(&self, presented: &str) -> bool {
+    pub fn login(&self, presented: &str) -> Login {
+        let answer = |right: bool| if right { Login::Right } else { Login::Wrong };
         if presented.is_empty() || presented.len() > MAX_PRESENTED {
-            return false;
+            return Login::Wrong;
         }
         // Both sides are 32-byte keyed digests, so the compare time does not depend on the password length.
         let f = fast_digest(&self.session_key, presented.as_bytes());
         match &self.method {
-            Method::Plain { digest } => bool::from(f.as_slice().ct_eq(digest.as_slice())),
-            Method::Argon2 { pepper, phc, fast, slow_gate } => {
-                if let Some(known) = fast.get() {
-                    return bool::from(f.as_slice().ct_eq(known.as_slice()));
-                }
+            Method::Plain { digest } => answer(f.as_slice().ct_eq(digest.as_slice()).into()),
+            Method::Argon2 { pepper, phc, fast, slow_gate, waiting } => {
+                let known = || fast.get().map(|k| answer(f.as_slice().ct_eq(k.as_slice()).into()));
+                if let Some(a) = known() { return a; }
                 // Slow path (nobody has logged in correctly yet): one Argon2 run at a time.
-                let _gate = slow_gate.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(known) = fast.get() {
-                    return bool::from(f.as_slice().ct_eq(known.as_slice()));
-                }
-                if run_blocking(|| verify_argon2(pepper, phc, presented)) {
-                    let _ = fast.set(f);
-                    true
-                } else {
-                    false
-                }
+                let Some(_place) = Place::take(waiting) else { return Login::Busy };
+                // to wait at the gate blocks as much as the check does
+                run_blocking(|| {
+                    let _gate = slow_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(a) = known() { return a; }
+                    let right = verify_argon2(pepper, phc, presented);
+                    if right { let _ = fast.set(f); }
+                    answer(right)
+                })
             }
         }
     }
+
+    pub fn check(&self, presented: &str) -> bool { self.login(presented) == Login::Right }
 }
 
 // ------------------------------------------------------------------ startup
@@ -403,6 +430,24 @@ mod tests {
         assert!(a.check("correct horse battery staple!")); // slow path, right -> cached
         assert!(a.check("correct horse battery staple!")); // fast path
         assert!(!a.check("correct horse battery staple?")); // fast path, wrong
+    }
+
+    #[test]
+    fn only_a_few_wait_for_the_slow_check() {
+        let a = make("", "correct horse battery staple!");
+        let Method::Argon2 { waiting, slow_gate, .. } = &a.method else { unreachable!() };
+        std::thread::scope(|s| {
+            // the check is under way, and all places are taken
+            let gate = slow_gate.lock().unwrap();
+            let all: Vec<_> = (0..MAX_WAITING).map(|_| s.spawn(|| a.login("wrong"))).collect();
+            let t = Instant::now();
+            while waiting.load(SeqCst) < MAX_WAITING && t.elapsed().as_secs() < 5 { std::thread::yield_now(); }
+            assert_eq!(a.login("correct horse battery staple!"), Login::Busy);
+            drop(gate);
+            for w in all { assert_eq!(w.join().unwrap(), Login::Wrong); }
+        });
+        assert_eq!(waiting.load(SeqCst), 0);
+        assert_eq!(a.login("correct horse battery staple!"), Login::Right);
     }
 
     #[test]

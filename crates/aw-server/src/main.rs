@@ -47,8 +47,10 @@ mod codec;
 mod eventlog;
 mod filters;
 mod hifilink;
+mod hifiout;
 mod logging;
 mod plugins;
+mod serve;
 mod xfade;
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -117,6 +119,7 @@ struct App {
     auth: auth::Auth,
     hifi_max: usize,                            // AW_HIFI_MAX (default 2): concurrent /hifi/stream encodes
     hifi_slots: Arc<tokio::sync::Semaphore>,
+    hifi_wanted: Arc<hifiout::Wanted>,
     hifi_links: hifilink::Links,
     hifi_url_key: bool,                         // AW_HIFI_URL_KEY: /hifi/stream takes the password as ?key= too
     max_players: usize,                         // AW_MAX_PLAYERS (0 = no limit)
@@ -173,9 +176,11 @@ fn emit(s: &Session, v: Value) {
     plugins::publish_event(&v);   // remote plugins that asked for this event (never blocks)
     let _ = s.events.send(v.to_string());
 }
-fn authed(app: &App, h: &HeaderMap) -> bool {
-    let presented = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    app.auth.check(presented)
+fn presented(h: &HeaderMap) -> &str { h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("") }
+fn authed(app: &App, h: &HeaderMap) -> bool { app.auth.check(presented(h)) }
+/// too many wait for the first login: neither right nor wrong, and not counted by the wrong-password lock
+fn login_busy() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, [("Retry-After", "2")], Json(json!({"error": "too many logins at once, try again in a moment"}))).into_response()
 }
 fn unauthorized() -> (StatusCode, Json<Value>) { (StatusCode::UNAUTHORIZED, Json(json!({"error":"Unauthorized"}))) }
 
@@ -296,6 +301,7 @@ async fn serve(core: Option<String>) {
         auth,
         hifi_max,
         hifi_slots: Arc::new(tokio::sync::Semaphore::new(hifi_max)),
+        hifi_wanted: Arc::default(),
         hifi_links: hifilink::Links::new(),
         hifi_url_key,
         max_players,
@@ -305,30 +311,31 @@ async fn serve(core: Option<String>) {
     let r = Router::new()
         .route("/version", get(|| async { format!("{API_VERSION}-anyawave") }))
         .route("/health", get(|| async { "ok" }))   // no login, no details: for Render health checks / uptime monitors
-        .route("/v4/info", get(info))
-        .route("/v4/stats", get(stats))
-        .route("/v4/loadtracks", get(load_tracks).post(api::load_batch).route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
-        .route("/v4/decodetrack", get(decode_track))
+        // the password first, for all of them: before anything that was sent along is read
         .merge(Router::new()
+            .route("/v4/info", get(info))
+            .route("/v4/stats", get(stats))
+            .route("/v4/loadtracks", get(load_tracks).post(api::load_batch))
+            .route("/v4/decodetrack", get(decode_track))
             .route("/v4/decodetracks", axum::routing::post(api::decode_tracks))
             .route("/v4/routeplanner/status", get(api::routeplanner_status))
             .route("/v4/routeplanner/free/address", axum::routing::post(api::routeplanner_free))
             .route("/v4/routeplanner/free/all", axum::routing::post(api::routeplanner_free))
             .route("/metrics", get(metrics))
             .route("/v4/filters", get(|| async { Json(filters::schema()) }))
+            .route("/v4/websocket", get(ws))
+            .route("/v4/plugins/:name/*rest", axum::routing::any(plugin_proxy))   // custom REST of remote plugins (docs/plugin-protocol.md)
+            .route("/v4/sessions/:sid", patch(patch_session))
+            .route("/v4/sessions/:sid/players", get(list_players))
+            .route("/v4/sessions/:sid/players/:gid", get(get_player).patch(update_player).delete(delete_player))
+            .route("/v4/sessions/:sid/players/:gid/queue", get(queue::get).post(queue::add).patch(queue::patch).delete(queue::clear))
+            .route("/v4/sessions/:sid/players/:gid/queue/:item", axum::routing::delete(queue_remove).post(queue::action))
+            .route("/hifi/tiers", get(hifi_tiers))
+            .route("/hifi/link", get(hifi_link))
+            .merge(diagnostics())
             .route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
-        .route("/v4/websocket", get(ws))
-        .route("/v4/plugins/:name/*rest", axum::routing::any(plugin_proxy))   // custom REST of remote plugins (docs/plugin-protocol.md)
-        .route("/v4/sessions/:sid", patch(patch_session))
-        .route("/v4/sessions/:sid/players", get(list_players))
-        .route("/v4/sessions/:sid/players/:gid", get(get_player).patch(update_player).delete(delete_player))
-        .route("/v4/sessions/:sid/players/:gid/queue", get(queue::get).post(queue::add).patch(queue::patch).delete(queue::clear))
-        .route("/v4/sessions/:sid/players/:gid/queue/:item", axum::routing::delete(queue_remove).post(queue::action))
-        .route("/hifi/tiers", get(hifi_tiers).route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
-        .route("/hifi/link", get(hifi_link).route_layer(axum::middleware::from_fn_with_state(app.clone(), require_auth)))
-        .route("/hifi/stream", get(hifi_stream))
+        .route("/hifi/stream", get(hifi_stream))   // or with a signed link: see may_stream
         .merge(v5::router(app.clone()))
-        .merge(diagnostics())
         .with_state(app.clone())
         // wrong passwords (any 401) are counted per address; too many -> 429 for a while
         .layer(axum::middleware::from_fn(authguard::login_guard))
@@ -339,6 +346,8 @@ async fn serve(core: Option<String>) {
             &say!(en: "Port {port} cannot be used ({e})", th: "ใช้พอร์ต {port} ไม่ได้ ({e})", es: "No se puede usar el puerto {port} ({e})"),
             &say!(en: "close the other program on this port, or set PORT to another number", th: "ปิดโปรแกรมอื่นที่ใช้พอร์ตนี้ หรือตั้ง PORT เป็นเลขอื่น", es: "cierra el otro programa en ese puerto o pon otro número en PORT")),
     };
+    let limits = serve::limits();
+    bootlog::ok("Connections", &format!("{} at once, closed after {} s without a first request", limits.most, limits.first.as_secs()));
     bootlog::ready(&addr);
     tokio::spawn(give_memory_back());
     // Render stops the old instance with SIGTERM on every deploy: close voice connections and stop the audio
@@ -356,16 +365,15 @@ async fn serve(core: Option<String>) {
             std::process::exit(0);
         });
     }
-    if let Err(e) = axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
-        bootlog::fatal("HTTP server", &format!("stopped with an error: {e}"), "check the log lines above this one.",
-            &say!(en: "The server stopped with an error: {e}", th: "เซิร์ฟเวอร์หยุดเพราะข้อผิดพลาด: {e}", es: "El servidor se detuvo por un error: {e}"),
-            &say!(en: "look at the lines above this one", th: "ดูบรรทัดก่อนหน้านี้", es: "mira las líneas anteriores"));
-    }
+    serve::run(l, r, limits).await;
 }
 
 async fn require_auth(State(app): State<Arc<App>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if !authed(&app, req.headers()) { return unauthorized().into_response(); }
-    next.run(req).await
+    match app.auth.login(presented(req.headers())) {
+        auth::Login::Right => next.run(req).await,
+        auth::Login::Wrong => unauthorized().into_response(),
+        auth::Login::Busy => login_busy(),
+    }
 }
 
 // ------------------------------------------------------------------ simple endpoints
@@ -1097,16 +1105,6 @@ fn probe(url: String, secs: u64) -> Value {
 }
 
 // ------------------------------------------------------------------ hi-fi output (HTTP, not Discord)
-struct ChanWriter(tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>);
-impl std::io::Write for ChanWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.blocking_send(Ok(Bytes::copy_from_slice(buf)))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client closed"))?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-}
-
 async fn hifi_tiers() -> Json<Value> {
     Json(tokio::task::spawn_blocking(hifi::describe).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
 }
@@ -1130,25 +1128,29 @@ async fn hifi_link(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, 
 
 /// Who may open /hifi/stream: the Authorization header, or a link from /hifi/link. A link that does not work answers 403,
 /// not 401: nobody guesses a password with it, so it must not count for the wrong-password lock.
-fn may_stream(app: &App, h: &HeaderMap, q: &HashMap<String, String>) -> Result<(), (StatusCode, &'static str)> {
+fn may_stream(app: &App, h: &HeaderMap, q: &HashMap<String, String>) -> Result<(), Response> {
     const HOW: &str = "send the password in the Authorization header, or open a link from /hifi/link";
-    let ok = if h.contains_key("authorization") { authed(app, h) }
+    let password = if h.contains_key("authorization") { presented(h) }
         else if q.contains_key("sig") {
             if app.hifi_links.good(q, now_ms() / 1000) { return Ok(()); }
-            return Err((StatusCode::FORBIDDEN, "this link has run out, was changed, or is from before a restart: get a new one from /hifi/link"));
+            return Err((StatusCode::FORBIDDEN, "this link has run out, was changed, or is from before a restart: get a new one from /hifi/link").into_response());
         }
         else if let Some(key) = q.get("key") {
-            if !app.hifi_url_key { return Err((StatusCode::FORBIDDEN, "the password is not accepted in the URL (?key=): use the Authorization header or a link from /hifi/link")); }
-            app.auth.check(key)
+            if !app.hifi_url_key { return Err((StatusCode::FORBIDDEN, "the password is not accepted in the URL (?key=): use the Authorization header or a link from /hifi/link").into_response()); }
+            key
         }
-        else { false };
-    if ok { Ok(()) } else { Err((StatusCode::UNAUTHORIZED, HOW)) }
+        else { "" };
+    match app.auth.login(password) {
+        auth::Login::Right => Ok(()),
+        auth::Login::Wrong => Err((StatusCode::UNAUTHORIZED, HOW).into_response()),
+        auth::Login::Busy => Err(login_busy()),
+    }
 }
 
 /// GET /hifi/stream?url=<audio url>&tier=efficient|high|lossless|hires|studio
 ///                 [&format=flac|alac|wav] [&t=<start seconds>] [&filters=<url-encoded filters JSON>]
 async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(no) = may_stream(&app, &h, &q) { return no.into_response(); }
+    if let Err(no) = may_stream(&app, &h, &q) { return no; }
     let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, "missing &url=").into_response() };
     let Some(tier) = tier_of(&q) else { return BAD_TIER.into_response() };
     let fmt = match q.get("format").map(|s| s.as_str()) {
@@ -1166,6 +1168,7 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
     let permit = match app.hifi_slots.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
+            app.hifi_wanted.note();   // a listener that takes nothing any more makes room, see hifiout.rs
             return Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .header("Retry-After", "5")
@@ -1174,8 +1177,9 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
         }
     };
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-    let tx2 = tx.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<hifiout::Piece>(8);
+    let out = hifiout::Out::new(tx, app.hifi_wanted.clone(), ct);
+    let cut = out.cut();
     // The light and the max mode send MP3 as it is too. So they have to see the source before they can say what comes
     let (told, kind) = if hifi::mp3_as_it_is() && tier == Tier::High {
         let (t, k) = tokio::sync::oneshot::channel();
@@ -1187,14 +1191,13 @@ async fn hifi_stream(State(app): State<Arc<App>>, h: HeaderMap, Query(q): Query<
             Box::new(move |c: &mut FilterChain| filters::apply(c, &f, 100)) as hifi::Configure
         });
         let opts = Opts { tier, fmt, start_ms, configure, told };
-        match hifi::stream(&url, opts, Box::new(ChanWriter(tx2.clone()))) {
+        match hifi::stream(&url, opts, Box::new(out.clone())) {
             Ok(i) => tracing::info!(icon = "🎧", easy = %say!(en: "Hi-fi stream finished ({size})", th: "ส่งเสียง Hi-fi จบแล้ว ({size})", es: "Transmisión hi-fi terminada ({size})", size = aw_engine::vlog::bytes(i.bytes_out)), "hifi done: {}->{} Hz, {} ch, {} bytes, filtered={}", i.in_rate, i.out_rate, i.channels, i.bytes_out, i.filtered),
-            Err(e) => { tracing::warn!(icon = "❌", easy = %say!(en: "Hi-fi stream failed: {why}", th: "ส่งเสียง Hi-fi ไม่สำเร็จ: {why}", es: "Falló la transmisión hi-fi: {why}", why = say::why(&e.to_string())), "hifi failed: {e}"); let _ = tx2.blocking_send(Err(std::io::Error::other(e))); }
+            Err(e) => { tracing::warn!(icon = "❌", easy = %say!(en: "Hi-fi stream failed: {why}", th: "ส่งเสียง Hi-fi ไม่สำเร็จ: {why}", es: "Falló la transmisión hi-fi: {why}", why = say::why(&e.to_string())), "hifi failed: {e}"); out.send(Err(std::io::Error::other(e))); }
         }
     });
-    drop(tx);
     if let Some(k) = kind { if let Ok(k) = k.await { (ct, label) = k; } }
-    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }));
+    let body = hifiout::body(rx, cut);
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", ct)

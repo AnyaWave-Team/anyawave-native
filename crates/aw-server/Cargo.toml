@@ -13,6 +13,8 @@ tracing.workspace = true
 futures-util.workspace = true
 tower = { version = "0.5", features = ["util"] }   # runs WebSocket requests through the REST router
 axum = { version = "0.7", features = ["ws"] }
+hyper = { version = "1", features = ["server", "http1"] }   # serve.rs: connections with a time limit (axum uses the same two)
+hyper-util = { version = "0.1", features = ["tokio"] }
 tracing-subscriber = "0.3"
 base64 = "0.22"
 ureq = "2"        # plugins: HTTP (same version as aw-engine)
