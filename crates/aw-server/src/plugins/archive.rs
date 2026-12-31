@@ -146,7 +146,7 @@ fn files(id: &str, v: &Value) -> Vec<Cand> {
         let duration_ms = length_ms(&f["length"])?;
         // the usual modes take what comes first
         let low = if cpushare::max() { grade(f, duration_ms) } else { 0 };
-        Some(Cand { title, author, duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes, low })
+        Some(Cand { title, author, duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes, low, hope: 0 })
     }).collect()
 }
 

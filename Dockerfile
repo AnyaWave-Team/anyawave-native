@@ -29,8 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -o aw -m 700 /var/cache/aw
 COPY --from=build /app/target/release/aw-server /usr/local/bin/aw-server
 USER aw
-# yt-dlp keeps YouTube's player script here, prepared: the next song needs less work
-ENV PORT=10000 XDG_CACHE_HOME=/var/cache/aw
+# yt-dlp keeps YouTube's player script here, prepared: the next song needs less work. The songs that were found are kept
+# here too (the folder the server starts in is not its own); with a volume on it they outlive a new container.
+ENV PORT=10000 XDG_CACHE_HOME=/var/cache/aw AW_MATCH_FILE=/var/cache/aw/aw-matches.json
 EXPOSE 10000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD curl -fsS "http://127.0.0.1:${PORT}/version" || exit 1
 CMD ["aw-server"]

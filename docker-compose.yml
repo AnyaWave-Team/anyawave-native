@@ -9,3 +9,7 @@ services:
       - "10000:10000"          # keep in sync with server.port in application.yml
     volumes:
       - ./application.yml:/app/application.yml:ro
+      - found-songs:/var/lib/anyawave   # the audio found for each song, so that an update need not look for it again
+
+volumes:
+  found-songs:

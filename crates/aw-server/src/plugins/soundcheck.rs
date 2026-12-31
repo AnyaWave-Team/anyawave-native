@@ -69,7 +69,14 @@ const LISTENERS: usize = 4;
 const LISTENERS_HURRIED: usize = 10;
 
 pub fn budget() -> Duration { if cpushare::small() { BUDGET_SMALL } else if archive::on() { BUDGET_ARCHIVE } else { BUDGET } }
-pub fn listeners(hurried: bool) -> usize { if cpushare::small() { 1 } else if hurried { LISTENERS_HURRIED } else { LISTENERS } }
+pub fn listeners(hurried: bool) -> usize {
+    match (cpushare::small(), hurried) {
+        // one more fills the time in which the other waits for a server
+        (true, _) => 1 + usize::from(hurried),
+        (false, true) => LISTENERS_HURRIED,
+        (false, false) => LISTENERS,
+    }
+}
 /// time to fetch and read the preview
 fn preview_time() -> Duration { Duration::from_secs(if cpushare::small() { 60 } else { 8 }) }
 
@@ -116,7 +123,7 @@ impl Reference {
 
 fn cand(title: &serde_json::Value, author: &serde_json::Value, duration_ms: u64, url: &serde_json::Value) -> Option<Cand> {
     let url = url.as_str().filter(|u| u.starts_with("https://"))?.to_string();
-    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0, low: 0 })
+    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 0 })
 }
 
 /// iTunes only finds a song in the shops that sell it
@@ -335,7 +342,7 @@ fn grade(m: &Match, c: &Cand) -> u8 {
 
 /// Listens to an upload that seems to be the song at another speed.
 fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
-    let best = if cpushare::light() && soundprint::long_enough(&r.print) {
+    let best = if cpushare::thrifty() && soundprint::long_enough(&r.print) {
         let speeds: Vec<f64> = (-SPEED_STEPS..=SPEED_STEPS).map(|k| c.speed * (1.0 + k as f64 * SPEED_STEP)).collect();
         let max_s = r.starts_by.map_or(900.0 / c.speed, |b| b + r.print.seconds() + 2.0);
         Some(soundprint::compare_at_speeds(&r.print, &c.url, &speeds, &Limits { clear: CLEAR, max_s, give_up_s: f64::MAX, deadline, stop, near: None, light: true })?)
@@ -370,7 +377,7 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
     // whose name speaks against it is heard to the end of the preview: an instrumental can begin like the song
     let clear = if c.doubtful { 0.0 } else { CLEAR };
-    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off), light: cpushare::light() })?;
+    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off), light: cpushare::thrifty() })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
     if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(None); }
     let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: grade(&m, c) });
@@ -427,7 +434,7 @@ mod tests {
 
     #[test]
     fn the_first_place_to_listen_is_known_when_the_size_is() {
-        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes, low: 0 };
+        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes, low: 0, hope: 0 };
         let (sc, au, ia) = ("https://soundcloud.com/a/b", format!("{AUDIUS_API}/tracks/x/stream"), format!("{}x/y.mp3", archive::FILES));
         let n = near(&c(&ia, 200_000, 4_000_000), true, 1_000).unwrap();
         assert_eq!((n.from_s, n.byte, n.size), (36.0, 720_000, 4_000_000));
@@ -440,7 +447,7 @@ mod tests {
 
     #[test]
     fn what_was_heard_counts_more_than_what_the_file_says() {
-        let c = Cand { title: String::new(), author: String::new(), duration_ms: 0, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0, low: 1 };
+        let c = Cand { title: String::new(), author: String::new(), duration_ms: 0, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0, low: 1, hope: 0 };
         let m = |top_khz| Match { distance: 0.01, at_s: 48.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz };
         assert_eq!([0, 20, 19, 18, 17, 16, 15, 14].map(|k| grade(&m(k), &c)), [1, 0, 0, 1, 1, 2, 2, 3]);
     }
