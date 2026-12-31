@@ -304,7 +304,10 @@ fn adts_frame(h: &[u8]) -> Option<Frame> {
 }
 
 /// one MP3 frame from its header on
-fn mp3_frame(h: &[u8]) -> Option<Frame> {
+/// what the header of an MP3 frame says; `len` counts the header
+pub(crate) struct Mp3Head { pub len: usize, pub rate: u32, pub kbps: usize, v1: bool }
+
+pub(crate) fn mp3_head(h: &[u8]) -> Option<Mp3Head> {
     const V1: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
     const V2: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
     // layer III
@@ -313,6 +316,11 @@ fn mp3_frame(h: &[u8]) -> Option<Frame> {
     let kbps = *(if v1 { V1 } else { V2 }).get(h[2] as usize >> 4).filter(|&&k| k > 0)?;
     let rate = [44_100u32, 48_000, 32_000].get(h[2] as usize >> 2 & 3)? >> half;
     let len = (if v1 { 144_000 } else { 72_000 }) * kbps / rate as usize + (h[2] as usize >> 1 & 1);
+    Some(Mp3Head { len, rate, kbps, v1 })
+}
+
+fn mp3_frame(h: &[u8]) -> Option<Frame> {
+    let Mp3Head { len, rate, v1, .. } = mp3_head(h)?;
     Some(Frame { len, samples: if v1 { 1152 } else { 576 }, rate, channels: if h[3] >> 6 == 3 { 1 } else { 2 } })
 }
 

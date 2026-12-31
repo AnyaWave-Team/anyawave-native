@@ -4,7 +4,7 @@
 //! A player that waits takes the best so far when its patience ends, and the rest is still heard for the next time.
 //!
 //! No thread is waited for: one that hangs on a silent server ends on its own, and what it finds then is not used.
-use super::{archive, resolve::{Cand, GOOD_HOPE, MOST_HOPE}, soundcheck::{Found, Reference}};
+use super::{archive, resolve::{Cand, GOOD_HOPE, MOST_HOPE}, soundcheck::{Found, Reference, SAME}};
 use aw_engine::cpushare;
 use std::{
     cmp::Ordering::{Equal, Greater, Less},
@@ -24,6 +24,8 @@ pub type Ear = fn(&Rules, &Cand, Instant, &AtomicBool) -> Result<Option<Found>, 
 pub struct Patience {
     /// from then on any true copy will do, also when a better one may follow
     pub for_the_best: Duration,
+    /// from then on the recording itself will do when it is longer or shorter than the song
+    pub for_the_recording: Duration,
     /// from then on the closest upload will do: the recording itself, but altered
     pub for_a_copy: Duration,
     /// from then on one that nobody has listened to will do, if it is nearly always the song (MOST_HOPE)
@@ -60,6 +62,8 @@ struct Inner {
     searching: [usize; 2],
     search_failed: [bool; 2],
     hearing: [usize; 2],
+    /// links of uploads that were opened before the preview was there
+    opened: Vec<String>,
     /// a player waits, and has its answer
     hurried: bool,
     served: bool,
@@ -120,7 +124,10 @@ impl Inner {
 /// more listeners for the files of the extra source, while a player waits
 const EXTRA_LISTENERS: usize = 4;
 
-pub struct Contest { inner: Mutex<Inner>, changed: Condvar, stop: AtomicBool, ear: Ear, deadline: Instant }
+pub struct Contest { inner: Mutex<Inner>, changed: Condvar, stop: AtomicBool, ear: Ear, opener: Option<fn(&str)>, deadline: Instant }
+
+/// so many uploads are opened while the preview is still being fetched, when a player waits
+const OPEN_AHEAD: usize = 6;
 
 /// A search that may still bring uploads. Without `done` (an error, a panic) it counts as failed.
 pub struct Search { contest: Arc<Contest>, fine: bool, kind: usize }
@@ -145,9 +152,10 @@ impl Drop for Search {
 
 impl Contest {
     /// `at_once`: uploads heard at the same time
-    pub fn new(ear: Ear, at_once: usize, budget: Duration) -> Arc<Self> {
+    /// `opener`: opens an upload that will be heard as soon as the preview is there
+    pub fn new(ear: Ear, opener: Option<fn(&str)>, at_once: usize, budget: Duration) -> Arc<Self> {
         let inner = Inner { at_once, ..Default::default() };
-        Arc::new(Self { inner: Mutex::new(inner), changed: Condvar::new(), stop: AtomicBool::new(false), ear, deadline: Instant::now() + budget })
+        Arc::new(Self { inner: Mutex::new(inner), changed: Condvar::new(), stop: AtomicBool::new(false), ear, opener, deadline: Instant::now() + budget })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|p| p.into_inner()) }
@@ -197,7 +205,19 @@ impl Contest {
         s.last.make_contiguous().sort_by_key(|c| c.cover);
         // the likeliest of all first; those with equal hope stay in their order
         for q in &mut s.queue { q.make_contiguous().sort_by_key(|c| std::cmp::Reverse(c.hope)); }
+        self.open_ahead(&mut s);
         self.listen(&mut s);
+    }
+
+    /// The preview often comes later than the first uploads: those that will be heard first are opened meanwhile.
+    fn open_ahead(&self, s: &mut Inner) {
+        let Some(open) = self.opener.filter(|_| s.hurried && !s.ended && s.rules.is_none()) else { return };
+        let first: Vec<String> = s.queue[0].iter().take(OPEN_AHEAD.min(s.at_once)).map(|c| c.url.clone()).collect();
+        for url in first {
+            if s.opened.len() >= OPEN_AHEAD || s.opened.contains(&url) { continue; }
+            s.opened.push(url.clone());
+            let _ = std::thread::Builder::new().name("aw-open".to_string()).spawn(move || open(&url));
+        }
     }
 
     /// The preview is there: listening begins.
@@ -333,11 +353,12 @@ impl Contest {
             // one whose speed was changed gives way to what is being heard right now
             let better_may_come = s.hearing != [0, 0] && t < p.for_a_copy;
             if t >= p.for_the_best { if let Some(c) = s.copy.as_ref().filter(|c| !c.respeeded || !better_may_come) { return Some(c.clone()); } }
+            if t >= p.for_the_recording { if let Some(c) = s.near.as_ref().filter(|c| c.distance <= SAME) { return Some(c.clone()); } }
             if t >= p.for_a_copy { if let Some(c) = &s.near { return Some(c.clone()); } }
             let hope = s.hopes.iter().map(|c| c.hope).max().unwrap_or(0);
             if t >= p.for_a_likely_one && hope >= MOST_HOPE || t >= p.for_a_hopeful_one && hope > 0 && s.searching == [0, 0] { return None; }
             if t >= p.at_all { return None; }
-            let until = [p.for_the_best, p.for_a_copy, p.for_a_likely_one, p.for_a_hopeful_one, p.at_all].into_iter().filter(|d| *d > t).min().unwrap_or(p.at_all);
+            let until = [p.for_the_best, p.for_the_recording, p.for_a_copy, p.for_a_likely_one, p.for_a_hopeful_one, p.at_all].into_iter().filter(|d| *d > t).min().unwrap_or(p.at_all);
             s = self.changed.wait_timeout(s, until - t).unwrap_or_else(|p| p.into_inner()).0;
         }
     }
@@ -364,7 +385,7 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
-    fn patience(best: u64, copy: u64, all: u64) -> Patience { Patience { for_the_best: MS(best), for_a_copy: MS(copy), for_a_likely_one: MS(all), for_a_hopeful_one: MS(all), at_all: MS(all) } }
+    fn patience(best: u64, copy: u64, all: u64) -> Patience { Patience { for_the_best: MS(best), for_the_recording: MS(copy), for_a_copy: MS(copy), for_a_likely_one: MS(all), for_a_hopeful_one: MS(all), at_all: MS(all) } }
 
     fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 0, cover: false } }
 
@@ -385,7 +406,7 @@ mod tests {
     }
 
     fn run(at_once: usize, urls: &[&str]) -> Arc<Contest> {
-        let c = Contest::new(ear, at_once, MS(400));
+        let c = Contest::new(ear, None, at_once, MS(400));
         let search = c.search();
         search.offer(&urls.iter().map(|u| cand(u)).collect::<Vec<_>>());
         search.done();
@@ -394,6 +415,25 @@ mod tests {
     }
 
     fn url(f: Option<Found>) -> Option<String> { f.map(|f| f.url) }
+
+    #[test]
+    fn the_first_ones_are_opened_while_the_preview_is_fetched() {
+        static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let c = Contest::new(ear, Some(|u| OPENED.lock().unwrap().push(u.into())), 2, MS(400));
+        let search = c.search();
+        search.offer(&[cand("other 1 a")]);
+        c.hurry(0);
+        search.offer(&[cand("other 1 b"), Cand { hope: 1, ..cand("other 1 c") }]);
+        let until = Instant::now() + MS(2_000);
+        while OPENED.lock().unwrap().len() < 2 && Instant::now() < until { std::thread::sleep(MS(2)); }
+        c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+        search.offer(&[Cand { hope: 1, ..cand("other 1 d") }]);
+        search.done();
+        assert_eq!(c.outcome().heard, 4);
+        let mut opened = OPENED.lock().unwrap().clone();
+        opened.sort();
+        assert_eq!(opened, ["other 1 a", "other 1 c"], "nobody waits at first, then two are heard at a time, then all are opened by who hears them");
+    }
 
     #[test]
     fn a_clear_copy_ends_it_and_nobody_is_waited_for() {
@@ -407,7 +447,7 @@ mod tests {
     fn the_better_the_copy_the_less_is_still_heard() {
         // the max mode: 2 = 96 kbit/s, 1 = what most uploads have, 0 = as good as it gets
         let run = |urls: &[(&str, u8)]| {
-            let c = Contest::new(ear, 1, MS(3_000));
+            let c = Contest::new(ear, None, 1, MS(3_000));
             let search = c.search();
             search.offer(&urls.iter().map(|(u, low)| Cand { low: *low, ..cand(u) }).collect::<Vec<_>>());
             search.done();
@@ -423,7 +463,7 @@ mod tests {
     #[test]
     fn a_copy_of_low_quality_is_taken_only_when_there_is_no_better_one() {
         let run = |low: &[&str], urls: &[&str]| {
-            let c = Contest::new(ear, 1, MS(1500));
+            let c = Contest::new(ear, None, 1, MS(1500));
             let search = c.search();
             search.offer(&urls.iter().map(|u| Cand { low: low.contains(u) as u8, ..cand(u) }).collect::<Vec<_>>());
             search.done();
@@ -439,7 +479,7 @@ mod tests {
         // others of low quality are not heard any more, and only so many of the rest
         assert_eq!(run(&[l, "copy 5 0.03"], &[l, "copy 5 0.03", "other 1", "other 2", "other 3", "other 4", "other 5", "other 6", "other 7"]), (l.into(), 1 + SPARE));
         // a player does not wait for a better one for longer than for any other
-        let c = Contest::new(ear, 1, MS(1500));
+        let c = Contest::new(ear, None, 1, MS(1500));
         c.set_named(Ok("by name".into()));
         let search = c.search();
         search.offer(&[Cand { low: 1, ..cand(l) }, cand("copy 900 0.01")]);
@@ -485,7 +525,7 @@ mod tests {
     #[test]
     fn the_likeliest_uploads_are_heard_first() {
         let hope = |u: &str, hope| Cand { hope, ..cand(u) };
-        let c = Contest::new(|_, c, _, _| { ORDER.lock().unwrap().push(c.url.clone()); Ok(None) }, 1, MS(2000));
+        let c = Contest::new(|_, c, _, _| { ORDER.lock().unwrap().push(c.url.clone()); Ok(None) }, None, 1, MS(2000));
         static ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let file = |n: &str| format!("{}{n}", archive::FILES);
         let search = c.search();
@@ -516,7 +556,7 @@ mod tests {
         assert_eq!(over(&two, Ok("https://unheard".into())), (None, None), "that one may be the song");
         assert_eq!(over(&["other 10"], Err("no match".into())), (None, None));
         // covers come last, and not at all when something close to the song is there
-        let c = Contest::new(ear, 1, MS(400));
+        let c = Contest::new(ear, None, 1, MS(400));
         let search = c.search();
         search.offer(&[Cand { cover: true, doubtful: true, ..cand("version 5 0.3") }, cand("near 5 0.3")]);
         search.done();
@@ -527,7 +567,7 @@ mod tests {
 
     #[test]
     fn an_upload_that_took_too_long_is_not_refused() {
-        let c = Contest::new(ear, 3, MS(150));
+        let c = Contest::new(ear, None, 3, MS(150));
         let search = c.search();
         search.offer(&["other 10", "error 10", "copy 2000 0.05"].map(|u| Cand { hope: 2, ..cand(u) }));
         search.done();
@@ -542,7 +582,7 @@ mod tests {
         let hope = |u: &str, hope| Cand { hope, ..cand(u) };
         let p = Patience { for_a_likely_one: MS(100), for_a_hopeful_one: MS(300), ..patience(20, 500, 700) };
         let wait = |cands: &[Cand], searching: bool| {
-            let c = Contest::new(ear, 1, MS(5000));
+            let c = Contest::new(ear, None, 1, MS(5000));
             let (search, _open) = (c.search(), searching.then(|| c.search()));
             search.offer(cands);
             search.done();
@@ -611,7 +651,7 @@ mod tests {
         ear(r, &cand(c.url.split_once("x ").filter(|(a, _)| *a == archive::FILES).map_or(c.url.as_str(), |(_, b)| b)), deadline, stop)
     }
     fn run_any(urls: &[&str], hurried: bool) -> (Arc<Contest>, Search) {
-        let c = Contest::new(any_ear, 9, MS(400));
+        let c = Contest::new(any_ear, None, 9, MS(400));
         if hurried { c.hurry(0); }
         let (search, more) = (c.search(), c.extra_search());
         search.offer(&urls.iter().map(|u| cand(u)).collect::<Vec<_>>());
@@ -674,7 +714,7 @@ mod tests {
     fn uploads_at_another_speed_come_last() {
         let slowed = |u: &str| Cand { speed: 1.1, ..cand(u) };
         // the usual ones have a clear copy: nobody listens to the other
-        let c = Contest::new(ear, 1, MS(400));
+        let c = Contest::new(ear, None, 1, MS(400));
         let s = c.search();
         s.offer(&[slowed("copy 5 0.30"), cand("other 20"), cand("copy 20 0.05")]);
         c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
@@ -682,7 +722,7 @@ mod tests {
         let o = c.outcome();
         assert_eq!((url(o.copy).as_deref(), o.heard), (Some("copy 20 0.05"), 2));
         // one that is not beyond doubt will do as well
-        let c = Contest::new(ear, 1, MS(400));
+        let c = Contest::new(ear, None, 1, MS(400));
         let s = c.search();
         s.offer(&[slowed("copy 5 0.01"), cand("copy 5 0.15")]);
         c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
@@ -691,7 +731,7 @@ mod tests {
         // a player takes it, but not while one that may be better is being heard
         let p = patience(30, 120, 200);
         for (other, least, most) in [("other 80", 80, 115), ("other 300", 120, 155)] {
-            let c = Contest::new(ear, 9, MS(400));
+            let c = Contest::new(ear, None, 9, MS(400));
             let s = c.search();
             s.offer(&[slowed("copy 5 0.30"), cand(other)]);
             c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
@@ -702,7 +742,7 @@ mod tests {
             assert!(c.needs_more(), "the extra source may have a better one");
         }
         // while more may come it waits, then it is heard
-        let c = Contest::new(ear, 9, MS(400));
+        let c = Contest::new(ear, None, 9, MS(400));
         let s = c.search();
         s.offer(&[slowed("copy 5 0.30"), cand("other 5")]);
         c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
@@ -711,7 +751,7 @@ mod tests {
         s.done();
         assert_eq!(url(c.outcome().copy).as_deref(), Some("copy 5 0.30"));
         // nothing has the name of the song: at once
-        let c = Contest::new(ear, 9, MS(400));
+        let c = Contest::new(ear, None, 9, MS(400));
         let s = c.search();
         s.offer(&[slowed("copy 5 0.30")]);
         c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });

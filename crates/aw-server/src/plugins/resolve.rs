@@ -81,6 +81,8 @@ const SAVE_DELAY: Duration = Duration::from_secs(60);
 const MISS_TTL: Duration = Duration::from_secs(300);
 /// stop trying new searches after this long (the player is waiting for audio)
 const BUDGET: Duration = Duration::from_secs(8);
+/// the next phrasing is asked for when the one before has no answer after this
+const APART: Duration = Duration::from_millis(120);
 /// minimum score (title 40, artist 25, length up to 30): Audius (more remixes / bootlegs) is stricter
 const MIN_SC: i32 = 50;
 const MIN_AUDIUS: i32 = 55;
@@ -206,7 +208,7 @@ fn by_name(rest: &str, tell: &dyn Fn(&[Cand])) -> Result<String, String> {
 /// How long a player waits for the comparison. After that the best so far plays, and the comparison finishes for the next
 /// time. The right song a few seconds later is better than another one at once. Opening the audio takes another moment, and
 /// a player that is silent for 10 s counts as stuck.
-const PATIENCE: Patience = Patience { for_the_best: Duration::from_millis(1300), for_a_copy: Duration::from_millis(6500),
+const PATIENCE: Patience = Patience { for_the_best: Duration::from_millis(1000), for_the_recording: Duration::from_millis(2500), for_a_copy: Duration::from_millis(6500),
     for_a_likely_one: Duration::from_secs(8), for_a_hopeful_one: Duration::from_secs(8), at_all: Duration::from_secs(8) };
 /// strict mode would rather wait than play another version
 const PATIENCE_STRICT: Duration = Duration::from_secs(12);
@@ -214,7 +216,7 @@ const PATIENCE_STRICT: Duration = Duration::from_secs(12);
 /// says enough. It needs longer to open the audio too.
 const PATIENCE_SMALL: Patience = Patience { for_a_likely_one: Duration::from_millis(1300), for_a_hopeful_one: Duration::from_secs(5), at_all: Duration::from_secs(7), ..PATIENCE };
 fn patience() -> Patience {
-    let all = |d| Patience { for_the_best: d, for_a_copy: d, for_a_likely_one: d, for_a_hopeful_one: d, at_all: d };
+    let all = |d| Patience { for_the_best: d, for_the_recording: d, for_a_copy: d, for_a_likely_one: d, for_a_hopeful_one: d, at_all: d };
     if soundcheck::mode() == Mode::Strict { return all(PATIENCE_STRICT); }
     if cpushare::small() { PATIENCE_SMALL } else { PATIENCE }
 }
@@ -242,7 +244,9 @@ impl Running {
         let (key, few) = (key_of(token), m.len() <= FEW_JOBS);
         if let Some(c) = m.get(&key) { return Some((Err(c.clone()), few)); }
         if m.len() >= max { return None; }
-        let c = Contest::new(soundcheck::hear, soundcheck::listeners(hurried && few), soundcheck::budget());
+        // a small machine has no time for uploads that may not be needed
+        let opener = if cpushare::small() { None } else { Some(soundcheck::open_ahead as fn(&str)) };
+        let c = Contest::new(soundcheck::hear, opener, soundcheck::listeners(hurried && few), soundcheck::budget());
         if hurried { c.hurry(0); }
         m.insert(key.clone(), c.clone());
         Some((Ok(Self(key, c)), few))
@@ -1547,11 +1551,27 @@ fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, film: Option<
     let mut transient = false;
 
     // 1) SoundCloud: stop at a sure match, else keep the best one of all phrasings
-    let mut found: Option<(i32, String)> = None;
+    let mut found: Option<(i32, usize, String)> = None;
     let mut as_long: Vec<Cand> = Vec::new();
-    for (i, q) in qs.iter().enumerate() {
+    let (tell_us, answers) = std::sync::mpsc::channel();
+    let (mut asked, mut open, mut last) = (0, 0, t0);
+    // A sure match makes the other phrasings needless, so each is asked a moment after the one before. On a small host only
+    // when that has its answer.
+    let apart = |last: Instant| if cpushare::thrifty() { Duration::MAX } else { APART.saturating_sub(last.elapsed()) };
+    loop {
         if t0.elapsed() > BUDGET { transient = true; break; }
-        match sc::search_streamable(q, SEARCH_RESULTS) {
+        if asked < qs.len() && (open == 0 || apart(last).is_zero()) {
+            let (tx, q, i, nice) = (tell_us.clone(), qs[asked].clone(), asked, cpushare::is_background());
+            let ask = move || { if nice { cpushare::set_background(); } let _ = tx.send((i, sc::search_streamable(&q, SEARCH_RESULTS))); };
+            if open == 0 && asked + 1 == qs.len() || cpushare::thrifty() { ask() } else if let Err(e) = std::thread::Builder::new().name("aw-search".to_string()).spawn(ask) { tracing::debug!("resolve: no thread for a search: {e}"); transient = true; asked += 1; continue; }
+            (asked, open, last) = (asked + 1, open + 1, Instant::now());
+            continue;
+        }
+        if open == 0 { break; }
+        let left = BUDGET.saturating_sub(t0.elapsed());
+        let Ok((i, r)) = answers.recv_timeout(if asked < qs.len() { left.min(apart(last)) } else { left }) else { continue };
+        open -= 1;
+        match r {
             Ok(v) => {
                 let cands: Vec<Cand> = v.iter().map(from_sc).collect();
                 for c in ranked(&cands, pairs, full, len_ms, FROM_SOUNDCLOUD) { if !near.iter().any(|n| n.url == c.url && n.speed == c.speed) { near.push(c); } }
@@ -1561,7 +1581,8 @@ fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, film: Option<
                 tell(near);
                 if let Some((s, c)) = named {
                     if s >= SURE { return Ok((c.url.clone(), true)); }
-                    if found.as_ref().is_none_or(|(old, _)| s > *old) { found = Some((s, c.url.clone())); }
+                    // of equal ones that of the first phrasing, whichever answered first
+                    if found.as_ref().is_none_or(|(old, n, _)| (s, *n) > (*old, i)) { found = Some((s, i, c.url.clone())); }
                 }
                 as_long.extend(cands.into_iter().filter(|c| c.duration_ms.abs_diff(len_ms) <= STAND_IN_MS));
             }
@@ -1569,7 +1590,7 @@ fn find_audio(pairs: &[(String, String)], full: &str, len_ms: u64, film: Option<
         }
     }
 
-    if let Some((_, url)) = found { return Ok((url, !transient)); }
+    if let Some((_, _, url)) = found { return Ok((url, !transient)); }
 
     // 2) Audius: only the two most specific phrasings, stricter threshold
     let mut tried_audius = false;
@@ -1794,7 +1815,7 @@ mod tests {
         assert!(start("run-test-2", 1).is_none(), "no room");
         drop(a);
         let long = Duration::from_secs(9);
-        assert!(same.best_in_time(Instant::now(), Patience { for_the_best: long, for_a_copy: long, for_a_likely_one: long, for_a_hopeful_one: long, at_all: long }).is_none(), "who waits is told that it is over");
+        assert!(same.best_in_time(Instant::now(), Patience { for_the_best: long, for_the_recording: long, for_a_copy: long, for_a_likely_one: long, for_a_hopeful_one: long, at_all: long }).is_none(), "who waits is told that it is over");
         assert!(matches!(start("run-test", usize::MAX), Some(Ok(_))));
     }
 

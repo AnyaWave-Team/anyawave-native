@@ -207,11 +207,11 @@ fn spawn_ahead(url: String, len: Option<u64>, seekable: bool, mut pos: u64, firs
 }
 
 /// first request, with up to 2 retries for network errors, HTTP 429 and 5xx
-fn first_request(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Response, String> {
+fn first_request(agent: &ureq::Agent, url: &str, range: &str) -> Result<ureq::Response, String> {
     let mut fails = 0usize;
     let mut agent = agent.clone();
     loop {
-        match agent.get(url).set("Range", &format!("bytes={pos}-")).call() {
+        match agent.get(url).set("Range", range).call() {
             Ok(r) => return Ok(r),
             Err(e) => {
                 let retry = match &e {
@@ -232,14 +232,14 @@ const SHORT_WAIT: Duration = Duration::from_millis(500);
 
 /// The first request by the shorter way if one is known. When that is slow or fails the usual way is tried beside it,
 /// and who answers first is taken.
-fn open_soonest(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Response, String> {
-    let Some(short) = shortcut::find(url) else { return first_request(agent, url, pos) };
+fn open_soonest(agent: &ureq::Agent, url: &str, range: &str) -> Result<ureq::Response, String> {
+    let Some(short) = shortcut::find(url) else { return first_request(agent, url, range) };
     let (tx, rx) = mpsc::channel();
     let ask = |to: String, usual: bool| {
-        let (agent, tx) = (agent.clone(), tx.clone());
+        let (agent, tx, range) = (agent.clone(), tx.clone(), range.to_string());
         std::thread::Builder::new().name("aw-open".into()).stack_size(512 * 1024).spawn(move || {
-            let r = if usual { first_request(&agent, &to, pos) } else {
-                match agent.get(&to).set("Range", &format!("bytes={pos}-")).call() {
+            let r = if usual { first_request(&agent, &to, &range) } else {
+                match agent.get(&to).set("Range", &range).call() {
                     Ok(r) if r.status() == 206 => Ok(r),
                     // the usual servers all honour the range
                     Ok(r) => Err(format!("http: status {} instead of 206", r.status())),
@@ -262,6 +262,32 @@ fn open_soonest(agent: &ureq::Agent, url: &str, pos: u64) -> Result<ureq::Respon
             Ok(r) => return Ok(r),
             Err(e) if usual => why = e,
             Err(_) => shortcut::drop_it(url),
+        }
+    }
+    Err(why)
+}
+
+/// The first `n` bytes of a file, the size of all of it, and the address that has it.
+pub(super) fn first_part(agent: &ureq::Agent, url: &str, n: u64) -> Result<(String, u64, Vec<u8>), String> {
+    let r = open_soonest(agent, url, &format!("bytes=0-{}", n - 1))?;
+    learn_way(url, &r);
+    let size = total_of(&r).filter(|_| r.status() == 206).ok_or("http: range not honoured")?;
+    let (at, mut v) = (r.get_url().to_string(), Vec::new());
+    r.into_reader().take(n).read_to_end(&mut v).map_err(|e| format!("http: {e}"))?;
+    Ok((at, size, v))
+}
+
+/// These bytes of a file, both ends included.
+pub(super) fn part(agent: &ureq::Agent, url: &str, from: u64, to: u64) -> Result<Vec<u8>, String> {
+    let mut why = String::new();
+    for _ in 0..2 {
+        let r = first_request(agent, url, &format!("bytes={from}-{to}"))?;
+        if r.status() != 206 { return Err("http: range not honoured".into()); }
+        let mut v = Vec::with_capacity((to + 1 - from) as usize);
+        match r.into_reader().take(to + 1 - from).read_to_end(&mut v) {
+            Ok(n) if n as u64 == to + 1 - from => return Ok(v),
+            Ok(n) => why = format!("http: {n} bytes instead of {}", to + 1 - from),
+            Err(e) => why = format!("http: {e}"),
         }
     }
     Err(why)
@@ -293,7 +319,7 @@ impl HttpSource {
     /// The file from byte `pos` on, as if it began there: for MP3, which can be entered anywhere. `size` is what the caller
     /// takes the whole file for. When it is another one, `pos` is not the place that was meant: an error.
     pub fn open_at(agent: ureq::Agent, url: &str, pos: u64, size: u64) -> Result<Self, String> {
-        let resp = open_soonest(&agent, url, pos)?;
+        let resp = open_soonest(&agent, url, &format!("bytes={pos}-"))?;
         learn_way(url, &resp);
         let total = total_of(&resp).filter(|_| resp.status() == 206).ok_or("http: range not honoured")?;
         if total.abs_diff(size) > size / 50 || pos >= total { return Err(format!("http: {total} bytes instead of {size}")); }
@@ -303,7 +329,7 @@ impl HttpSource {
     }
 
     pub fn open(agent: ureq::Agent, url: &str) -> Result<Self, String> {
-        let resp = open_soonest(&agent, url, 0)?;
+        let resp = open_soonest(&agent, url, "bytes=0-")?;
         learn_way(url, &resp);
         let (len, seekable) = if resp.status() == 206 {
             let total = total_of(&resp);

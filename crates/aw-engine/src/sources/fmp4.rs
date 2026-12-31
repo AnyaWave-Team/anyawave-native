@@ -14,7 +14,10 @@ struct B {
 }
 
 /// direct child boxes of `b[s..e]`; stops at the first box that does not fit
-fn boxes(b: &[u8], s: usize, e: usize) -> Vec<B> {
+fn boxes(b: &[u8], s: usize, e: usize) -> Vec<B> { boxes_of(b, s, e, false) }
+
+/// `cut`: of the last one there may be only the start.
+fn boxes_of(b: &[u8], s: usize, e: usize, cut: bool) -> Vec<B> {
     let mut out = Vec::new();
     let e = e.min(b.len());
     let mut p = s;
@@ -31,7 +34,7 @@ fn boxes(b: &[u8], s: usize, e: usize) -> Vec<B> {
         } else {
             (size32, 8usize)
         };
-        let end = match p.checked_add(size) { Some(x) if size >= hdr && x <= e => x, _ => break };
+        let end = match p.checked_add(size) { Some(x) if size >= hdr && (cut || x <= e) => x.min(e), _ => break };
         out.push(B { typ, cs: p + hdr, ce: end, start: p });
         p = end;
     }
@@ -132,10 +135,11 @@ fn adts_header(asc: [u8; 2], payload: usize) -> Result<[u8; 7], String> {
     ])
 }
 
-/// All AAC frames of one `moof`+`mdat` fragment segment, each with an ADTS header.
-pub fn segment_to_adts(seg: &[u8], asc: [u8; 2]) -> Result<Vec<u8>, String> {
+/// All AAC frames of one `moof`+`mdat` fragment segment, each with an ADTS header. Not `whole`: only the start of it was
+/// fetched, those that are in there.
+pub fn segment_to_adts(seg: &[u8], asc: [u8; 2], whole: bool) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::with_capacity(seg.len() + seg.len() / 20);
-    let top = boxes(seg, 0, seg.len());
+    let top = boxes_of(seg, 0, seg.len(), !whole);
     for (i, mf) in top.iter().enumerate() {
         if mf.typ != *b"moof" { continue; }
         let mdat = top[i + 1..].iter().find(|x| x.typ == *b"mdat")
@@ -171,7 +175,11 @@ pub fn segment_to_adts(seg: &[u8], asc: [u8; 2]) -> Result<Vec<u8>, String> {
                         if fl & 0x800 != 0 { q += 4; }
                         if sz == 0 { continue; }
                         let end = pos.checked_add(sz).ok_or_else(|| "fmp4: bad sample size".to_string())?;
-                        let data = seg.get(pos..end).ok_or_else(|| "fmp4: sample outside the segment".to_string())?;
+                        let data = match seg.get(pos..end) {
+                            Some(d) => d,
+                            None if !whole => return Ok(out),
+                            None => return Err("fmp4: sample outside the segment".to_string()),
+                        };
                         out.extend_from_slice(&adts_header(asc, sz)?);
                         out.extend_from_slice(data);
                         pos = end;
@@ -231,9 +239,19 @@ mod tests {
     }
 
     #[test]
+    fn the_start_of_a_segment_gives_the_frames_that_are_in_it() {
+        let (seg, asc) = (fragment(&[3, 2, 4], &[1, 2, 3, 4, 5, 6, 7, 8, 9]), [0x12, 0x10]);
+        let all = segment_to_adts(&seg, asc, true).unwrap();
+        assert_eq!(segment_to_adts(&seg, asc, false).unwrap(), all, "nothing is missing");
+        let start = &seg[..seg.len() - 1];
+        assert_eq!(segment_to_adts(start, asc, false).unwrap(), all[..all.len() - 7 - 4], "all but the last frame");
+        assert!(segment_to_adts(start, asc, true).is_err(), "a player must not lose the rest without a word");
+    }
+
+    #[test]
     fn fragment_becomes_adts_frames() {
         let asc = asc_from_init(&init_segment()).unwrap();
-        let out = segment_to_adts(&fragment(&[3, 2], &[1, 2, 3, 4, 5]), asc).unwrap();
+        let out = segment_to_adts(&fragment(&[3, 2], &[1, 2, 3, 4, 5]), asc, true).unwrap();
         assert_eq!(out.len(), (7 + 3) + (7 + 2));
         assert_eq!(&out[0..2], &[0xFF, 0xF1]);
         assert_eq!(&out[7..10], &[1, 2, 3]);
@@ -246,6 +264,6 @@ mod tests {
     #[test]
     fn garbage_gives_an_error_not_a_panic() {
         assert!(asc_from_init(&[1, 2, 3]).is_err());
-        assert!(segment_to_adts(&[0, 0, 0, 12, b'm', b'o', b'o', b'f'], [0x12, 0x10]).is_ok());
+        assert!(segment_to_adts(&[0, 0, 0, 12, b'm', b'o', b'o', b'f'], [0x12, 0x10], true).is_ok());
     }
 }

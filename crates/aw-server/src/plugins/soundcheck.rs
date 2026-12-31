@@ -17,7 +17,7 @@
 //! Measured on 36 well-known songs: true copies differ from the preview in 3 to 16 % of the bits, covers and
 //! instrumentals of the same song in 23 % and more, unrelated audio in 46 % and more.
 use super::{archive, contest::Rules, resolve::{best, norm, same_song, strip_edition, Cand, AUDIUS_API, DOUBTFUL_MS}, util};
-use aw_engine::{cpushare, sources::{soundcloud as sc, SKIP_MARK}, soundprint::{self, Limits, Match, Near, Print}};
+use aw_engine::{cpushare, sources::{soundcloud as sc, SKIP_MARK}, soundprint::{self, Limits, Match, Near, Print, Told}};
 use std::{cell::Cell, sync::{atomic::AtomicBool, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -33,7 +33,7 @@ pub enum Verdict {
 }
 
 /// at most this share of differing bits is the same recording
-const SAME: f32 = 0.20;
+pub(super) const SAME: f32 = 0.20;
 /// so close that no other candidate has to be heard
 const CLEAR: f32 = 0.10;
 /// dB a band may be off (against the middle) before the copy counts as damaged: bass cut away, muffled, only the voice
@@ -61,6 +61,10 @@ const START_MOST_MS: i64 = 120_000;
 const START_READ_MS: i64 = 12_000;
 /// Deezer's previews of Thai songs begin 14, 43, 69, 120 or 259 s into them: the whole upload may have to be heard.
 const ANYWHERE_S: f64 = 900.0;
+/// so much earlier than expected it may begin in an upload that is as long as the song
+const LIKELY_BEFORE_S: f64 = 6.0;
+/// an upload with this difference to the length of the song has everything at the same place
+const SAME_LENGTH_MS: u64 = 2_000;
 /// It sounds like the song and is another version of it: somebody sings it to the same music. Better than silence, or than an
 /// upload that has only the name of the song. Covers sung to the same music were 0.24 to 0.40 away, other songs 0.46 and more.
 const VERSION: f32 = 0.40;
@@ -122,8 +126,8 @@ pub struct Reference {
     at_speeds: Mutex<Vec<(f64, Speeds)>>,
     /// latest usual start of the preview in the song, if there is one
     starts_by: Option<f64>,
-    /// where it does begin, once an upload as long as the song has told
-    begins_ms: Mutex<Option<i64>>,
+    /// where it does begin, once an upload as long as the song has told; true: a true copy has
+    begins_ms: Mutex<Option<(i64, bool)>>,
     /// how long the song is, says the shop
     pub song_ms: Option<u64>,
     /// albums that have it
@@ -360,7 +364,7 @@ fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) 
     let best = if cpushare::thrifty() && soundprint::long_enough(&r.print) {
         let speeds: Vec<f64> = (-SPEED_STEPS..=SPEED_STEPS).map(|k| c.speed * (1.0 + k as f64 * SPEED_STEP)).collect();
         let max_s = r.starts_by.map_or(900.0 / c.speed, |b| b + r.print.seconds() + 2.0);
-        Some(soundprint::compare_at_speeds(&r.print, &c.url, &speeds, &Limits { clear: CLEAR, max_s, give_up_s: f64::MAX, later_s: 0.0, deadline, stop, near: None, light: true })?)
+        Some(soundprint::compare_at_speeds(&r.print, &c.url, &speeds, &Limits { clear: CLEAR, max_s, give_up_s: f64::MAX, later_s: 0.0, likely_s: 0.0, deadline, stop, near: None, light: true, ask: None })?)
     } else { with_the_preview_at_speeds(r, c, deadline, stop)? };
     let Some((m, speed)) = best else { return Ok(None) };
     tracing::debug!("resolve: \"{}\" by {} played at {speed:.4} times its speed: {m:?}", c.title, c.author);
@@ -384,6 +388,12 @@ fn voiceless(title: &str) -> bool {
     ["karaoke", "instrumental", "inst", "piano", "backing track", "off vocal"].iter().any(|w| format!(" {t} ").contains(&format!(" {w} "))) || ["คาราโอเกะ", "บรรเลง", "เปียโน", "ดนตรี"].iter().any(|w| t.contains(w))
 }
 
+/// Opens an upload that will be heard as soon as the preview is there.
+pub fn open_ahead(url: &str) {
+    be_nice();
+    aw_engine::sources::open_ahead(url);
+}
+
 /// Listens to one upload. Ok(None): it is not the song.
 pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
     if c.speed != 1.0 { return hear_at_speed(&rules.reference, c, deadline, stop); }
@@ -395,15 +405,26 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     // a longer upload may have a longer start
     let late = longer.clamp(0, START_READ_MS) as f64 / 1000.0;
     let later_s = if longer <= START_MOST_MS { ANYWHERE_S } else { 0.0 };
-    let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
+    // where another upload had it, else where Deezer's mostly begin
+    let known = r.begins_ms.lock().map(|b| b.map(|(ms, _)| ms as f64 / 1000.0)).unwrap_or(None);
+    let likely_s = known.or(deezer.then_some(DEEZER_START_MS as f64 / 1000.0)).map_or(0.0, |b| (b - LIKELY_BEFORE_S).max(0.0));
+    let (max_s, give_up_s) = match known.map(|b| b + 2.0).or(r.starts_by) { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
     // whose name speaks against it is heard to the end of the preview: an instrumental can begin like the song
     let clear = if c.doubtful { 0.0 } else { CLEAR };
-    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, later_s, deadline, stop, near: near(c, deezer, off), light: cpushare::thrifty() })?;
+    let same_length = off <= SAME_LENGTH_MS;
+    let ask = || {
+        match r.begins_ms.lock().map(|b| *b).unwrap_or(None).filter(|_| same_length) {
+            None => Told::Nothing,
+            Some((ms, sure)) => { let s = ms as f64 / 1000.0; if sure { Told::Surely(s) } else { Told::Maybe(s) } }
+        }
+    };
+    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, later_s, likely_s, deadline, stop, near: near(c, deezer, off), light: cpushare::thrifty(), ask: Some(&ask) })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
     let begins = r.begins_ms.lock().map(|mut b| {
         // whoever sings it, to the same music it is at the same place
-        if b.is_none() && off <= 2_000 && m.distance <= VERSION { *b = Some((m.at_s * 1000.0) as i64); }
-        b.or(deezer.then_some(DEEZER_START_MS))
+        let sure = true_copy(&m);
+        if same_length && m.distance <= VERSION && b.is_none_or(|(_, s)| sure && !s) { *b = Some(((m.at_s * 1000.0) as i64, sure)); }
+        b.map(|(ms, _)| ms).or(deezer.then_some(DEEZER_START_MS))
     }).unwrap_or(None);
     let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: grade(&m, c), version: false });
     let version = || found(c.url.clone(), 0, false, false).filter(|_| m.distance <= VERSION && (-NEAR_SHORTER_MS..=VERSION_LONGER_MS).contains(&longer))

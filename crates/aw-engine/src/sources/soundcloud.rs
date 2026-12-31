@@ -46,8 +46,9 @@ pub fn new_agent(read_s: u64) -> ureq::Agent {
         .user_agent(UA)
         .redirects(5)
         .resolver(super::net::resolve)
-        .max_idle_connections(32)
-        .max_idle_connections_per_host(16)
+        // ten uploads are compared at once, and six pieces of each fetched
+        .max_idle_connections(96)
+        .max_idle_connections_per_host(64)
         .build()
 }
 

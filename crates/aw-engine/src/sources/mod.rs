@@ -6,12 +6,14 @@ pub mod fmp4;
 pub mod hls;
 pub mod http;
 pub mod net;
+pub mod parts;
 pub mod shortcut;
 pub mod slimjson;
 pub mod soundcloud;
 
+use parts::Parts;
 use soundcloud::Stream;
-use std::{io::Read, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{io::Read, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 /// `Some(Ok(url))` = open this URL instead, `Some(Err(e))` = fail with `e`, `None` = not mine, open `u` as is
@@ -184,6 +186,57 @@ fn open_plain(u: &str) -> Result<Plain, String> {
     }
 }
 
+/// What is opened before anybody asks for it, by its address. It is given once.
+struct Ahead<T>(Mutex<Vec<(String, Arc<OnceLock<Mutex<Option<T>>>>, Instant)>>);
+
+/// what was opened ahead is of use for so long
+const AHEAD_KEEP: Duration = Duration::from_secs(20);
+
+impl<T> Ahead<T> {
+    const fn new() -> Self { Self(Mutex::new(Vec::new())) }
+
+    fn open(&self, u: &str, f: impl FnOnce() -> T) {
+        let slot = {
+            let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            g.retain(|(_, _, t)| t.elapsed() < AHEAD_KEEP);
+            if g.iter().any(|(o, _, _)| o == u) { return; }
+            let slot = Arc::default();
+            g.push((u.to_string(), Arc::clone(&slot), Instant::now()));
+            slot
+        };
+        slot.get_or_init(|| Mutex::new(Some(f())));
+    }
+
+    /// Waits for it when it is being opened just now.
+    fn take(&self, u: &str, f: impl Fn() -> T) -> T {
+        let slot = {
+            let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            g.iter().position(|(o, _, t)| o == u && t.elapsed() < AHEAD_KEEP).map(|i| g.swap_remove(i).1)
+        };
+        slot.and_then(|s| s.get_or_init(|| Mutex::new(Some(f()))).lock().unwrap_or_else(|p| p.into_inner()).take()).unwrap_or_else(f)
+    }
+}
+
+type OpenedParts = Result<Option<Parts>, String>;
+static AHEAD: Ahead<OpenedParts> = Ahead::new();
+
+/// Opens an upload for the `open_parts` that will follow. Blocking.
+pub fn open_ahead(u: &str) { if soundcloud::is_soundcloud(u) { AHEAD.open(u, || open_parts_now(u)); } }
+
+/// An upload whose pieces can be fetched in any order. None: it is not to be had like that, `open_url` opens it. Blocking.
+/// (Measured: the servers of Audius take longer for many pieces than for one long answer.)
+pub fn open_parts(u: &str) -> Result<Option<Parts>, String> {
+    if !soundcloud::is_soundcloud(u) { return Ok(None); }
+    AHEAD.take(u, || open_parts_now(u))
+}
+
+fn open_parts_now(u: &str) -> OpenedParts {
+    let agent = soundcloud::patient(0);
+    let s = match soundcloud::recent_stream(u) { Some(s) => s, None => soundcloud::stream_for_permalink(&agent, u)? };
+    let p = match s { Stream::Hls { url, ext } => Parts::open(agent, &url, ext), Stream::Progressive(url) => Parts::open_mp3(agent, &url) };
+    Ok(p.inspect_err(|e| tracing::debug!("{e}: it is read from its start")).ok())
+}
+
 /// An MP3 file from byte `pos` on, see `HttpSource::open_at`. Blocking.
 pub fn open_mp3_at(u: &str, pos: u64, size: u64) -> Result<Box<dyn MediaSource>, String> {
     Ok(Box::new(http::HttpSource::open_at(soundcloud::agent_waiting(6), u, pos, size)?))
@@ -205,6 +258,19 @@ fn open_stream(agent: ureq::Agent, s: Stream) -> Result<Plain, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn what_is_opened_ahead_is_opened_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (a, n) = (Ahead::new(), AtomicUsize::new(0));
+        let slow = || { std::thread::sleep(Duration::from_millis(60)); n.fetch_add(1, Relaxed) };
+        std::thread::scope(|s| {
+            s.spawn(|| a.open("x", slow));
+            while a.0.lock().unwrap().is_empty() { std::thread::yield_now(); }
+            assert_eq!((a.take("x", slow), n.load(Relaxed)), (0, 1), "it waits for the one that is on its way");
+        });
+        assert_eq!((a.take("x", slow), a.take("y", slow)), (1, 2), "it is given once");
+    }
 
     #[test]
     fn the_part_to_leave_out_is_read_from_the_address() {

@@ -7,12 +7,12 @@
 //!
 //! Same sound: the bits do not see missing bass or treble, so the level of a few bands is compared at the place found.
 use crate::hifi::{interleaved, next_decoded};
-use crate::sources::{open_mp3_at, open_url};
+use crate::sources::{open_mp3_at, open_parts, open_url, parts::Parts};
 use realfft::{RealFftPlanner, RealToComplex};
 use std::{collections::VecDeque, f32::consts::PI, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc}, time::{Duration, Instant}};
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::{codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS}, formats::{FormatOptions, FormatReader, Packet}, units::TimeBase, io::{MediaSource, MediaSourceStream}, meta::MetadataOptions, probe::Hint};
+use symphonia::core::{codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS}, formats::{FormatOptions, FormatReader, Packet}, units::TimeBase, io::{MediaSource, MediaSourceStream, ReadOnlySource}, meta::MetadataOptions, probe::Hint};
 
 /// everything is brought to this rate for the fingerprint
 const RATE: f64 = 5512.5;
@@ -400,6 +400,9 @@ pub struct Limits<'a> {
     /// Some previews begin elsewhere in the song: after `give_up_s` or `max_s` pieces of the upload are heard, up to here, as
     /// `taste` does it. 0 = that is all.
     pub later_s: f64,
+    /// The preview hardly begins earlier than this. Where only pieces of an upload are fetched it is looked for from here on
+    /// first. 0 = nobody knows.
+    pub likely_s: f64,
     pub deadline: Instant,
     /// set by the caller when the answer is no longer needed
     pub stop: &'a AtomicBool,
@@ -407,6 +410,18 @@ pub struct Limits<'a> {
     pub near: Option<Near>,
     /// decode little of an upload that is not it (see `taste`)
     pub light: bool,
+    /// Asked before pieces of all the rest are fetched: does anybody know more by now?
+    pub ask: Option<&'a (dyn Fn() -> Told + Sync)>,
+}
+
+/// What other uploads have told meanwhile, see `Limits::ask`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Told {
+    Nothing,
+    /// in one that is as long as this the preview begins here (seconds)
+    Maybe(f64),
+    /// and that one is the recording: where this one has something else, it is not
+    Surely(f64),
 }
 
 /// A place in an MP3 file shortly before the preview most likely begins. Reading starts there: the rest is a download that
@@ -427,6 +442,7 @@ const NEAR_OFF_S: f64 = 5.0;
 
 /// Looks for the preview in the audio of `url`. Blocking.
 pub fn compare(r: &Print, url: &str, lim: &Limits) -> Result<Match, String> {
+    if let Some(parts) = open_parts(url)? { return compare_parts(r, parts, lim); }
     let compare_from = if lim.light && r.seconds() >= TASTE_REF_S { taste } else { compare_from };
     let Some(n) = lim.near.filter(|n| n.from_s > 0.0 && n.byte > 0) else { return compare_from(r, open_url(url)?, lim) };
     let there = Limits { max_s: lim.max_s - n.from_s, give_up_s: lim.give_up_s - n.from_s, later_s: lim.later_s - n.from_s, near: None, ..*lim };
@@ -537,22 +553,120 @@ fn place_in(r: &Print, piece: &Print) -> Option<(f32, usize)> {
 }
 
 /// `compare_from` with a fifth of the decoding, for an upload that is not the recording.
-fn taste(r: &Print, src: Source, lim: &Limits) -> Result<Match, String> { taste_at(r, src, &[1.0], lim).map(|(m, _)| m) }
+fn taste(r: &Print, src: Source, lim: &Limits) -> Result<Match, String> { taste_at(r, &mut Whole::open(src, r.seconds() + TASTE_S + 3.0)?, &[1.0], lim).map(|(m, _)| m) }
 
 /// An upload whose speed was changed: played at one of `speeds` (in order, evenly spaced) it is the recording. The answer
 /// says at which. `lim` and the answer count the time as it is then. Blocking.
 /// `compare_each` needs a print of the preview for every speed. Here the pieces of the upload are brought to the speed of
 /// the preview, whose print is there.
-pub fn compare_at_speeds(r: &Print, url: &str, speeds: &[f64], lim: &Limits) -> Result<(Match, f64), String> { taste_at(r, open_url(url)?, speeds, lim) }
+pub fn compare_at_speeds(r: &Print, url: &str, speeds: &[f64], lim: &Limits) -> Result<(Match, f64), String> {
+    match open_parts(url)? {
+        Some(parts) => taste_at(r, &mut Pieces { parts, now: None }, speeds, lim),
+        None => taste_at(r, &mut Whole::open(open_url(url)?, (r.seconds() + TASTE_S + 3.0) * middle(speeds))?, speeds, lim),
+    }
+}
 
 /// is the preview long enough for `compare_at_speeds`?
 pub fn long_enough(r: &Print) -> bool { r.seconds() >= TASTE_REF_S }
 
-fn taste_at(r: &Print, src: Source, speeds: &[f64], lim: &Limits) -> Result<(Match, f64), String> {
-    let (ref_s, usual) = (r.seconds(), *speeds.get(speeds.len() / 2).ok_or("no speed")?);
-    let (mut tape, mut dec) = tape_of(src, (ref_s + TASTE_S + 3.0) * usual)?;
-    let latest = (lim.max_s - ref_s - 2.0).min(lim.give_up_s - 10.0).max(lim.later_s - ref_s - 2.0);
-    pieces(r, &mut tape, &mut dec, speeds, 0.0..latest, lim)
+fn middle(speeds: &[f64]) -> f64 { speeds.get(speeds.len() / 2).copied().unwrap_or(1.0) }
+
+fn taste_at(r: &Print, up: &mut impl Upload, speeds: &[f64], lim: &Limits) -> Result<(Match, f64), String> {
+    if speeds.is_empty() { return Err("no speed".into()); }
+    let latest = (lim.max_s - r.seconds() - 2.0).min(lim.give_up_s - 10.0).max(lim.later_s - r.seconds() - 2.0);
+    pieces(r, up, speeds, &[0.0..latest], lim)
+}
+
+/// Where the audio comes from: all of it in order, or what is asked for.
+trait Upload {
+    /// a place at `at` or a little before it where `len` seconds are easier to get
+    fn handy(&self, at: f64, _len: f64) -> f64 { at }
+    /// `len` seconds from there on will be asked for
+    fn expect(&self, _at: f64, _len: f64) {}
+    /// Goes there: `len` seconds will be listened to. None: the upload ends before. Else what the times on the tape begin at.
+    fn go_to(&mut self, at: f64, len: f64, lim: &Limits) -> Result<Option<(&mut Reel, f64)>, String>;
+}
+
+struct Reel { tape: Tape, dec: Box<dyn Decoder> }
+
+/// It is read from one end to the other.
+struct Whole(Reel);
+
+impl Whole {
+    /// `keep_s`: how far back one may go
+    fn open(src: Source, keep_s: f64) -> Result<Self, String> { let (tape, dec) = tape_of(src, keep_s)?; Ok(Self(Reel { tape, dec })) }
+}
+
+impl Upload for Whole {
+    fn go_to(&mut self, at: f64, _len: f64, lim: &Limits) -> Result<Option<(&mut Reel, f64)>, String> { Ok(self.0.tape.go_to(at, lim)?.then_some((&mut self.0, 0.0))) }
+}
+
+/// Only what is needed of it is fetched, much of that at the same time.
+struct Pieces { parts: Parts, now: Option<Reel> }
+
+impl Upload for Pieces {
+    fn handy(&self, at: f64, len: f64) -> f64 { self.parts.handy(at, len) }
+    fn expect(&self, at: f64, len: f64) { self.parts.expect(at, at + len); }
+    fn go_to(&mut self, at: f64, len: f64, lim: &Limits) -> Result<Option<(&mut Reel, f64)>, String> {
+        in_time(lim)?;
+        let Some((begins, audio)) = self.parts.get(at, at + len, at + len) else { return Ok(None) };
+        let (mut tape, dec) = tape_of((Box::new(ReadOnlySource::new(audio)), Some(self.parts.ext.into())), 1.0)?;
+        if !tape.go_to(at - begins, lim)? { return Ok(None); }
+        Ok(Some((self.now.insert(Reel { tape, dec }), begins)))
+    }
+}
+
+/// An upload whose pieces can be fetched in any order. Nearly all of the time goes into waiting for the server: so first
+/// what probably has the preview, and then a few seconds here and there of all the rest, always many pieces at once.
+/// Measured with 57 uploads: reading them from the start took 1.7 s each, 0.2 s of it to compute.
+fn compare_parts(r: &Print, parts: Parts, lim: &Limits) -> Result<Match, String> {
+    let (ref_s, ends) = (r.seconds(), parts.seconds());
+    let mut up = Pieces { parts, now: None };
+    if lim.light && ref_s >= TASTE_REF_S { return taste_at(r, &mut up, &[1.0], lim).map(|(m, _)| m); }
+    // the latest start that is asked for
+    let latest = lim.later_s.max(lim.max_s.min(lim.give_up_s - 10.0 + ref_s)).min(ends) - ref_s;
+    let closer = |a: Option<Match>, b: Option<Match>| [a, b].into_iter().flatten().min_by(|a, b| a.distance.total_cmp(&b.distance));
+    let (mut best, mut rest) = (None, vec![0.0..latest]);
+    if lim.likely_s > 0.0 && lim.likely_s + ref_s < ends {
+        let (m, tried) = window(r, &up.parts, lim.likely_s, lim.give_up_s, lim.max_s, lim)?;
+        if let Some(m) = m.filter(|m| m.distance <= HERE) { return Ok(m); }
+        (best, rest) = (m, vec![0.0..tried.start, tried.end..latest]);
+        let place = match lim.ask.map_or(Told::Nothing, |ask| ask()) { Told::Nothing => None, Told::Maybe(s) => Some((s, false)), Told::Surely(s) => Some((s, true)) };
+        if let Some((s, sure)) = place {
+            if !tried.contains(&s) {
+                let (m, _) = window(r, &up.parts, (s - AROUND_S).max(0.0), s + AROUND_S + START_PRINTS as f64 * HOP as f64 / RATE, s + AROUND_S + ref_s, lim)?;
+                best = closer(best, m);
+            }
+            if let Some(m) = best.filter(|m| sure || m.distance <= HERE) { return Ok(m); }
+        }
+    }
+    let (m, _) = pieces(r, &mut up, &[1.0], &rest, lim)?;
+    closer(best, Some(m)).ok_or_else(|| "the preview is not in it".into())
+}
+
+/// so much earlier or later it may begin in another upload of the same length
+const AROUND_S: f64 = 6.0;
+
+/// Hears an upload from `from` to `max_s`, and only to `give_up_s` when nothing like the preview has begun by then. The best
+/// place, and which starts were tried.
+fn window(r: &Print, parts: &Parts, from: f64, give_up_s: f64, max_s: f64, lim: &Limits) -> Result<(Option<Match>, std::ops::Range<f64>), String> {
+    in_time(lim)?;
+    let max_s = max_s.min(parts.seconds());
+    let Some((begins, audio)) = parts.get(from, give_up_s.min(max_s), max_s) else { return Ok((None, from..from)) };
+    let (mut tape, mut dec) = tape_of((Box::new(ReadOnlySource::new(audio)), Some(parts.ext.into())), 1.0)?;
+    let there = Limits { max_s: max_s - begins, give_up_s: give_up_s - begins, ..*lim };
+    let (mut looking, mut all) = (Looking::new(r), false);
+    let heard = tape.listen(&mut dec, &[1.0], there.max_s, lim, |c| {
+        let on = looking.look(c, &there);
+        // it begins like the preview: now the rest of it, at once
+        if on && looking.started && !all { all = true; parts.expect(give_up_s, max_s); }
+        on
+    })?;
+    let Some(c) = heard.and_then(|(_, mut c)| c.pop()) else { return Ok((None, from..from)) };
+    looking.look(&c, &there);
+    // all of the preview was looked for, or only its start
+    let tried = begins + (c.seconds() - if looking.started { r.seconds() } else { START_PRINTS as f64 * HOP as f64 / RATE }).max(0.0);
+    Ok((looking.found(&c).map(|m| Match { at_s: m.at_s + begins as f32, ..m }), begins..tried))
 }
 
 fn tape_of((src, ext): Source, keep_s: f64) -> Result<(Tape, Box<dyn Decoder>), String> {
@@ -568,53 +682,64 @@ fn tape_of((src, ext): Source, keep_s: f64) -> Result<(Tape, Box<dyn Decoder>), 
     Ok((Tape { format, track_id: track.id, base, kept: VecDeque::new(), next: 0, keep_s }, dec))
 }
 
-/// Looks for a preview that begins within `starts` (seconds) by hearing pieces of the upload.
-fn pieces(r: &Print, tape: &mut Tape, dec: &mut Box<dyn Decoder>, speeds: &[f64], starts: std::ops::Range<f64>, lim: &Limits) -> Result<(Match, f64), String> {
+/// Looks for a preview that begins within one of `starts` (seconds) by hearing pieces of the upload.
+fn pieces(r: &Print, up: &mut impl Upload, speeds: &[f64], starts: &[std::ops::Range<f64>], lim: &Limits) -> Result<(Match, f64), String> {
     // in so short a piece a speed right beside the true one is as good
     let some: Vec<f64> = speeds.iter().copied().step_by(2).collect();
-    let (ref_s, usual) = (r.seconds(), *speeds.get(speeds.len() / 2).ok_or("no speed")?);
+    let (ref_s, usual) = (r.seconds(), middle(speeds));
     // a piece lies in the preview if that begins at most `step` before it
     let step = ref_s - TASTE_S - 1.0;
+    let mut places = Vec::new();
+    for s in starts {
+        let mut from = s.start;
+        while from <= s.end {
+            // (a short preview leaves no room to choose)
+            let handy = up.handy((from + step) * usual, TASTE_S * usual) / usual;
+            from = if handy > from + 2.0 { handy } else { from + step };
+            places.push(from * usual);
+        }
+    }
+    for p in &places { up.expect(*p, TASTE_S * usual); }
     let mut best = (Match { distance: 0.5, at_s: 0.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz: 0 }, usual);
-    let mut at = starts.start + step;
-    while at - step <= starts.end && tape.go_to(at * usual, lim)? {
-        let Some((t, pieces)) = tape.listen(dec, &some, TASTE_S - WIN as f64 / RATE, lim, |_| true)? else { break };
+    for at in places {
+        let Some((reel, begins)) = up.go_to(at, TASTE_S * usual, lim)? else { continue };
+        let Some((t, pieces)) = reel.tape.listen(&mut reel.dec, &some, TASTE_S - WIN as f64 / RATE, lim, |_| true)? else { continue };
         let like = pieces.iter().enumerate().filter_map(|(k, p)| place_in(r, p).map(|(d, o)| (d, o, k))).min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, o, k)) = like.filter(|(d, _, _)| *d < TASTE_LIKE) {
-            tape.go_to((t - o as f64 * HOP as f64 / RATE * some[k] - 1.0).max(0.0), lim)?;
+            let from = (begins + t - o as f64 * HOP as f64 / RATE * some[k] - 1.0).max(0.0);
             let near = &speeds[(2 * k).saturating_sub(1)..(2 * k + 2).min(speeds.len())];
             let (mut looking, all) = (Looking::new(r), Limits { give_up_s: f64::MAX, near: None, ..*lim });
+            let Some((reel, begins)) = up.go_to(from, (ref_s + 3.0) * usual, lim)? else { continue };
             // the first of several speeds does not speak for the others
-            if let Some((t, prints)) = tape.listen(dec, near, ref_s + 2.5, lim, |c| near.len() > 1 || looking.look(c, &all))? {
+            if let Some((t, prints)) = reel.tape.listen(&mut reel.dec, near, ref_s + 2.5, lim, |c| near.len() > 1 || looking.look(c, &all))? {
                 for (c, speed) in prints.iter().zip(near) {
                     if near.len() > 1 { looking = Looking::new(r); }
                     looking.look(c, &all);
-                    if let Some(m) = looking.found(c).filter(|m| m.distance < best.0.distance) { best = (Match { at_s: m.at_s + (t / speed) as f32, ..m }, *speed); }
+                    if let Some(m) = looking.found(c).filter(|m| m.distance < best.0.distance) { best = (Match { at_s: m.at_s + ((begins + t) / speed) as f32, ..m }, *speed); }
                 }
             }
             if best.0.distance <= HERE { break; }
         }
-        at += step;
     }
     Ok(best)
 }
 
 fn compare_from(r: &Print, src: Source, lim: &Limits) -> Result<Match, String> {
     let mut looking = Looking::new(r);
-    if lim.later_s <= lim.max_s.min(lim.give_up_s) || r.seconds() < TASTE_REF_S {
+    if lim.later_s <= lim.max_s.min(lim.give_up_s) {
         let c = listen(src, EVERY, lim.max_s, lim.deadline, |c| looking.look(c, lim))?;
         looking.look(&c, lim);
         return looking.found(&c).ok_or_else(|| "the preview is not in it".into());
     }
-    let (mut tape, mut dec) = tape_of(src, r.seconds() + TASTE_S + 3.0)?;
-    let (_, mut heard) = tape.listen(&mut dec, &[1.0], lim.max_s, lim, |c| looking.look(c, lim))?.ok_or("empty audio")?;
+    let mut up = Whole::open(src, r.seconds() + TASTE_S + 3.0)?;
+    let (_, mut heard) = up.0.tape.listen(&mut up.0.dec, &[1.0], lim.max_s, lim, |c| looking.look(c, lim))?.ok_or("empty audio")?;
     let c = heard.pop().ok_or("empty audio")?;
     looking.look(&c, lim);
     let first = looking.found(&c);
     if let Some(m) = first.filter(|m| m.distance <= HERE) { return Ok(m); }
     // all of the preview was looked for up to here, or only its start
     let tried = (c.seconds() - if looking.started { r.seconds() } else { START_PRINTS as f64 * HOP as f64 / RATE }).max(0.0);
-    let (rest, _) = pieces(r, &mut tape, &mut dec, &[1.0], tried..lim.later_s - r.seconds(), lim)?;
+    let (rest, _) = pieces(r, &mut up, &[1.0], &[tried..lim.later_s - r.seconds()], lim)?;
     Ok(first.filter(|m| m.distance <= rest.distance).unwrap_or(rest))
 }
 
@@ -766,7 +891,7 @@ mod tests {
         let song = tune(7, 60.0, 44_100, 1.0, 0.5);
         let preview = print(&song[44_100 * 15..44_100 * 45], 44_100, 1);
         let stop = AtomicBool::new(false);
-        let lim = Limits { clear: 0.10, max_s: 60.0, give_up_s: f64::MAX, later_s: 0.0, deadline: Instant::now(), stop: &stop, near: None, light: false };
+        let lim = Limits { clear: 0.10, max_s: 60.0, give_up_s: f64::MAX, later_s: 0.0, likely_s: 0.0, deadline: Instant::now(), stop: &stop, near: None, light: false, ask: None };
         // seconds of audio until the answer is there, and the answer
         let read = |upload: &[f32]| {
             let mut l = Looking::new(&preview);
@@ -787,6 +912,81 @@ mod tests {
         assert_eq!(read(&other).0, 99);
     }
 
+    /// AAC in segments of about ten seconds, as SoundCloud has it: what each holds, and how long it is
+    fn segments_of(x: &[f32], rate: usize) -> Vec<(Vec<u8>, f64)> {
+        use std::{io::Write, process::{Command, Stdio}};
+        let mut f = Command::new("ffmpeg").args(["-v", "error", "-f", "s16le", "-ar", &rate.to_string(), "-ac", "1", "-i", "-", "-c:a", "aac", "-b:a", "96k", "-f", "adts", "-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (mut to, pcm) = (f.stdin.take().unwrap(), x.iter().flat_map(|v| ((v * 9_000.0) as i16).to_le_bytes()).collect::<Vec<u8>>());
+        let feeding = std::thread::spawn(move || to.write_all(&pcm).unwrap());
+        let aac = f.wait_with_output().unwrap().stdout;
+        feeding.join().unwrap();
+        let (mut frames, mut i) = (Vec::new(), 0);
+        while i + 7 <= aac.len() {
+            let n = (aac[i + 3] as usize & 3) << 11 | (aac[i + 4] as usize) << 3 | aac[i + 5] as usize >> 5;
+            frames.push(&aac[i..i + n]);
+            i += n;
+        }
+        frames.chunks(10 * rate / 1024).map(|c| (c.concat(), c.len() as f64 * 1024.0 / rate as f64)).collect()
+    }
+
+    #[test]
+    fn only_the_needed_pieces_of_an_upload_are_fetched() {
+        const RATE: usize = 22_050;
+        if !crate::hifi::capabilities().ffmpeg { eprintln!("no ffmpeg here: not tested"); return; }
+        let (song, other) = (tune(7, 170.0, RATE as u32, 1.0, 0.5), tune(8, 170.0, RATE as u32, 1.0, 0.5));
+        type Asked = Arc<std::sync::Mutex<std::collections::BTreeSet<usize>>>;
+        let (song_segs, other_segs) = (segments_of(&song, RATE), segments_of(&other, RATE));
+        // each comparison has a server of its own
+        let serve = |segs: Vec<(Vec<u8>, f64)>| {
+            let (l, asked) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), Asked::default());
+            let (port, a) = (l.local_addr().unwrap().port(), asked.clone());
+            std::thread::spawn(move || for s in l.incoming() {
+                let (mut s, mut head) = (s.unwrap(), [0; 2048]);
+                let got = std::io::Read::read(&mut s, &mut head).unwrap();
+                let body = match String::from_utf8_lossy(&head[..got]).split(['/', ' ']).nth(2).and_then(|p| p.parse::<usize>().ok()) {
+                    Some(i) => { a.lock().unwrap().insert(i); segs[i].0.clone() }
+                    None => (segs.iter().enumerate().map(|(i, s)| format!("#EXTINF:{:.6},\n{i}\n", s.1)).collect::<String>() + "#EXT-X-ENDLIST\n").into_bytes(),
+                };
+                let _ = std::io::Write::write_all(&mut s, &[format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(), &body].concat());
+            });
+            (format!("http://127.0.0.1:{port}/list"), asked)
+        };
+        let stop = AtomicBool::new(false);
+        // as `soundcheck` asks for a preview of Deezer
+        let lim = Limits { clear: 0.10, max_s: 80.0, give_up_s: 58.0, later_s: 900.0, likely_s: 42.0, deadline: Instant::now() + Duration::from_secs(120), stop: &stop, near: None, light: false, ask: None };
+        let hear = |segs: &[(Vec<u8>, f64)], at: usize, s: usize, lim: &Limits| {
+            let (url, asked) = serve(segs.to_vec());
+            let r = compare_parts(&print(&song[at * RATE..(at + s) * RATE], RATE as u32, 1), Parts::open(crate::sources::soundcloud::agent(), &url, "aac").unwrap(), lim);
+            let asked: Vec<usize> = asked.lock().unwrap().iter().copied().collect();
+            (r, asked)
+        };
+        let found = |at: usize, len: usize, lim: &Limits| {
+            let (m, asked) = hear(&song_segs, at, len, lim);
+            let m = m.unwrap();
+            assert!(m.distance < 0.15 && (m.at_s - at as f32).abs() < 0.15, "{at} {len}: {m:?}");
+            asked
+        };
+        let usual = Limits { later_s: 0.0, ..lim };
+        std::thread::scope(|s| {
+            s.spawn(|| assert_eq!(found(48, 30, &lim), [4, 5, 6, 7, 8], "nothing else of it is needed"));
+            // before the usual place, late, at the very end; a short preview; one that is decoded as little as possible
+            for (at, len, light) in [(14, 30, false), (139, 30, false), (121, 18, false), (48, 30, true), (110, 30, true)] { let (lim, found) = (Limits { light, ..lim }, &found); s.spawn(move || found(at, len, &lim)); }
+            s.spawn(|| {
+                let (m, asked) = hear(&other_segs, 48, 30, &lim);
+                assert!(m.unwrap().distance > HERE);
+                assert!(asked.len() <= 11, "even of another song not all is fetched: {asked:?}");
+            });
+            // when only the usual place counts, one that begins earlier is still found, but not one that begins late
+            s.spawn(|| found(14, 30, &usual));
+            s.spawn(|| assert!(hear(&song_segs, 120, 30, &usual).0.unwrap().distance > HERE));
+            // nobody knows where it begins
+            s.spawn(|| found(75, 30, &Limits { max_s: 900.0, give_up_s: f64::MAX, likely_s: 0.0, ..lim }));
+        });
+        stop.store(true, Relaxed);
+        assert!(hear(&song_segs, 48, 30, &lim).0.is_err());
+    }
+
     #[test]
     fn a_few_tastes_find_the_preview_wherever_it_begins() {
         const RATE: usize = 22_050;
@@ -799,7 +999,7 @@ mod tests {
         let (song, other) = (tune(7, 100.0, RATE as u32, 1.0, 0.5), tune(8, 100.0, RATE as u32, 1.0, 0.5));
         let stop = AtomicBool::new(false);
         // a preview that begins within 65 s, as `soundcheck` asks for one of Deezer
-        let lim = Limits { clear: 0.10, max_s: 97.0, give_up_s: 75.0, later_s: 0.0, deadline: Instant::now() + Duration::from_secs(60), stop: &stop, near: None, light: true };
+        let lim = Limits { clear: 0.10, max_s: 97.0, give_up_s: 75.0, later_s: 0.0, likely_s: 0.0, deadline: Instant::now() + Duration::from_secs(60), stop: &stop, near: None, light: true, ask: None };
         for at in [0.0, 22.8, 48.0, 65.0] {
             let from = (at * RATE as f64) as usize;
             let preview = print(&song[from..from + 30 * RATE], RATE as u32, 1);
@@ -841,14 +1041,14 @@ mod tests {
         };
         let preview = print(&song[RATE * 48..RATE * 78], RATE as u32, 1);
         let stop = AtomicBool::new(false);
-        let lim = Limits { clear: 0.10, max_s: 81.0, give_up_s: f64::MAX, later_s: 0.0, deadline: Instant::now() + Duration::from_secs(60), stop: &stop, near: None, light: true };
+        let lim = Limits { clear: 0.10, max_s: 81.0, give_up_s: f64::MAX, later_s: 0.0, likely_s: 0.0, deadline: Instant::now() + Duration::from_secs(60), stop: &stop, near: None, light: true, ask: None };
         for (v, off) in [(1.25, 0.0), (0.85, 0.004), (0.8, -0.0075)] {
             // the length of the upload tells its speed, a little wrong
             let speeds: Vec<f64> = (-4..=4).map(|k| (1.0 + off) / v * (1.0 + k as f64 * 0.0025)).collect();
-            let (m, speed) = taste_at(&preview, faster(&song, v), &speeds, &lim).unwrap();
+            let (m, speed) = taste_at(&preview, &mut Whole::open(faster(&song, v), 60.0).unwrap(), &speeds, &lim).unwrap();
             assert!(m.distance < 0.15 && (speed * v - 1.0).abs() < 0.002 && (m.at_s - 48.0).abs() < 0.5, "{v}: {speed} {m:?}");
             assert!(m.bass_db.abs() < 1.0, "{v}: {m:?}");
-            assert!(taste_at(&preview, faster(&other, v), &speeds, &lim).unwrap().0.distance > 0.33);
+            assert!(taste_at(&preview, &mut Whole::open(faster(&other, v), 60.0).unwrap(), &speeds, &lim).unwrap().0.distance > 0.33);
         }
     }
 
