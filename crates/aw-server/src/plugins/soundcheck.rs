@@ -6,7 +6,10 @@
 //! is played at that speed: what the uploader did is undone.
 //!
 //! A true copy is as long as the song. The sound of a music video is longer: it plays from where the song begins, when
-//! the preview tells where that is, and does not count otherwise.
+//! the preview tells where that is. Otherwise it plays from its start and counts as close to the song.
+//!
+//! A preview can begin anywhere in the song. The first minute or so of an upload is heard as it is, then pieces of the rest.
+//! When nobody has uploaded the song, a cover sung to the same music is played rather than nothing.
 //!
 //! AW_SOUND_CHECK=on (default) prefers a true copy, then the upload that sounds most like the song, then the match by
 //! name; =strict plays true copies only (tracks without an official preview still play); =off matches by name only.
@@ -52,9 +55,18 @@ const NEAR_SHORTER_MS: i64 = 30_000;
 const NEAR_LONGER_MS: i64 = 12_000;
 /// More than this after the song is not played.
 const TAIL_MS: i64 = 8_000;
-/// so much start at most is looked for in an upload that can be entered later, and in one that cannot
-const START_MOST_MS: i64 = 90_000;
-const START_FIXED_MS: i64 = NEAR_LONGER_MS;
+/// so much start at most is looked for in a longer upload
+const START_MOST_MS: i64 = 120_000;
+/// and this much of it is read from one end to the other, the rest in pieces
+const START_READ_MS: i64 = 12_000;
+/// Deezer's previews of Thai songs begin 14, 43, 69, 120 or 259 s into them: the whole upload may have to be heard.
+const ANYWHERE_S: f64 = 900.0;
+/// It sounds like the song and is another version of it: somebody sings it to the same music. Better than silence, or than an
+/// upload that has only the name of the song. Covers sung to the same music were 0.24 to 0.40 away, other songs 0.46 and more.
+const VERSION: f32 = 0.40;
+const VERSION_LONGER_MS: i64 = 20_000;
+/// what it costs that nobody hears the voice of the song in it
+const NO_VOICE_COST: f32 = 0.10;
 /// what it costs that the song had to be cut out: any upload of the song alone is better
 const CUT_COST: f32 = 0.20;
 /// time for one song, all candidates together
@@ -110,6 +122,8 @@ pub struct Reference {
     at_speeds: Mutex<Vec<(f64, Speeds)>>,
     /// latest usual start of the preview in the song, if there is one
     starts_by: Option<f64>,
+    /// where it does begin, once an upload as long as the song has told
+    begins_ms: Mutex<Option<i64>>,
     /// how long the song is, says the shop
     pub song_ms: Option<u64>,
     /// albums that have it
@@ -118,12 +132,12 @@ pub struct Reference {
 
 #[cfg(test)]
 impl Reference {
-    pub fn nothing() -> Self { Self { print: Print::default(), link: String::new(), at_speeds: Mutex::default(), starts_by: None, song_ms: None, albums: Vec::new() } }
+    pub fn nothing() -> Self { Self { print: Print::default(), link: String::new(), at_speeds: Mutex::default(), starts_by: None, begins_ms: Mutex::default(), song_ms: None, albums: Vec::new() } }
 }
 
 fn cand(title: &serde_json::Value, author: &serde_json::Value, duration_ms: u64, url: &serde_json::Value) -> Option<Cand> {
     let url = url.as_str().filter(|u| u.starts_with("https://"))?.to_string();
-    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 0 })
+    Some(Cand { title: title.as_str()?.to_string(), author: author.as_str()?.to_string(), duration_ms, preview_only: false, url, doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 0, cover: false })
 }
 
 /// iTunes only finds a song in the shops that sell it
@@ -233,14 +247,14 @@ pub fn is_preview(url: &str) -> bool {
 /// The official preview of a track. Ok(None): there is none. Err: the services did not answer. `video`: see `listed_in`.
 /// `known`: what `listed` has said already.
 pub fn reference(pairs: &[(String, String)], full: &str, len_ms: u64, video: Option<(&str, &str)>, known: Option<&Listed>, exact: Option<&str>) -> Result<Option<Reference>, String> {
-    let print = |l: Listed, starts_by| soundprint::reference(&l.preview, preview_time()).map(|print| Some(Reference { print, link: l.preview.clone(), at_speeds: Mutex::default(), starts_by, song_ms: Some(l.len_ms), albums: l.albums }));
+    let print = |l: Listed, starts_by| soundprint::reference(&l.preview, preview_time()).map(|print| Some(Reference { print, link: l.preview.clone(), at_speeds: Mutex::default(), starts_by, begins_ms: Mutex::default(), song_ms: Some(l.len_ms), albums: l.albums }));
     let mut trouble = None;
     match known.map_or_else(|| listed(pairs, full, len_ms, video), |l| Ok(Some(l.clone()))) {
         Ok(Some(l)) => return print(l, Some(DEEZER_START_S)),
         Ok(None) => {}
         Err(e) => trouble = Some(e),
     }
-    if let Some(u) = exact { return soundprint::reference(u, preview_time()).map(|print| Some(Reference { print, link: u.to_string(), at_speeds: Mutex::default(), starts_by: None, song_ms: None, albums: Vec::new() })); }
+    if let Some(u) = exact { return soundprint::reference(u, preview_time()).map(|print| Some(Reference { print, link: u.to_string(), at_speeds: Mutex::default(), starts_by: None, begins_ms: Mutex::default(), song_ms: None, albums: Vec::new() })); }
     let Some((artist, song)) = pairs.first() else { return Ok(None) };
     let q = sc::enc(format!("{artist} {song}").trim());
     match util::get_json(&sc::agent(), &format!("https://itunes.apple.com/search?term={q}&entity=song&limit=15&country={}", shop(full))) {
@@ -260,20 +274,19 @@ fn true_copy(m: &Match) -> bool {
 }
 
 /// How many ms at the start of an upload are not the song. None: it is not the song as it was released, or nobody can
-/// tell where it begins. `longer_ms`: how much longer than the song the upload is.
-fn lead_ms(m: &Match, longer_ms: i64, deezer: bool, seekable: bool) -> Option<u64> {
+/// tell where it begins. `longer_ms`: how much longer than the song the upload is. `begins_ms`: the preview, in the song.
+fn lead_ms(m: &Match, longer_ms: i64, begins_ms: Option<i64>) -> Option<u64> {
     if longer_ms.abs() <= LENGTH_MS { return Some(0); }
-    if longer_ms < 0 || !deezer { return None; }
-    let late = (m.at_s * 1000.0) as i64 - DEEZER_START_MS;
+    let late = (m.at_s * 1000.0) as i64 - begins_ms.filter(|_| longer_ms > 0)?;
     // everything that was added comes after the song
     if late.abs() <= 1_500 { return Some(0); }
     // half a second early, rather than cutting into the first note
-    (late > 0 && late <= longer_ms + 2_000 && seekable).then_some((late - 500) as u64)
+    (late > 0 && late <= longer_ms + 2_000).then_some((late - 500) as u64)
 }
 
 /// Can an upload of this length still win? If not it need not be heard: only a Deezer preview tells where the song
-/// begins in a longer one, and a part of the song is not the song.
-fn length_may_do(longer_ms: i64, deezer: bool) -> bool { longer_ms >= -NEAR_SHORTER_MS && (deezer || longer_ms <= NEAR_LONGER_MS) }
+/// begins in a much longer one, and a part of the song is not the song.
+fn length_may_do(longer_ms: i64, deezer: bool) -> bool { longer_ms >= -NEAR_SHORTER_MS && (deezer || longer_ms <= START_MOST_MS) }
 
 /// an upload that is the song, or close to it
 #[derive(Clone, Debug)]
@@ -293,6 +306,8 @@ pub struct Found {
     pub respeeded: bool,
     /// see `Cand::low`
     pub low: u8,
+    /// another version of the song: only when nothing else can be had
+    pub version: bool,
 }
 
 /// lower is better: closeness first, then balance, then a length like the wanted one
@@ -345,14 +360,14 @@ fn hear_at_speed(r: &Reference, c: &Cand, deadline: Instant, stop: &AtomicBool) 
     let best = if cpushare::thrifty() && soundprint::long_enough(&r.print) {
         let speeds: Vec<f64> = (-SPEED_STEPS..=SPEED_STEPS).map(|k| c.speed * (1.0 + k as f64 * SPEED_STEP)).collect();
         let max_s = r.starts_by.map_or(900.0 / c.speed, |b| b + r.print.seconds() + 2.0);
-        Some(soundprint::compare_at_speeds(&r.print, &c.url, &speeds, &Limits { clear: CLEAR, max_s, give_up_s: f64::MAX, deadline, stop, near: None, light: true })?)
+        Some(soundprint::compare_at_speeds(&r.print, &c.url, &speeds, &Limits { clear: CLEAR, max_s, give_up_s: f64::MAX, later_s: 0.0, deadline, stop, near: None, light: true })?)
     } else { with_the_preview_at_speeds(r, c, deadline, stop)? };
     let Some((m, speed)) = best else { return Ok(None) };
     tracing::debug!("resolve: \"{}\" by {} played at {speed:.4} times its speed: {m:?}", c.title, c.author);
     let copy = true_copy(&m);
     if !copy && !(m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB) { return Ok(None); }
     // an upload at the right speed is better
-    Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true, low: grade(&m, c) }))
+    Ok(Some(Found { cost: cost(&m, 0) + CUT_COST, distance: m.distance, url: format!("{}{SKIP_MARK}0*{speed:.4}", c.url), title: c.title.clone(), lead_ms: 0, copy, clear: false, respeeded: true, low: grade(&m, c), version: false }))
 }
 
 /// the preview is brought to the speed of the upload. The best match, and how fast the upload has to be played
@@ -363,6 +378,12 @@ fn with_the_preview_at_speeds(r: &Reference, c: &Cand, deadline: Instant, stop: 
         .filter_map(|(m, (s, _))| Some((m?, 1.0 / s))).min_by(|a, b| a.0.distance.total_cmp(&b.0.distance)))
 }
 
+/// only the music, says its name
+fn voiceless(title: &str) -> bool {
+    let t = norm(title);
+    ["karaoke", "instrumental", "inst", "piano", "backing track", "off vocal"].iter().any(|w| format!(" {t} ").contains(&format!(" {w} "))) || ["คาราโอเกะ", "บรรเลง", "เปียโน", "ดนตรี"].iter().any(|w| t.contains(w))
+}
+
 /// Listens to one upload. Ok(None): it is not the song.
 pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
     if c.speed != 1.0 { return hear_at_speed(&rules.reference, c, deadline, stop); }
@@ -371,17 +392,24 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
     let deezer = r.starts_by.is_some();
     if !length_may_do(longer, deezer) { return Ok(None); }
     let off = longer.unsigned_abs();
-    let seekable = c.url.starts_with(AUDIUS_API) || c.url.starts_with(archive::FILES);
     // a longer upload may have a longer start
-    let late = longer.clamp(0, if seekable { START_MOST_MS } else { START_FIXED_MS }) as f64 / 1000.0;
+    let late = longer.clamp(0, START_READ_MS) as f64 / 1000.0;
+    let later_s = if longer <= START_MOST_MS { ANYWHERE_S } else { 0.0 };
     let (max_s, give_up_s) = match r.starts_by { Some(b) => (b + late + r.print.seconds() + 2.0, b + late + 10.0), None => (900.0, f64::MAX) };
     // whose name speaks against it is heard to the end of the preview: an instrumental can begin like the song
     let clear = if c.doubtful { 0.0 } else { CLEAR };
-    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, deadline, stop, near: near(c, deezer, off), light: cpushare::thrifty() })?;
+    let m = soundprint::compare(&r.print, &c.url, &Limits { clear, max_s, give_up_s, later_s, deadline, stop, near: near(c, deezer, off), light: cpushare::thrifty() })?;
     tracing::debug!("resolve: \"{}\" by {}: {m:?}", c.title, c.author);
-    if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(None); }
-    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: grade(&m, c) });
-    let lead = if true_copy(&m) { lead_ms(&m, longer, deezer, seekable) } else { None };
+    let begins = r.begins_ms.lock().map(|mut b| {
+        // whoever sings it, to the same music it is at the same place
+        if b.is_none() && off <= 2_000 && m.distance <= VERSION { *b = Some((m.at_s * 1000.0) as i64); }
+        b.or(deezer.then_some(DEEZER_START_MS))
+    }).unwrap_or(None);
+    let found = |url: String, lead_ms, copy, clear| Some(Found { cost: cost(&m, off), distance: m.distance, url, title: c.title.clone(), lead_ms, copy, clear, respeeded: false, low: grade(&m, c), version: false });
+    let version = || found(c.url.clone(), 0, false, false).filter(|_| m.distance <= VERSION && (-NEAR_SHORTER_MS..=VERSION_LONGER_MS).contains(&longer))
+        .map(|f| Found { version: true, cost: f.cost + if voiceless(&c.title) { NO_VOICE_COST } else { 0.0 }, ..f });
+    if c.doubtful && !(true_copy(&m) && m.distance <= CLEAR && off <= DOUBTFUL_MS) { return Ok(version()); }
+    let lead = if true_copy(&m) { lead_ms(&m, longer, begins) } else { None };
     Ok(match lead {
         // an album in one piece, the song in a loop, the end of a music video
         Some(l) if longer - l as i64 > TAIL_MS => found(format!("{}{SKIP_MARK}{l}+{len_ms}", c.url), l, true, false).map(|f| Found { cost: f.cost.min(f.distance + 0.1) + CUT_COST, ..f }),
@@ -389,7 +417,9 @@ pub fn hear(rules: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Re
         Some(l) => found(format!("{}{SKIP_MARK}{l}", c.url), l, true, m.distance <= CLEAR && off <= 3_000),
         // a long start would be heard before the song
         None if m.distance <= NEAR && m.bass_db.abs() <= NEAR_BASS_DB && (-NEAR_SHORTER_MS..=NEAR_LONGER_MS).contains(&longer) => found(c.url.clone(), 0, false, false),
-        None => None,
+        // The song itself, and more. It may begin with a scene of its video: that is not as bad as somebody else singing.
+        None if true_copy(&m) && (0..=START_MOST_MS).contains(&longer) => found(c.url.clone(), 0, false, false).map(|f| Found { cost: m.distance + off as f32 / 400_000.0, ..f }),
+        None => version(),
     })
 }
 
@@ -411,30 +441,31 @@ mod tests {
     fn a_music_video_plays_from_where_the_song_begins() {
         let at = |at_s| Match { distance: 0.05, at_s, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz: 0 };
         // measured: "Starboy", "Dance Monkey" (more is added at its end)
-        assert_eq!(lead_ms(&at(89.32), 43_000, true, true), Some(40_820));
-        assert_eq!(lead_ms(&at(63.2), 27_000, true, true), Some(14_700));
-        assert_eq!(lead_ms(&at(48.3), 20_000, true, false), Some(0), "all of it comes after the song");
-        assert_eq!(lead_ms(&at(31.2), 1_000, true, false), Some(0), "as long as the song: it begins with it");
-        assert_eq!(lead_ms(&at(89.32), 43_000, true, false), None, "a stream that cannot be entered later");
-        assert_eq!(lead_ms(&at(89.32), 43_000, false, true), None, "Apple's previews begin anywhere");
-        assert_eq!(lead_ms(&at(89.32), 20_000, true, true), None, "more start than was added");
-        assert_eq!(lead_ms(&at(20.0), 20_000, true, true), None);
-        assert_eq!(lead_ms(&at(48.0), -20_000, true, true), None, "a part of the song");
+        const USUAL: Option<i64> = Some(DEEZER_START_MS);
+        assert_eq!(lead_ms(&at(89.32), 43_000, USUAL), Some(40_820));
+        assert_eq!(lead_ms(&at(63.2), 27_000, USUAL), Some(14_700));
+        assert_eq!(lead_ms(&at(48.3), 20_000, USUAL), Some(0), "all of it comes after the song");
+        assert_eq!(lead_ms(&at(31.2), 1_000, USUAL), Some(0), "as long as the song: it begins with it");
+        assert_eq!(lead_ms(&at(89.32), 43_000, None), None, "Apple's previews begin anywhere");
+        assert_eq!(lead_ms(&at(89.32), 43_000, Some(89_500)), Some(0), "another upload told where this one begins");
+        assert_eq!(lead_ms(&at(89.32), 20_000, USUAL), None, "more start than was added");
+        assert_eq!(lead_ms(&at(20.0), 20_000, USUAL), None);
+        assert_eq!(lead_ms(&at(48.0), -20_000, USUAL), None, "a part of the song");
     }
 
     #[test]
     fn only_uploads_that_can_win_are_heard() {
         assert!([-30_000, 0, 12_000].iter().all(|l| length_may_do(*l, true) && length_may_do(*l, false)));
-        assert!(length_may_do(43_000, true) && !length_may_do(43_000, false), "a music video, with and without a Deezer preview");
+        assert!(length_may_do(START_MOST_MS, false) && length_may_do(300_000, true) && !length_may_do(START_MOST_MS + 1, false), "a music video, with and without a Deezer preview");
         assert!(!length_may_do(-30_001, true) && !length_may_do(-30_001, false));
         // nothing that is left out could have been a true copy
         let m = Match { distance: 0.01, at_s: 48.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz: 0 };
-        for l in (-90_000..90_000).step_by(500) { for d in [true, false] { assert!(length_may_do(l, d) || lead_ms(&m, l, d, true).is_none(), "{l}"); } }
+        for l in (-90_000..200_000).step_by(500) { for d in [true, false] { assert!(length_may_do(l, d) || lead_ms(&m, l, d.then_some(DEEZER_START_MS)).is_none(), "{l}"); } }
     }
 
     #[test]
     fn the_first_place_to_listen_is_known_when_the_size_is() {
-        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes, low: 0, hope: 0 };
+        let c = |url: &str, ms, bytes| Cand { title: String::new(), author: String::new(), duration_ms: ms, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes, low: 0, hope: 0, cover: false };
         let (sc, au, ia) = ("https://soundcloud.com/a/b", format!("{AUDIUS_API}/tracks/x/stream"), format!("{}x/y.mp3", archive::FILES));
         let n = near(&c(&ia, 200_000, 4_000_000), true, 1_000).unwrap();
         assert_eq!((n.from_s, n.byte, n.size), (36.0, 720_000, 4_000_000));
@@ -447,7 +478,7 @@ mod tests {
 
     #[test]
     fn what_was_heard_counts_more_than_what_the_file_says() {
-        let c = Cand { title: String::new(), author: String::new(), duration_ms: 0, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0, low: 1, hope: 0 };
+        let c = Cand { title: String::new(), author: String::new(), duration_ms: 0, preview_only: false, url: String::new(), doubtful: false, speed: 1.0, bytes: 0, low: 1, hope: 0, cover: false };
         let m = |top_khz| Match { distance: 0.01, at_s: 48.0, bass_db: 0.0, presence_db: 0.0, treble_db: 0.0, top_khz };
         assert_eq!([0, 20, 19, 18, 17, 16, 15, 14].map(|k| grade(&m(k), &c)), [1, 0, 0, 1, 1, 2, 2, 3]);
     }

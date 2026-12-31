@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, io::Write, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 /// Raise this when the matching gets better: what an older version found is then looked for again.
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 /// from this one on the true copies are still right, only what was found for want of one is looked for again
 const COPIES_SINCE: u64 = 2;
 /// a file larger than this is not ours
@@ -30,7 +30,7 @@ fn verdict_name(v: Option<Verdict>) -> &'static str {
 /// `settings`: matches found under other settings are not reused
 pub fn to_text(hits: &HashMap<String, Hit>, settings: &str) -> String {
     let list: Vec<Value> = hits.iter().filter(|(_, h)| h.fresh()).map(|(key, h)| {
-        let cands: Vec<Value> = h.cands.iter().map(|c| json!([c.title, c.author, c.duration_ms, c.url, c.doubtful, c.speed, c.hope])).collect();
+        let cands: Vec<Value> = h.cands.iter().map(|c| json!([c.title, c.author, c.duration_ms, c.url, c.doubtful, c.speed, c.hope, c.cover])).collect();
         json!([key, h.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()), verdict_name(h.sound), h.url, cands])
     }).collect();
     json!({"version": VERSION, "settings": settings, "matches": list}).to_string()
@@ -56,7 +56,7 @@ pub fn from_text(text: &str, settings: &str) -> Result<HashMap<String, Hit>, Str
             url: https(&m[3])?,
             cands: m[4].as_array()?.iter().filter_map(|c| Some(Cand {
                 title: c[0].as_str()?.into(), author: c[1].as_str()?.into(), duration_ms: c[2].as_u64()?, preview_only: false, url: https(&c[3])?, doubtful: c[4].as_bool().unwrap_or(true), speed: c[5].as_f64().unwrap_or(1.0), bytes: 0, low: 0,
-                hope: c[6].as_u64().map_or(0, |h| h.min(super::resolve::MOST_HOPE as u64) as u8)
+                hope: c[6].as_u64().map_or(0, |h| h.min(super::resolve::MOST_HOPE as u64) as u8), cover: c[7].as_bool().unwrap_or(false)
             })).collect(),
         };
         (hit.fresh() && (version == VERSION || hit.sound == Some(Verdict::TrueCopy))).then_some((m[0].as_str()?.to_string(), hit))
@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     fn hit(age_s: u64, url: &str, sound: Option<Verdict>) -> Hit {
-        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into(), doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 3 }];
+        let cands = vec![Cand { title: "เพลง \"A\"".into(), author: "B".into(), duration_ms: 200_000, preview_only: false, url: "https://c".into(), doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 3, cover: false }];
         Hit { at: SystemTime::now() - Duration::from_secs(age_s), url: url.into(), sound, cands }
     }
 

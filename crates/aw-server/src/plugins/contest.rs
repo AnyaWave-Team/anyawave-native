@@ -49,7 +49,8 @@ pub struct Outcome {
 struct Inner {
     rules: Option<Arc<Rules>>,
     queue: [VecDeque<Cand>; 2],
-    /// uploads at another speed: they take the most work, and one at the right speed is better
+    /// Uploads at another speed: they take the most work, and one at the right speed is better. Then other versions, for want of
+    /// the song.
     last: VecDeque<Cand>,
     /// link and speed
     seen: HashSet<(String, u64)>,
@@ -67,6 +68,10 @@ struct Inner {
     failed: [usize; 2],
     copy: Option<Found>,
     near: Option<Found>,
+    /// the other version of the song that sounds most like it
+    version: Option<Found>,
+    /// links of uploads that were heard and are not the song
+    refused: HashSet<String>,
     /// there is a clear copy, but of low quality: so many others are still listened to
     spare: Option<usize>,
     /// how low it is: only what is better than that is still of use
@@ -103,6 +108,7 @@ impl Inner {
         // the last ones when no others can come, or when nothing has the name of the song
         let turn = self.searching[0] == 0 || matches!(self.named, Some(Err(_)));
         if self.copy.is_some() { self.last.clear(); }
+        if self.near.is_some() { self.last.retain(|c| !c.cover); }
         let next = if usual.is_none() && turn { self.last.pop_front() } else { usual };
         if let (Some(_), Some(n)) = (&next, &mut self.spare) { *n -= 1; }
         next
@@ -186,8 +192,9 @@ impl Contest {
         for c in cands {
             if s.spare.is_some() && c.low >= s.bar || !s.seen.insert((c.url.clone(), c.speed.to_bits())) { continue; }
             if c.hope >= GOOD_HOPE { s.hopes.push(c.clone()); }
-            if c.speed != 1.0 { s.last.push_back(c.clone()) } else { s.queue[kind(c)].push_back(c.clone()) }
+            if c.speed != 1.0 || c.cover { s.last.push_back(c.clone()) } else { s.queue[kind(c)].push_back(c.clone()) }
         }
+        s.last.make_contiguous().sort_by_key(|c| c.cover);
         // the likeliest of all first; those with equal hope stay in their order
         for q in &mut s.queue { q.make_contiguous().sort_by_key(|c| std::cmp::Reverse(c.hope)); }
         self.listen(&mut s);
@@ -237,9 +244,11 @@ impl Contest {
         s.heard[k] += 1;
         s.hearing[k] -= 1;
         // one that took too long to read may be the song all the same
-        let refused = match &r { Ok(f) => f.is_none(), Err(_) => !s.ended && Instant::now() < self.deadline };
+        let refused = match &r { Ok(f) => f.as_ref().is_none_or(|f| f.version), Err(_) => !s.ended && Instant::now() < self.deadline };
         if refused { s.hopes.retain(|h| h.url != c.url); }
+        if refused && r.is_ok() { s.refused.insert(c.url.clone()); }
         match r {
+            Ok(Some(f)) if f.version => if s.version.as_ref().is_none_or(|old| f.cost < old.cost) { s.version = Some(f); },
             Ok(Some(f)) => {
                 s.ended |= f.clear && f.low == 0;
                 if f.clear && f.low > 0 && (s.spare.is_none() || f.low < s.bar) {
@@ -339,6 +348,13 @@ impl Contest {
         s.copy.as_ref().or(s.near.as_ref()).cloned()
     }
 
+    /// What to play instead of the match by name, when that was heard and is not the song, or when there is none: another
+    /// version that at least sounds like it.
+    pub fn version(&self) -> Option<Found> {
+        let s = self.lock();
+        s.version.as_ref().filter(|_| !matches!(&s.named, Some(Ok(u)) if !s.refused.contains(u))).cloned()
+    }
+
     /// What to play when nothing was heard in time that is the song: the upload with the most hope that nobody has refused.
     pub fn likeliest(&self) -> Option<Cand> { self.lock().hopes.iter().rev().max_by_key(|c| c.hope).cloned() }
 }
@@ -350,9 +366,9 @@ mod tests {
     const MS: fn(u64) -> Duration = Duration::from_millis;
     fn patience(best: u64, copy: u64, all: u64) -> Patience { Patience { for_the_best: MS(best), for_a_copy: MS(copy), for_a_likely_one: MS(all), for_a_hopeful_one: MS(all), at_all: MS(all) } }
 
-    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 0 } }
+    fn cand(url: &str) -> Cand { Cand { title: url.into(), author: String::new(), duration_ms: 0, preview_only: false, url: url.into(), doubtful: false, speed: 1.0, bytes: 0, low: 0, hope: 0, cover: false } }
 
-    /// "copy 100 0.05": after 100 ms a copy at this distance; also "near", "other" and "error"
+    /// "copy 100 0.05": after 100 ms a copy at this distance; also "near", "version", "other" and "error"
     fn ear(_: &Rules, c: &Cand, deadline: Instant, stop: &AtomicBool) -> Result<Option<Found>, String> {
         let f: Vec<&str> = c.url.split(' ').collect();
         let until = Instant::now() + MS(f[1].parse().unwrap());
@@ -362,7 +378,7 @@ mod tests {
         }
         let cost = || f[2].parse::<f32>().unwrap();
         match f[0] {
-            "copy" | "near" => Ok(Some(Found { cost: cost(), distance: cost(), url: c.url.clone(), title: c.url.clone(), lead_ms: 0, copy: f[0] == "copy", clear: f[0] == "copy" && cost() < 0.1, respeeded: c.speed != 1.0, low: c.low })),
+            "copy" | "near" | "version" => Ok(Some(Found { cost: cost(), distance: cost(), url: c.url.clone(), title: c.url.clone(), lead_ms: 0, copy: f[0] == "copy", clear: f[0] == "copy" && cost() < 0.1, respeeded: c.speed != 1.0, low: c.low, version: f[0] == "version" })),
             "other" => Ok(None),
             _ => Err("no".into()),
         }
@@ -481,6 +497,32 @@ mod tests {
         let o = c.outcome();
         assert_eq!((o.heard, ORDER.lock().unwrap().join(" ").replace(archive::FILES, "")), (7, "d f e b g a c".to_string()));
         assert!(c.likeliest().is_none(), "all were refused");
+    }
+
+    #[test]
+    fn another_version_stands_in_for_what_is_not_the_song() {
+        let over = |urls: &[&str], named: Result<String, String>| {
+            let c = run(9, urls);
+            c.set_named(named);
+            let o = c.outcome();
+            assert!(o.copy.is_none());
+            (url(c.version()), url(o.near))
+        };
+        let two = ["version 10 0.37", "version 20 0.35", "other 10"];
+        let best = Some("version 20 0.35".to_string());
+        assert_eq!(over(&two, Err("no match".into())), (best.clone(), None), "better than nothing");
+        assert_eq!(over(&two, Ok("other 10".into())), (best.clone(), None), "better than what was heard and is not the song");
+        assert_eq!(over(&two, Ok("version 10 0.37".into())), (best, None));
+        assert_eq!(over(&two, Ok("https://unheard".into())), (None, None), "that one may be the song");
+        assert_eq!(over(&["other 10"], Err("no match".into())), (None, None));
+        // covers come last, and not at all when something close to the song is there
+        let c = Contest::new(ear, 1, MS(400));
+        let search = c.search();
+        search.offer(&[Cand { cover: true, doubtful: true, ..cand("version 5 0.3") }, cand("near 5 0.3")]);
+        search.done();
+        c.begin(Rules { reference: Reference::nothing(), len_ms: 0 });
+        let o = c.outcome();
+        assert_eq!((url(o.near).as_deref(), o.heard), (Some("near 5 0.3"), 1));
     }
 
     #[test]
