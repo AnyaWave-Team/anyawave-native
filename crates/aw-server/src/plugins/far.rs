@@ -15,6 +15,8 @@ const EVERY: Duration = Duration::from_secs(25);
 /// An answer takes 0.2 to 0.6 s. A connection over that distance now and then dies without a word, and it was 8 s before the
 /// system gave it up: after this time the same is asked on a second one.
 const LATE: Duration = Duration::from_millis(700);
+/// the agent and its retries give up before that
+const MOST: Duration = Duration::from_secs(90);
 
 pub struct Far { door: &'static str, lines: usize, agent: OnceLock<ureq::Agent>, state: Mutex<State> }
 struct State { used: Option<Instant>, kept: bool }
@@ -34,14 +36,14 @@ impl Far {
     /// GET, as `util::get` does it, over the connection that is kept.
     pub fn get(&'static self, url: &str, headers: &'static [(&str, &str)]) -> Result<String, String> {
         let (a, url) = (self.take(false), url.to_string());
-        first_of_two(LATE, move |tx| { let _ = tx.send(util::get(&a, &url, headers)); })
+        first_of_two(LATE, MOST, move |tx| { let _ = tx.send(util::get(&a, &url, headers)); })
     }
 
     /// The start of an answer, up to where `enough` finds what it needs. The rest, which takes more trips, is read when
     /// nobody waits for it any more: the connection is of use again only then.
     pub fn get_start(&'static self, url: &str, enough: fn(&str) -> bool) -> Result<String, String> {
         let (a, url) = (self.take(false), url.to_string());
-        first_of_two(LATE, move |tx| {
+        first_of_two(LATE, MOST, move |tx| {
             let told = Cell::new(false);
             let all = util::get_and(&a, &url, &[], |r| util::start_of(r.into_reader(), &|b: &[u8]| {
                 if !told.get() {
@@ -92,18 +94,16 @@ impl Far {
             let (a, door) = (a.clone(), self.door);
             let _ = std::thread::Builder::new().name("aw-far".into()).stack_size(256 << 10).spawn_scoped(s, move || {
                 cpushare::set_background();
-                let _ = first_of_two(LATE, move |tx| { let _ = tx.send(util::get(&a, door, &[])); });
+                let _ = first_of_two(LATE, MOST, move |tx| { let _ = tx.send(util::get(&a, door, &[])); });
             });
         });
     }
 }
 
-type Answer = Result<String, String>;
-
 /// Asks, and once more beside it when there is no answer after `late`: the first good one is taken. `ask` sends one answer,
-/// and may have something left to do then.
-fn first_of_two(late: Duration, ask: impl Fn(&Sender<Answer>) + Clone + Send + 'static) -> Answer {
-    let (tx, rx) = channel();
+/// and may have something left to do then. After `most` nobody waits any more.
+pub(super) fn first_of_two<T: Send + 'static>(late: Duration, most: Duration, ask: impl Fn(&Sender<Result<T, String>>) + Clone + Send + 'static) -> Result<T, String> {
+    let (t0, (tx, rx)) = (Instant::now(), channel());
     let quiet = cpushare::is_background();
     let send = || {
         let (ask, tx) = (ask.clone(), tx.clone());
@@ -116,7 +116,7 @@ fn first_of_two(late: Duration, ask: impl Fn(&Sender<Answer>) + Clone + Send + '
     send();
     drop(tx);
     let mut last = Err("no answer".to_string());
-    for r in rx {
+    while let Ok(r) = rx.recv_timeout(most.saturating_sub(t0.elapsed())) {
         if r.is_ok() { return r; }
         last = r;
     }
@@ -132,7 +132,7 @@ mod tests {
     fn ask(what: fn(u32) -> (u64, Result<&'static str, &'static str>)) -> (Result<String, String>, u32, u128) {
         let n = Arc::new(AtomicU32::new(0));
         let (count, t) = (n.clone(), Instant::now());
-        let r = first_of_two(Duration::from_millis(100), move |tx| {
+        let r = first_of_two(Duration::from_millis(100), Duration::from_millis(1_500), move |tx| {
             let (ms, r) = what(count.fetch_add(1, SeqCst));
             std::thread::sleep(Duration::from_millis(ms));
             let _ = tx.send(r.map(str::to_string).map_err(str::to_string));
@@ -150,6 +150,9 @@ mod tests {
         // in time: asked once, also when it is a no
         assert_eq!((ask(|_| (0, Ok("a"))).0, ask(|_| (0, Ok("a"))).1), (Ok("a".into()), 1));
         assert_eq!((ask(|_| (0, Err("HTTP 404"))).0, ask(|_| (0, Err("HTTP 404"))).1), (Err("HTTP 404".into()), 1));
+        // nobody answers
+        let (r, n, ms) = ask(|_| (5_000, Ok("a")));
+        assert!(r.is_err() && n == 2 && ms < 3_000, "{r:?} {n} {ms}");
         // both fail
         assert_eq!(ask(|_| (150, Err("HTTP 500"))).0, Err("HTTP 500".into()));
     }

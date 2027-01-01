@@ -319,3 +319,18 @@ async fn answers_have_every_field_that_lavalink_clients_require() {
     let e: Value = serde_json::from_str(&r.rx.recv().await.unwrap()).unwrap();
     assert!(e["type"] == "TrackExceptionEvent" && texts(&e["exception"]), "{e}");
 }
+
+/// A track that takes long to be found or opened must not hold up anything else: its thread kept the filters locked meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volume_filters_and_skips_do_not_wait_for_a_track_that_is_being_opened() {
+    let r = rig();
+    r.patch(json!({"track": {"encoded": enc("wait4000/a5.wav")}})).await;
+    ms(300).await;
+    let t = Instant::now();
+    r.patch(json!({"volume": 50})).await;
+    r.patch(json!({"filters": {"equalizer": [{"band": 1, "gain": 0.2}]}})).await;
+    r.patch(json!({"track": {"encoded": enc("skipped/b20.wav")}})).await;
+    assert!(t.elapsed() < Duration::from_millis(1_000), "the requests took {:?}", t.elapsed());
+    while r.pos() < 20 && t.elapsed() < Duration::from_secs(6) { ms(5).await; }
+    assert!(t.elapsed() < Duration::from_millis(2_000), "the sound of the other track took {:?}", t.elapsed());
+}

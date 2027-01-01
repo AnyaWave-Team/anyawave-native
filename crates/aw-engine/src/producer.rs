@@ -1526,8 +1526,11 @@ fn run_inner(input: Input, chain: Arc<Mutex<crate::dsp::FilterChain>>, tx: Produ
     let _ = ctl.worker.set(std::thread::current());
     let hint0 = ctl.len_hint_ms.load(Relaxed);
     let hint0 = (hint0 > 0).then_some(hint0);
+    // on a line of its own: the lock must be free while the track is looked for and opened, or a new volume, a filter and with
+    // them a skip would wait for that
+    let volume = chain.lock().unwrap_or_else(|e| e.into_inner()).only_volume();
     // as fast as possible = a benchmark: that measures the encoder
-    let mut cur = ctl.open_with(|| if throttle { Track::open_shared(&input, start_ms, hint0, chain.lock().unwrap_or_else(|e| e.into_inner()).only_volume()) } else { Track::open(&input, start_ms, hint0) })?;
+    let mut cur = ctl.open_with(|| if throttle { Track::open_shared(&input, start_ms, hint0, volume) } else { Track::open(&input, start_ms, hint0) })?;
     ctl.cur_len_ms.store(cur.len_ms.unwrap_or(0), Relaxed);
 
     let mut pipe = Pipe {

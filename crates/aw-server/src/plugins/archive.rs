@@ -14,6 +14,9 @@ pub const FILES: &str = "https://archive.org/download/";
 /// items whose files are looked at, and how many at once (each is a request)
 const ITEMS: usize = 10;
 const AT_ONCE: usize = 5;
+/// It mostly answers in a second. Asked once more after the first, given up after the second.
+const LATE: Duration = Duration::from_millis(1800);
+const MOST: Duration = Duration::from_secs(8);
 /// answers of the search: those whose names say most are looked at
 const ANSWERS: usize = 40;
 
@@ -153,16 +156,17 @@ fn files(id: &str, v: &Value) -> Vec<Cand> {
 /// Looks for items that may have the song. `more` gets all files known so far whenever an item was read, and says whether to
 /// go on. Err: the archive did not answer.
 pub fn search(artist: &str, song: &str, ask: Ask, more: &(dyn Fn(&[Cand]) -> bool + Sync)) -> Result<(), String> {
-    let a = sc::agent_waiting(8);
+    let t0 = Instant::now();
     let url = format!("https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&rows={ANSWERS}&output=json", sc::enc(&query(artist, song, &ask)));
-    let v = slimjson::parse(&util::get(&a, &url, &[])?, &["response", "docs", "identifier", "title"])?;
+    let v = slimjson::parse(&util::get_soon(&url, LATE, MOST)?, &["response", "docs", "identifier", "title"])?;
     let ids = likeliest(v["response"]["docs"].as_array().ok_or("archive.org: no list of items")?, song, &ask);
+    tracing::debug!("resolve: archive.org names {} items for \"{song}\" after {:.1} s", ids.len(), t0.elapsed().as_secs_f32());
     let (next, files_of) = (Mutex::new(ids.iter()), Mutex::new((Vec::new(), 0)));
     std::thread::scope(|s| for _ in 0..AT_ONCE.min(ids.len()) {
         s.spawn(|| loop {
             let Some(id) = next.lock().unwrap_or_else(|p| p.into_inner()).next() else { return };
             const KEEP: [&str; 18] = ["d1", "server", "dir", "is_dark", "metadata", "access-restricted-item", "title", "creator", "artist", "files", "name", "format", "length", "private", "source", "original", "error", "size"];
-            match util::get(&a, &format!("https://archive.org/metadata/{}", sc::enc(id)), &[]).and_then(|t| slimjson::parse(&t, &KEEP)) {
+            match util::get_soon(&format!("https://archive.org/metadata/{}", sc::enc(id)), LATE, MOST).and_then(|t| slimjson::parse(&t, &KEEP)) {
                 Ok(v) => {
                     let mut g = files_of.lock().unwrap_or_else(|p| p.into_inner());
                     g.0.extend(files(id, &v));

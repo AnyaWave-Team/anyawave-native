@@ -357,6 +357,8 @@ pub fn load(id: &str) -> Option<Value> {
         resolve::prefetch(urls);
     } else if out["loadType"] == "track" {
         resolve::prepare(&play_url_of_track(&out["data"]));
+    } else if let Some(first) = out["data"].as_array().and_then(|a| a.first()) {
+        resolve::guess(&play_url_of_track(first));
     }
     Some(out)
 }

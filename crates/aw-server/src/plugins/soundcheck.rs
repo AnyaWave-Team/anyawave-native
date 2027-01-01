@@ -172,6 +172,10 @@ fn listed_in(found: &[Cand], pairs: &[(String, String)], full: &str, len_ms: u64
     Some(Listed { artist: c.author.clone(), title: c.title.clone(), len_ms: c.duration_ms, preview: c.url.clone(), albums: Vec::new() })
 }
 
+/// Deezer and Apple answer in 0.2 to 1.7 s: asked once more after the first, given up after the second
+const SHOP_LATE: Duration = Duration::from_millis(1500);
+const SHOP_MOST: Duration = Duration::from_secs(8);
+const PREVIEW_LATE: Duration = Duration::from_millis(1200);
 /// albums looked for besides the song
 const ALBUMS: usize = 3;
 
@@ -208,7 +212,7 @@ pub fn listed(pairs: &[(String, String)], full: &str, len_ms: u64, video: Option
     // the first two are the two ways to read a title, the others only write the same in another way
     for (artist, song) in pairs.iter().take(2) {
         pace_deezer();
-        match util::get_json(&sc::agent(), &format!("https://api.deezer.com/search?q={}&limit=15", sc::enc(format!("{artist} {song}").trim()))) {
+        match util::get_json_soon(&format!("https://api.deezer.com/search?q={}&limit=15", sc::enc(format!("{artist} {song}").trim())), SHOP_LATE, SHOP_MOST) {
             Ok(v) if v.get("error").is_none() => {
                 let found: Vec<Cand> = v["data"].as_array().into_iter().flatten()
                     .filter_map(|t| cand(&t["title"], &t["artist"]["name"], t["duration"].as_u64()? * 1000, &t["preview"])).collect();
@@ -248,20 +252,29 @@ pub fn is_preview(url: &str) -> bool {
     url.starts_with("https://") && sc::host_of(url).is_some_and(|h| h == "p.scdn.co" || h == "audio-ssl.itunes.apple.com")
 }
 
+/// A preview is there in less than a second as a rule. All uploads wait for it, so a silent server is asked once more.
+fn print_of(link: &str) -> Result<Print, String> {
+    let (t0, url, small) = (Instant::now(), link.to_string(), cpushare::small());
+    let late = if small { PREVIEW_LATE * 8 } else { PREVIEW_LATE };
+    let r = super::far::first_of_two(late, preview_time(), move |tx| { let _ = tx.send(soundprint::reference(&url, preview_time())); });
+    tracing::debug!("resolve: the preview was read in {:.1} s", t0.elapsed().as_secs_f32());
+    r
+}
+
 /// The official preview of a track. Ok(None): there is none. Err: the services did not answer. `video`: see `listed_in`.
 /// `known`: what `listed` has said already.
 pub fn reference(pairs: &[(String, String)], full: &str, len_ms: u64, video: Option<(&str, &str)>, known: Option<&Listed>, exact: Option<&str>) -> Result<Option<Reference>, String> {
-    let print = |l: Listed, starts_by| soundprint::reference(&l.preview, preview_time()).map(|print| Some(Reference { print, link: l.preview.clone(), at_speeds: Mutex::default(), starts_by, begins_ms: Mutex::default(), song_ms: Some(l.len_ms), albums: l.albums }));
+    let print = |l: Listed, starts_by| print_of(&l.preview).map(|print| Some(Reference { print, link: l.preview.clone(), at_speeds: Mutex::default(), starts_by, begins_ms: Mutex::default(), song_ms: Some(l.len_ms), albums: l.albums }));
     let mut trouble = None;
     match known.map_or_else(|| listed(pairs, full, len_ms, video), |l| Ok(Some(l.clone()))) {
         Ok(Some(l)) => return print(l, Some(DEEZER_START_S)),
         Ok(None) => {}
         Err(e) => trouble = Some(e),
     }
-    if let Some(u) = exact { return soundprint::reference(u, preview_time()).map(|print| Some(Reference { print, link: u.to_string(), at_speeds: Mutex::default(), starts_by: None, begins_ms: Mutex::default(), song_ms: None, albums: Vec::new() })); }
+    if let Some(u) = exact { return print_of(u).map(|print| Some(Reference { print, link: u.to_string(), at_speeds: Mutex::default(), starts_by: None, begins_ms: Mutex::default(), song_ms: None, albums: Vec::new() })); }
     let Some((artist, song)) = pairs.first() else { return Ok(None) };
     let q = sc::enc(format!("{artist} {song}").trim());
-    match util::get_json(&sc::agent(), &format!("https://itunes.apple.com/search?term={q}&entity=song&limit=15&country={}", shop(full))) {
+    match util::get_json_soon(&format!("https://itunes.apple.com/search?term={q}&entity=song&limit=15&country={}", shop(full)), SHOP_LATE, SHOP_MOST) {
         Ok(v) => {
             let found: Vec<Cand> = v["results"].as_array().into_iter().flatten()
                 .filter_map(|t| cand(&t["trackName"], &t["artistName"], t["trackTimeMillis"].as_u64()?, &t["previewUrl"])).collect();

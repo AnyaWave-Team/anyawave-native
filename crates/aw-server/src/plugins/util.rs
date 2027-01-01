@@ -50,6 +50,20 @@ pub fn get(a: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Result<Strin
     get_and(a, url, headers, aw_engine::sources::soundcloud::body_text)
 }
 
+/// For a service that a player waits for: asks once more when there is no answer after `late`, and gives up after `most`.
+/// Now and then an answer never comes, while the same question is answered at once on another connection.
+pub fn get_soon(url: &str, late: Duration, most: Duration) -> Result<String, String> {
+    // a small host may itself be the slow one
+    let (late, most) = if aw_engine::cpushare::small() { (late * 3, most * 3) } else { (late, most) };
+    let (what, first) = (short_url(url).to_string(), std::sync::atomic::AtomicBool::new(true));
+    let (url, first) = (url.to_string(), std::sync::Arc::new(first));
+    super::far::first_of_two(late, most, move |tx| {
+        // the second one on a connection of its own
+        let a = if first.swap(false, std::sync::atomic::Ordering::Relaxed) { aw_engine::sources::soundcloud::agent_waiting(8) } else { aw_engine::sources::soundcloud::new_agent(8) };
+        let _ = tx.send(get(&a, &url, &[]));
+    }).map_err(|e| if e == "no answer" { format!("GET {what}: no answer") } else { e })
+}
+
 /// The start of a page, up to where `enough` finds what it needs (all of it when it does not).
 pub fn get_start(a: &ureq::Agent, url: &str, headers: &[(&str, &str)], enough: impl Fn(&[u8]) -> bool) -> Result<String, String> {
     get_and(a, url, headers, |r| start_of(r.into_reader(), &enough))
@@ -195,6 +209,11 @@ pub fn get_follow(url: &str, cookies: &str, headers: &[(&str, &str)]) -> Result<
 pub fn get_json(a: &ureq::Agent, url: &str) -> Result<Value, String> {
     let t = get(a, url, &[])?;
     serde_json::from_str(&t).map_err(|e| format!("json: {e}"))
+}
+
+/// `get_soon`, for JSON
+pub fn get_json_soon(url: &str, late: Duration, most: Duration) -> Result<Value, String> {
+    serde_json::from_str(&get_soon(url, late, most)?).map_err(|e| format!("json: {e}"))
 }
 
 pub fn query_param(url: &str, key: &str) -> Option<String> {

@@ -11,9 +11,10 @@ pub mod shortcut;
 pub mod slimjson;
 pub mod soundcloud;
 
+use crate::cpushare;
 use parts::Parts;
 use soundcloud::Stream;
-use std::{io::Read, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{io::Read, sync::{Arc, Condvar, Mutex, OnceLock}, time::{Duration, Instant}};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 /// `Some(Ok(url))` = open this URL instead, `Some(Err(e))` = fail with `e`, `None` = not mine, open `u` as is
@@ -170,6 +171,11 @@ fn open_resolved(u: &str) -> Result<Opened, String> {
 type Plain = (Box<dyn MediaSource>, Option<String>, Option<u64>);
 
 fn open_plain(u: &str) -> Result<Plain, String> {
+    if let Some(p) = READY.take(u) { return Ok(p); }
+    open_now(u)
+}
+
+fn open_now(u: &str) -> Result<Plain, String> {
     if let Some(base) = u.strip_suffix(LIVE_MARK) {
         return Ok((Box::new(http::LiveSource::open(base)?), ext_of_url(base), None));
     }
@@ -184,6 +190,94 @@ fn open_plain(u: &str) -> Result<Plain, String> {
     } else {
         Ok((Box::new(http::HttpSource::open(agent, u)?), ext_of_url(u), None))
     }
+}
+
+/// Files of tracks that are played next, opened and read a little: to open one takes half a second to a second, and who skips
+/// waits for that. A connection that is closed meanwhile does no harm, the reader goes on where it stopped.
+struct Ready<T>(Mutex<Vec<(String, Option<T>, Instant)>>, Condvar);
+static READY: Ready<Plain> = Ready::new();
+/// each holds up to 1 MB
+const READY_MOST: usize = 12;
+/// who needs one that is being opened right now waits so long for it, then he opens it himself
+const READY_WAIT: Duration = Duration::from_millis(800);
+/// SoundCloud's playlists name addresses that are good for two hours, and the files of the Internet Archive stay where they are
+const READY_KEEP: Duration = Duration::from_secs(30 * 60);
+/// other addresses are good for the length of the song and two minutes
+const READY_KEEP_SHORT: Duration = Duration::from_secs(90);
+/// so those are opened anew before that, while the song before them plays, but not for ever: it may be paused
+const READY_ANEW: Duration = Duration::from_secs(75);
+const READY_ANEW_TIMES: usize = 6;
+
+impl<T> Ready<T> {
+    const fn new() -> Self { Self(Mutex::new(Vec::new()), Condvar::new()) }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(String, Option<T>, Instant)>> {
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|(_, _, until)| Instant::now() < *until);
+        g
+    }
+    /// what `f` opens, and how long it is of use. The oldest one makes room.
+    fn put(&self, u: &str, f: impl FnOnce() -> Option<(T, Duration)>) {
+        {
+            let mut g = self.lock();
+            if g.iter().any(|(o, ..)| o == u) { return; }
+            if g.len() >= READY_MOST { g.remove(0); }
+            // being opened
+            g.push((u.to_string(), None, Instant::now() + Duration::from_secs(30)));
+        }
+        let got = f();
+        let mut g = self.lock();
+        // gone: somebody could not wait and has opened it himself
+        let Some(i) = g.iter().position(|(o, ..)| o == u) else { return };
+        match got { Some((t, keep)) => g[i] = (u.to_string(), Some(t), Instant::now() + keep), None => { g.remove(i); } }
+        self.1.notify_all();
+    }
+    /// nobody has taken it yet
+    fn has(&self, u: &str) -> bool { self.lock().iter().any(|(o, t, _)| o == u && t.is_some()) }
+    /// a newer one in its place, if it was not taken meanwhile
+    fn renew(&self, u: &str, t: T, keep: Duration) -> bool {
+        let mut g = self.lock();
+        let Some(e) = g.iter_mut().find(|(o, ..)| o == u) else { return false };
+        let old = std::mem::replace(e, (u.to_string(), Some(t), Instant::now() + keep));
+        drop(g);
+        drop(old);
+        true
+    }
+    fn take(&self, u: &str) -> Option<T> {
+        let g = self.lock();
+        let opening = |g: &mut Vec<(String, Option<T>, Instant)>| g.iter().any(|(o, t, _)| o == u && t.is_none());
+        let mut g = self.1.wait_timeout_while(g, READY_WAIT, opening).unwrap_or_else(|p| p.into_inner()).0;
+        let i = g.iter().position(|(o, ..)| o == u)?;
+        g.remove(i).1
+    }
+}
+
+/// Opens what the address `u` of a track was resolved to, for the `open_track` that will follow. Blocking. Not on a small host,
+/// and not in the max mode, where a song is taken into memory as a whole. `hold`: it is surely played, but maybe only in some
+/// minutes.
+pub fn get_ready(u: &str, hold: bool) {
+    if cpushare::thrifty() || cpushare::max() { return; }
+    let (u, _) = split_part(u);
+    if u.ends_with(LIVE_MARK) { return; }
+    let mut short = false;
+    READY.put(u, || {
+        let p = open_now(u).inspect_err(|e| tracing::debug!("the next track cannot be opened ahead: {e}")).ok()?;
+        // (only a playlist says how long the file plays)
+        let lasting = soundcloud::is_soundcloud(u) && p.2.is_some() || u.starts_with("https://archive.org/");
+        short = !lasting;
+        Some((p, if lasting { READY_KEEP } else { READY_KEEP_SHORT }))
+    });
+    if !short || !hold { return; }
+    let u = u.to_string();
+    let _ = std::thread::Builder::new().name("aw-ready".into()).stack_size(512 * 1024).spawn(move || {
+        for _ in 0..READY_ANEW_TIMES {
+            std::thread::sleep(READY_ANEW);
+            if !READY.has(&u) { return; }
+            match open_now(&u) {
+                Ok(p) => if !READY.renew(&u, p, READY_KEEP_SHORT) { return },
+                Err(e) => { tracing::debug!("the next track cannot be opened anew: {e}"); return }
+            }
+        }
+    });
 }
 
 /// What is opened before anybody asks for it, by its address. It is given once.
@@ -258,6 +352,25 @@ fn open_stream(agent: ureq::Agent, s: Stream) -> Result<Plain, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn the_next_track_is_opened_once_and_given_once() {
+        let (r, keep, mut n) = (Ready::new(), Duration::from_secs(9), 0);
+        for _ in 0..2 { r.put("a", || { n += 1; Some((n, keep)) }); }
+        assert_eq!((r.take("a"), r.take("a"), r.take("b"), n), (Some(1), None, None, 1));
+        r.put("old", || Some((1, Duration::ZERO)));
+        r.put("bad", || None);
+        assert_eq!((r.take("old"), r.take("bad"), r.lock().len()), (None, None, 0));
+        // somebody wants it while it is being opened: he does it himself, and what comes then is not kept
+        r.put("slow", || { assert_eq!(r.take("slow"), None); Some((1, keep)) });
+        assert_eq!(r.take("slow"), None);
+        // it is renewed only while nobody has taken it
+        r.put("short", || Some((1, keep)));
+        assert!(r.has("short") && r.renew("short", 2, keep));
+        assert_eq!((r.take("short"), r.has("short"), r.renew("short", 3, keep), r.take("short")), (Some(2), false, false, None));
+        for i in 0..READY_MOST + 1 { r.put(&i.to_string(), || Some((i, keep))); }
+        assert_eq!((r.take("0"), r.take("1"), r.take(&READY_MOST.to_string())), (None, Some(1), Some(READY_MOST)));
+    }
 
     #[test]
     fn what_is_opened_ahead_is_opened_once() {
